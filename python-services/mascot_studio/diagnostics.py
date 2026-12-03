@@ -306,3 +306,126 @@ def render_noface_diff(
         f"CropOrigin=({x1},{y1}) | EdgeResidual={edge_score:.4f} | OuterDiffRGBA={outer_diff:.6f}",
     )
     save_png_atomic(output_path, np.vstack([banner, body]))
+
+
+def _blend_bgra_layer(dst: np.ndarray, src: np.ndarray) -> np.ndarray:
+    """診断画像用のストレートアルファ BGRA 合成ヘルパー。"""
+    da = dst[:, :, 3:4].astype(np.float32) / 255.0
+    sa = src[:, :, 3:4].astype(np.float32) / 255.0
+    drgb = dst[:, :, :3].astype(np.float32)
+    srgb = src[:, :, :3].astype(np.float32)
+    oa = sa + da * (1.0 - sa)
+    safe = np.maximum(oa, 1e-6)
+    orgb = (srgb * sa + drgb * da * (1.0 - sa)) / safe
+    out = np.empty_like(dst)
+    out[:, :, :3] = np.clip(orgb, 0, 255).astype(np.uint8)
+    out[:, :, 3] = np.clip(oa[:, :, 0] * 255.0, 0, 255).astype(np.uint8)
+    return out
+
+
+def render_layer_sandwich_preview(
+    src_bgra: np.ndarray,
+    head_noface_bgra: np.ndarray,
+    front_hair_bgra: np.ndarray,
+    face_rect: dict[str, int],
+    eyebrow_mode: str,
+    eyebrow_opacity: float,
+    scores: dict[str, float],
+    output_path: Path,
+) -> None:
+    """Step 3 最小2層分離診断 PNG: Before / HeadNoface / FrontHair / Sandwich Test の 4 面比較を保存する。"""
+    h, w = src_bgra.shape[:2]
+    fx, fy, fw, fh = int(face_rect["x"]), int(face_rect["y"]), int(face_rect["width"]), int(face_rect["height"])
+    pad_x = max(44, int(round(fw * 0.42)))
+    pad_top = max(56, int(round(fh * 0.58)))
+    pad_bottom = max(36, int(round(fh * 0.30)))
+    x1 = max(0, fx - pad_x)
+    y1 = max(0, fy - pad_top)
+    x2 = min(w, fx + fw + pad_x)
+    y2 = min(h, fy + fh + pad_bottom)
+
+    roi_src = src_bgra[y1:y2, x1:x2]
+    roi_head = head_noface_bgra[y1:y2, x1:x2]
+    roi_hair = front_hair_bgra[y1:y2, x1:x2]
+
+    # テスト用の仮パーツ（目 z=30 と眉 z=35/50）をローカル座標で描き、サンドイッチ合成を可視化
+    rh, rw = roi_src.shape[:2]
+    lfx, lfy = fx - x1, fy - y1
+    test_eyes = np.zeros((rh, rw, 4), dtype=np.uint8)
+    eye_y = int(round(lfy + fh * 0.46))
+    eye_rx = max(6, int(round(fw * 0.085)))
+    eye_ry = max(8, int(round(fh * 0.11)))
+    for ex in (int(round(lfx + fw * 0.28)), int(round(lfx + fw * 0.72))):
+        cv2.ellipse(test_eyes, (ex, eye_y), (eye_rx, eye_ry), 0, 0, 360, (70, 95, 220, 235), -1, cv2.LINE_AA)
+        cv2.circle(test_eyes, (ex - 2, eye_y - 3), max(2, eye_rx // 3), (255, 255, 255, 255), -1, cv2.LINE_AA)
+
+    test_brows = np.zeros((rh, rw, 4), dtype=np.uint8)
+    brow_y = int(round(lfy + fh * 0.24))
+    brow_alpha = int(round(np.clip(eyebrow_opacity, 0.0, 1.0) * 255))
+    brow_thick = max(2, int(round(fh * 0.032)))
+    cv2.ellipse(
+        test_brows,
+        (int(round(lfx + fw * 0.28)), brow_y),
+        (max(8, int(round(fw * 0.12))), max(3, int(round(fh * 0.045)))),
+        -8,
+        195,
+        345,
+        (45, 50, 95, brow_alpha),
+        brow_thick,
+        cv2.LINE_AA,
+    )
+    cv2.ellipse(
+        test_brows,
+        (int(round(lfx + fw * 0.72)), brow_y),
+        (max(8, int(round(fw * 0.12))), max(3, int(round(fh * 0.045)))),
+        8,
+        195,
+        345,
+        (45, 50, 95, brow_alpha),
+        brow_thick,
+        cv2.LINE_AA,
+    )
+
+    sandwich = _blend_bgra_layer(roi_head, test_eyes)
+    if eyebrow_mode == "behind_front_hair":
+        sandwich = _blend_bgra_layer(sandwich, test_brows)
+        sandwich = _blend_bgra_layer(sandwich, roi_hair)
+    else:
+        sandwich = _blend_bgra_layer(sandwich, roi_hair)
+        sandwich = _blend_bgra_layer(sandwich, test_brows)
+
+    panel_size = 340
+    scale = min(panel_size / max(1, rw), panel_size / max(1, rh))
+    dw = max(120, int(round(rw * scale)))
+    dh = max(120, int(round(rh * scale)))
+
+    panels_spec = [
+        (roi_src, "BEFORE (ORIGINAL)"),
+        (roi_head, "HEAD_NOFACE (z=20)"),
+        (roi_hair, "FRONT_HAIR (z=40)"),
+        (sandwich, "SANDWICH TEST"),
+    ]
+    vis_panels: list[np.ndarray] = []
+    dfx = int(round(lfx * scale))
+    dfy = int(round(lfy * scale))
+    dfw = int(round(fw * scale))
+    dfh = int(round(fh * scale))
+
+    for arr, label in panels_spec:
+        resized = cv2.resize(arr, (dw, dh), interpolation=cv2.INTER_AREA)
+        vis = composite_on_checkerboard(resized, tile=14)
+        _draw_dashed_rect(vis, dfx, dfy, dfx + dfw, dfy + dfh, (246, 130, 59), thickness=1, dash=6)
+        cv2.putText(vis, label, (8, dh - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.43, (255, 255, 255), 3, cv2.LINE_AA)
+        cv2.putText(vis, label, (8, dh - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.43, (48, 32, 29), 1, cv2.LINE_AA)
+        vis_panels.append(vis)
+
+    gap = np.full((dh, 10, 3), (250, 245, 245), dtype=np.uint8)
+    body = np.hstack([vis_panels[0], gap, vis_panels[1], gap, vis_panels[2], gap, vis_panels[3]])
+    cov = float(scores.get("frontHairCoverage", 0.0))
+    outer_diff = float(scores.get("outerDiffRgba", 0.0))
+    banner = _draw_header_banner(
+        body.shape[1],
+        "STEP 3 DIAGNOSTIC: FRONT-HAIR SANDWICH LAYER SEPARATION",
+        f"EyebrowMode={eyebrow_mode} (opacity={eyebrow_opacity:.2f}) | FrontHairCoverage={cov:.4f} | OuterDiffRGBA={outer_diff:.6f}",
+    )
+    save_png_atomic(output_path, np.vstack([banner, body]))

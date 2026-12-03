@@ -8,11 +8,19 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from .constants import DEFAULT_CLOUD_IMAGE_TIMEOUT_SEC, DEFAULT_CLOUD_TIMEOUT_SEC, EXIT_ERROR, EXIT_OK
+from .constants import (
+    DEFAULT_CLOUD_IMAGE_TIMEOUT_SEC,
+    DEFAULT_CLOUD_TIMEOUT_SEC,
+    DEFAULT_COMFYUI_SEETHROUGH_TIMEOUT_SEC,
+    EXIT_ERROR,
+    EXIT_OK,
+    EYEBROW_MODES,
+)
 from .errors import InvalidInputError, StudioError
 from .project_store import ProjectStore
 from .step1_normalize import run_init, run_set_crop
 from .step2_structure import run_detect_structure, run_set_structure
+from .step3_layers import run_separate_layers
 from .step3_noface import parse_strokes, run_generate_noface, run_retouch_noface
 
 
@@ -111,6 +119,45 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ret.add_argument("--strokes", required=True, help="x,y,r;x2,y2,r2 形式")
     p_ret.add_argument("--expected-revision", type=int, default=None)
 
+    p_sep = sub.add_parser("separate-layers", help="Step 3 前髪＋ベース顔の最小 2 層分離と眉レイヤー方針を設定")
+    p_sep.add_argument(
+        "--provider",
+        default="local",
+        choices=["local", "manual", "comfyui-seethrough"],
+        help="前髪分離プロバイダ",
+    )
+    p_sep.add_argument(
+        "--eyebrow-mode",
+        default="sandwich_translucent",
+        choices=list(EYEBROW_MODES),
+        help="眉毛レイヤーの配置方針",
+    )
+    p_sep.add_argument("--eyebrow-opacity", type=float, default=0.65, help="透け眉モード時の不透明度 (0.0-1.0)")
+    p_sep.add_argument("--front-hair-image", default=None, help="manual 用: 前髪透過 PNG パス")
+    p_sep.add_argument("--hair-mask", default=None, help="manual 用: 前髪マスク PNG パス（白=前髪）")
+    p_sep.add_argument("--head-noface-image", default=None, help="manual 用: 額補完済み顔ベース PNG パス")
+    p_sep.add_argument("--psd", default=None, help="comfyui-seethrough 用: 既存の多層 PSD パス")
+    p_sep.add_argument("--workflow", default=None, help="comfyui-seethrough 用: ComfyUI API 形式ワークフロー JSON パス")
+    p_sep.add_argument("--base-url", default=None, help="ComfyUI ベース URL")
+    p_sep.add_argument("--comfy-image-node", default=None, help="ComfyUI LoadImage ノード ID（':' 区切り対応）")
+    p_sep.add_argument("--comfy-seed-node", default=None, help="ComfyUI シードノード ID（':' 区切り対応）")
+    p_sep.add_argument("--seed", type=int, default=None, help="SeeThrough 実行時のシード値")
+    p_sep.add_argument(
+        "--seethrough-quant",
+        default="none",
+        choices=["none", "nf4"],
+        help="SeeThrough 量子化モード",
+    )
+    p_sep.add_argument(
+        "--no-seethrough-offload",
+        action="store_false",
+        dest="seethrough_offload",
+        default=True,
+        help="SeeThrough の group_offload を無効化する",
+    )
+    p_sep.add_argument("--timeout", type=float, default=DEFAULT_COMFYUI_SEETHROUGH_TIMEOUT_SEC, help="SeeThrough タイムアウト秒数")
+    p_sep.add_argument("--expected-revision", type=int, default=None)
+
     return parser
 
 
@@ -205,6 +252,26 @@ def main(argv: list[str] | None = None) -> int:
                 tool=args.tool,
                 strokes=parse_strokes(args.strokes),
                 expected_revision=args.expected_revision,
+            )
+        elif cmd == "separate-layers":
+            result = run_separate_layers(
+                store,
+                provider=args.provider,
+                eyebrow_mode=args.eyebrow_mode,
+                eyebrow_opacity=float(args.eyebrow_opacity),
+                expected_revision=args.expected_revision,
+                front_hair_image=args.front_hair_image,
+                hair_mask=args.hair_mask,
+                head_noface_image=args.head_noface_image,
+                psd_path=args.psd,
+                workflow_path=args.workflow,
+                base_url=args.base_url,
+                comfy_image_node=args.comfy_image_node,
+                comfy_seed_node=args.comfy_seed_node,
+                seed=args.seed,
+                timeout_sec=float(args.timeout) if args.timeout is not None else None,
+                seethrough_quant=args.seethrough_quant,
+                seethrough_offload=bool(args.seethrough_offload),
             )
         else:
             raise InvalidInputError(f"未定義のコマンドです: {cmd}")

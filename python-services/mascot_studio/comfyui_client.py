@@ -12,6 +12,9 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable
 
+import cv2
+import numpy as np
+
 from .constants import (
     DEFAULT_COMFYUI_BASE_URL,
     DEFAULT_COMFYUI_POLL_INTERVAL_SEC,
@@ -19,7 +22,10 @@ from .constants import (
     DEFAULT_COMFYUI_QWEN21_LORA,
     DEFAULT_COMFYUI_QWEN21_UNET,
     DEFAULT_COMFYUI_QWEN21_VAE,
+    DEFAULT_COMFYUI_SEETHROUGH_TIMEOUT_SEC,
     DEFAULT_COMFYUI_TIMEOUT_SEC,
+    DEFAULT_SEETHROUGH_DEPTH_MODEL,
+    DEFAULT_SEETHROUGH_LAYERDIFF_MODEL,
 )
 from .errors import CloudApiError, InvalidInputError
 from .http_client import (
@@ -32,6 +38,7 @@ from .http_client import (
     post_json_with_logging,
     post_multipart_with_logging,
 )
+from .psd_reader import PsdLayer
 
 
 def build_default_qwen21_noface_workflow(
@@ -149,6 +156,92 @@ def build_default_qwen21_noface_workflow(
     return graph
 
 
+def build_default_seethrough_workflow(
+    uploaded_image: str,
+    seed: int,
+    layerdiff_model: str = DEFAULT_SEETHROUGH_LAYERDIFF_MODEL,
+    depth_model: str = DEFAULT_SEETHROUGH_DEPTH_MODEL,
+    resolution: int = 1024,
+    steps: int = 30,
+    auto_download: bool = True,
+    quant_mode: str = "none",
+    group_offload: bool = True,
+) -> dict[str, Any]:
+    """SeeThrough_SavePSD を含む立ち絵レイヤー分解用 API ワークフローを構築する。"""
+    resolved_seed = int(seed)
+    return {
+        "10": {
+            "class_type": "LoadImage",
+            "inputs": {
+                "image": uploaded_image,
+            },
+            "_meta": {"title": "Load Image"},
+        },
+        "20": {
+            "class_type": "SeeThrough_LoadLayerDiffModel",
+            "inputs": {
+                "model": layerdiff_model,
+                "vae_ckpt": "",
+                "unet_ckpt": "",
+                "quant_mode": quant_mode,
+                "cache_tag_embeds": True,
+                "group_offload": bool(group_offload),
+                "auto_download": bool(auto_download),
+            },
+            "_meta": {"title": "SeeThrough Load LayerDiff Model"},
+        },
+        "21": {
+            "class_type": "SeeThrough_LoadDepthModel",
+            "inputs": {
+                "model": depth_model,
+                "quant_mode": quant_mode,
+                "cache_tag_embeds": True,
+                "group_offload": bool(group_offload),
+                "auto_download": bool(auto_download),
+            },
+            "_meta": {"title": "SeeThrough Load Depth Model"},
+        },
+        "30": {
+            "class_type": "SeeThrough_GenerateLayers",
+            "inputs": {
+                "image": ["10", 0],
+                "layerdiff_model": ["20", 0],
+                "seed": resolved_seed,
+                "resolution": int(resolution),
+                "num_inference_steps": int(steps),
+            },
+            "_meta": {"title": "SeeThrough Generate Layers"},
+        },
+        "31": {
+            "class_type": "SeeThrough_GenerateDepth",
+            "inputs": {
+                "layers": ["30", 0],
+                "depth_model": ["21", 0],
+                "seed": resolved_seed,
+                "resolution_depth": -1,
+            },
+            "_meta": {"title": "SeeThrough Generate Depth"},
+        },
+        "40": {
+            "class_type": "SeeThrough_PostProcess",
+            "inputs": {
+                "layers_depth": ["31", 0],
+                "tblr_split": True,
+                "use_lama": True,
+            },
+            "_meta": {"title": "SeeThrough PostProcess"},
+        },
+        "50": {
+            "class_type": "SeeThrough_SavePSD",
+            "inputs": {
+                "parts": ["40", 0],
+                "filename_prefix": "mascot_studio_seethrough",
+            },
+            "_meta": {"title": "SeeThrough Save PSD"},
+        },
+    }
+
+
 def _resolve_node(graph: dict[str, Any], node_id: str, role: str) -> dict[str, Any]:
     """指定されたノード ID（':' 区切り対応）をワークフロー辞書から解決する。"""
     node = graph.get(node_id)
@@ -210,7 +303,7 @@ def _find_prompt_target_node(graph: dict[str, Any], prompt_node_id: str | None) 
 def load_and_patch_comfy_workflow(
     workflow_path: str | Path,
     uploaded_image: str,
-    prompt_text: str,
+    prompt_text: str | None = None,
     seed: int | None = None,
     image_node_id: str | None = None,
     prompt_node_id: str | None = None,
@@ -254,11 +347,12 @@ def load_and_patch_comfy_workflow(
                 "ワークフロー内に LoadImage ノードが見つかりません。--comfy-image-node を指定してください。"
             )
 
-    # 2. プロンプトノード差し替え
-    p_nid, p_key = _find_prompt_target_node(graph, prompt_node_id)
-    _resolve_node(graph, p_nid, "プロンプト")["inputs"][p_key] = prompt_text
+    # 2. プロンプトノード差し替え（prompt_text が None の場合は差し替えない）
+    if prompt_text is not None:
+        p_nid, p_key = _find_prompt_target_node(graph, prompt_node_id)
+        _resolve_node(graph, p_nid, "プロンプト")["inputs"][p_key] = prompt_text
 
-    # 3. シード差し替え（KSampler / KSamplerAdvanced / RandomNoise）
+    # 3. シード差し替え（KSampler / KSamplerAdvanced / RandomNoise / SeeThrough_Generate*）
     resolved_seed = int(seed) if seed is not None else random.randint(0, 2**31 - 1)
     if seed_node_id:
         s_node = _resolve_node(graph, seed_node_id, "シード")
@@ -274,18 +368,24 @@ def load_and_patch_comfy_workflow(
             if not isinstance(node, dict) or not isinstance(node.get("inputs"), dict):
                 continue
             ctype = node.get("class_type")
-            if ctype in ("KSampler", "KSamplerAdvanced", "RandomNoise"):
+            if ctype in (
+                "KSampler",
+                "KSamplerAdvanced",
+                "RandomNoise",
+                "SeeThrough_GenerateLayers",
+                "SeeThrough_GenerateDepth",
+            ):
                 inputs = node["inputs"]
                 if "seed" in inputs:
                     inputs["seed"] = resolved_seed
                 elif "noise_seed" in inputs:
                     inputs["noise_seed"] = resolved_seed
 
-    # 4. 出力ノード候補一覧（SaveImage 優先、次に PreviewImage）
+    # 4. 出力ノード候補一覧（SaveImage / SeeThrough_SavePSD 優先、次に PreviewImage）
     save_nodes = [
         str(nid)
         for nid, node in graph.items()
-        if isinstance(node, dict) and node.get("class_type") == "SaveImage"
+        if isinstance(node, dict) and node.get("class_type") in ("SaveImage", "SeeThrough_SavePSD")
     ]
     preview_nodes = [
         str(nid)
@@ -318,6 +418,135 @@ def _extract_image_ref_from_history(
             if isinstance(images, list) and images and isinstance(images[0], dict):
                 return images[0]
     return None
+
+
+def _collect_psd_candidates(obj: Any, found: list[dict[str, Any] | str]) -> None:
+    """outputs 内の辞書・リスト・文字列から PSD 参照候補を再帰収集する。"""
+    if isinstance(obj, dict):
+        fname = obj.get("filename")
+        if isinstance(fname, str) and fname.lower().endswith(".psd"):
+            found.append(obj)
+            return
+        for key in ("psd", "psd_path", "file", "path", "info_file"):
+            val = obj.get(key)
+            if isinstance(val, str) and val.strip():
+                found.append(val.strip())
+        for val in obj.values():
+            if isinstance(val, (dict, list, str)):
+                _collect_psd_candidates(val, found)
+    elif isinstance(obj, list):
+        for item in obj:
+            _collect_psd_candidates(item, found)
+    elif isinstance(obj, str):
+        stripped = obj.strip()
+        if not stripped:
+            return
+        if stripped.lower().endswith(".psd"):
+            found.append(stripped)
+        elif stripped.lower().endswith(".json"):
+            json_path = Path(stripped)
+            if json_path.is_file():
+                try:
+                    parsed = json.loads(json_path.read_text(encoding="utf-8"))
+                    _collect_psd_candidates(parsed, found)
+                except (OSError, json.JSONDecodeError):
+                    pass
+        elif stripped.startswith("{") or stripped.startswith("["):
+            try:
+                parsed = json.loads(stripped)
+                _collect_psd_candidates(parsed, found)
+            except json.JSONDecodeError:
+                pass
+
+
+def _extract_psd_ref_from_history(
+    history_entry: dict[str, Any],
+    preferred_output_ids: list[str],
+) -> dict[str, Any] | str | None:
+    """履歴エントリから PSD 参照（{filename, subfolder, type} またはファイルパス）を抽出する。"""
+    outputs = history_entry.get("outputs")
+    if not isinstance(outputs, dict) or not outputs:
+        return None
+
+    candidates: list[dict[str, Any] | str] = []
+    for nid in preferred_output_ids:
+        if nid in outputs:
+            _collect_psd_candidates(outputs[nid], candidates)
+    for nid, node_out in outputs.items():
+        if nid not in preferred_output_ids:
+            _collect_psd_candidates(node_out, candidates)
+
+    psd_items: list[dict[str, Any] | str] = []
+    for item in candidates:
+        name = str(item.get("filename", "")) if isinstance(item, dict) else str(item)
+        if name.lower().endswith(".psd"):
+            psd_items.append(item)
+
+    if not psd_items:
+        return None
+
+    # depth 用の PSD よりも通常レイヤー PSD を最優先する
+    for item in psd_items:
+        name = str(item.get("filename", "")) if isinstance(item, dict) else str(item)
+        if "depth" not in Path(name).name.lower():
+            return item
+    return psd_items[0]
+
+
+def _decode_png_bytes_bgra(png_bytes: bytes) -> np.ndarray:
+    """PNG バイト列を BGRA ndarray へデコードする。"""
+    arr = np.frombuffer(png_bytes, dtype=np.uint8)
+    decoded = cv2.imdecode(arr, cv2.IMREAD_UNCHANGED)
+    if decoded is None:
+        raise CloudApiError("comfyui", "SeeThrough レイヤー PNG をデコードできませんでした。")
+    if decoded.ndim == 2:
+        return cv2.cvtColor(decoded, cv2.COLOR_GRAY2BGRA)
+    if decoded.shape[2] == 3:
+        return cv2.cvtColor(decoded, cv2.COLOR_BGR2BGRA)
+    return decoded
+
+
+def load_seethrough_layers_json(json_path: str | Path) -> tuple[int, int, list[PsdLayer]]:
+    """SeeThrough_SavePSD が出力した *_layers.json と同ディレクトリの PNG 群を読み込む。"""
+    target = Path(json_path)
+    if not target.is_file():
+        raise InvalidInputError(f"SeeThrough layers.json が見つかりません: {target}")
+    try:
+        manifest = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise InvalidInputError(f"SeeThrough layers.json の解析に失敗しました: {target}") from exc
+
+    canvas_w = int(manifest.get("width", 1024))
+    canvas_h = int(manifest.get("height", 1024))
+    raw_layers = manifest.get("layers")
+    if not isinstance(raw_layers, list):
+        raise InvalidInputError("SeeThrough layers.json に layers 配列が含まれていません。")
+
+    base_dir = target.parent
+    layers: list[PsdLayer] = []
+    for entry in raw_layers:
+        if not isinstance(entry, dict):
+            continue
+        fname = str(entry.get("filename", "")).strip()
+        if not fname:
+            continue
+        img_path = base_dir / fname
+        if not img_path.is_file():
+            continue
+        bgra = _decode_png_bytes_bgra(img_path.read_bytes())
+        layers.append(
+            PsdLayer(
+                name=str(entry.get("name", fname)),
+                left=int(entry.get("left", 0)),
+                top=int(entry.get("top", 0)),
+                right=int(entry.get("right", bgra.shape[1])),
+                bottom=int(entry.get("bottom", bgra.shape[0])),
+                opacity=255,
+                visible=True,
+                bgra=bgra,
+            )
+        )
+    return canvas_w, canvas_h, layers
 
 
 class ComfyUiClient:
@@ -484,3 +713,264 @@ class ComfyUiClient:
             "outputImage": image_ref,
         }
         return edited_bytes, metadata
+
+    def _fetch_seethrough_layers_via_view(
+        self,
+        effective_model: str,
+        effective_timeout: float,
+    ) -> tuple[int, int, list[PsdLayer], str] | None:
+        """outputs が空の SeeThrough_SavePSD 出力から seethrough_psd_info.log と layers.json 経由でレイヤーを取得する。"""
+        info_url = f"{self.base_url}/view?{urllib.parse.urlencode({'filename': 'seethrough_psd_info.log', 'subfolder': '', 'type': 'output'})}"
+        try:
+            log_bytes = get_bytes_with_logging(
+                provider="comfyui",
+                label="ComfyUI",
+                model=effective_model,
+                url=info_url,
+                headers={},
+                api_key="",
+                timeout_sec=min(effective_timeout, 30.0),
+                transport=self.get_bytes_transport,
+            )
+        except CloudApiError:
+            return None
+
+        json_filename = log_bytes.decode("utf-8", errors="replace").strip().splitlines()[-1].strip() if log_bytes else ""
+        if not json_filename.lower().endswith(".json"):
+            return None
+
+        json_url = f"{self.base_url}/view?{urllib.parse.urlencode({'filename': json_filename, 'subfolder': '', 'type': 'output'})}"
+        json_bytes = get_bytes_with_logging(
+            provider="comfyui",
+            label="ComfyUI",
+            model=effective_model,
+            url=json_url,
+            headers={},
+            api_key="",
+            timeout_sec=min(effective_timeout, 30.0),
+            transport=self.get_bytes_transport,
+        )
+        try:
+            manifest = json.loads(json_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise CloudApiError("comfyui", f"SeeThrough layers.json の解析に失敗しました: {json_filename}") from exc
+
+        canvas_w = int(manifest.get("width", 1024))
+        canvas_h = int(manifest.get("height", 1024))
+        layers: list[PsdLayer] = []
+        for entry in manifest.get("layers", []):
+            if not isinstance(entry, dict):
+                continue
+            fname = str(entry.get("filename", "")).strip()
+            if not fname:
+                continue
+            part_url = f"{self.base_url}/view?{urllib.parse.urlencode({'filename': fname, 'subfolder': '', 'type': 'output'})}"
+            part_bytes = get_bytes_with_logging(
+                provider="comfyui",
+                label="ComfyUI",
+                model=effective_model,
+                url=part_url,
+                headers={},
+                api_key="",
+                timeout_sec=min(effective_timeout, 30.0),
+                transport=self.get_bytes_transport,
+            )
+            bgra = _decode_png_bytes_bgra(part_bytes)
+            layers.append(
+                PsdLayer(
+                    name=str(entry.get("name", fname)),
+                    left=int(entry.get("left", 0)),
+                    top=int(entry.get("top", 0)),
+                    right=int(entry.get("right", bgra.shape[1])),
+                    bottom=int(entry.get("bottom", bgra.shape[0])),
+                    opacity=255,
+                    visible=True,
+                    bgra=bgra,
+                )
+            )
+        return canvas_w, canvas_h, layers, json_filename
+
+    def run_seethrough_workflow(
+        self,
+        png_bytes: bytes,
+        *,
+        workflow_path: str | Path | None = None,
+        seed: int | None = None,
+        image_node_id: str | None = None,
+        seed_node_id: str | None = None,
+        timeout_sec: float | None = None,
+        quant_mode: str = "none",
+        group_offload: bool = True,
+    ) -> tuple[bytes | None, dict[str, Any]]:
+        """立ち絵を ComfyUI へアップロードし、SeeThrough ワークフローから PSD またはレイヤー JSON 群を取得する。"""
+        effective_timeout = float(timeout_sec) if timeout_sec is not None else max(self.timeout_sec, DEFAULT_COMFYUI_SEETHROUGH_TIMEOUT_SEC)
+        effective_model = Path(workflow_path).name if workflow_path else DEFAULT_SEETHROUGH_LAYERDIFF_MODEL
+        upload_filename = f"mascot_seethrough_{uuid.uuid4().hex[:12]}.png"
+
+        # 1. 画像アップロード
+        upload_res = post_multipart_with_logging(
+            provider="comfyui",
+            label="ComfyUI",
+            model=effective_model,
+            url=f"{self.base_url}/upload/image",
+            headers={},
+            fields={"overwrite": "true"},
+            files=[("image", upload_filename, "image/png", png_bytes)],
+            api_key="",
+            timeout_sec=min(effective_timeout, 30.0),
+            multipart_transport=self.multipart_transport,
+        )
+        uploaded_name = str(upload_res.get("name", "")).strip()
+        if not uploaded_name:
+            raise CloudApiError("comfyui", "ComfyUI 画像アップロード応答にファイル名が含まれていません。")
+        subfolder = str(upload_res.get("subfolder", "")).strip()
+        uploaded_ref = f"{subfolder}/{uploaded_name}" if subfolder else uploaded_name
+
+        # 2. ワークフロー構築
+        resolved_seed = int(seed) if seed is not None else random.randint(0, 2**31 - 1)
+        if workflow_path is not None:
+            graph, preferred_outputs = load_and_patch_comfy_workflow(
+                workflow_path=workflow_path,
+                uploaded_image=uploaded_ref,
+                prompt_text=None,
+                seed=resolved_seed,
+                image_node_id=image_node_id,
+                prompt_node_id=None,
+                seed_node_id=seed_node_id,
+            )
+            workflow_label = str(workflow_path)
+        else:
+            graph = build_default_seethrough_workflow(
+                uploaded_image=uploaded_ref,
+                seed=resolved_seed,
+                quant_mode=quant_mode,
+                group_offload=group_offload,
+            )
+            preferred_outputs = ["50"]
+            workflow_label = "builtin:seethrough"
+
+        # 3. プロンプト投入
+        client_id = uuid.uuid4().hex
+        prompt_res = post_json_with_logging(
+            provider="comfyui",
+            label="ComfyUI",
+            model=effective_model,
+            url=f"{self.base_url}/prompt",
+            headers={"Content-Type": "application/json"},
+            payload={"prompt": graph, "client_id": client_id},
+            api_key="",
+            timeout_sec=min(effective_timeout, 30.0),
+            transport=self.json_transport,
+        )
+        node_errors = prompt_res.get("node_errors")
+        if isinstance(node_errors, dict) and node_errors:
+            summary = json.dumps(node_errors, ensure_ascii=False)[:260]
+            raise CloudApiError("comfyui", f"ComfyUI ノード検証エラーが発生しました: {summary}")
+        prompt_id = str(prompt_res.get("prompt_id", "")).strip()
+        if not prompt_id:
+            raise CloudApiError("comfyui", "ComfyUI /prompt 応答に prompt_id が含まれていません。")
+
+        # 4. 履歴ポーリング待機（SeeThrough_SavePSD は completed または出力ノードの出現で検知）
+        deadline = time.monotonic() + effective_timeout
+        history_url = f"{self.base_url}/history/{urllib.parse.quote(prompt_id)}"
+        completed_entry: dict[str, Any] | None = None
+
+        while True:
+            hist = get_json_with_logging(
+                provider="comfyui",
+                label="ComfyUI",
+                model=effective_model,
+                url=history_url,
+                headers={},
+                api_key="",
+                timeout_sec=min(effective_timeout, 30.0),
+                transport=self.get_json_transport,
+                quiet=True,
+            )
+            entry = hist.get(prompt_id) if isinstance(hist, dict) else None
+            if isinstance(entry, dict):
+                status_info = entry.get("status")
+                if isinstance(status_info, dict) and status_info.get("status_str") == "error":
+                    raise CloudApiError(
+                        "comfyui",
+                        "ComfyUI SeeThrough ワークフローの実行中にエラーが発生しました。",
+                        details={"status": status_info},
+                    )
+                outputs = entry.get("outputs")
+                has_pref = isinstance(outputs, dict) and any(
+                    nid in outputs and bool(outputs[nid]) for nid in preferred_outputs
+                )
+                is_completed = isinstance(status_info, dict) and bool(status_info.get("completed"))
+                if has_pref or is_completed or _extract_psd_ref_from_history(entry, preferred_outputs) is not None:
+                    completed_entry = entry
+                    break
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                print("[cloud_http] ComfyUIとの接続タイムアウト", file=sys.stderr)
+                raise CloudApiError("comfyui", "ComfyUIとの接続タイムアウト", is_timeout=True)
+            self.sleep_fn(min(self.poll_interval_sec, max(0.01, remaining)))
+
+        psd_ref = _extract_psd_ref_from_history(completed_entry, preferred_outputs)
+        if psd_ref is None:
+            view_layers = self._fetch_seethrough_layers_via_view(effective_model, effective_timeout)
+            if view_layers is not None:
+                cw, ch, layers, json_name = view_layers
+                return None, {
+                    "promptId": prompt_id,
+                    "seed": resolved_seed,
+                    "workflow": workflow_label,
+                    "layersJson": json_name,
+                    "seethroughLayers": (cw, ch, layers),
+                }
+            outputs_summary = json.dumps(completed_entry.get("outputs", {}), ensure_ascii=False)[:320]
+            raise CloudApiError(
+                "comfyui",
+                f"SeeThrough の実行完了後に PSD 出力を特定できませんでした (outputs={outputs_summary})。",
+            )
+
+        # 5. PSD バイナリ取得（/view 経由またはローカルファイルパス）
+        if isinstance(psd_ref, dict):
+            query = urllib.parse.urlencode(
+                {
+                    "filename": str(psd_ref.get("filename", "")),
+                    "subfolder": str(psd_ref.get("subfolder", "")),
+                    "type": str(psd_ref.get("type", "output")),
+                }
+            )
+            view_url = f"{self.base_url}/view?{query}"
+            psd_bytes = get_bytes_with_logging(
+                provider="comfyui",
+                label="ComfyUI",
+                model=effective_model,
+                url=view_url,
+                headers={},
+                api_key="",
+                timeout_sec=min(effective_timeout, 60.0),
+                transport=self.get_bytes_transport,
+            )
+        else:
+            psd_file = Path(psd_ref)
+            if psd_file.is_file():
+                psd_bytes = psd_file.read_bytes()
+            else:
+                query = urllib.parse.urlencode({"filename": psd_file.name, "subfolder": "", "type": "output"})
+                view_url = f"{self.base_url}/view?{query}"
+                psd_bytes = get_bytes_with_logging(
+                    provider="comfyui",
+                    label="ComfyUI",
+                    model=effective_model,
+                    url=view_url,
+                    headers={},
+                    api_key="",
+                    timeout_sec=min(effective_timeout, 60.0),
+                    transport=self.get_bytes_transport,
+                )
+
+        metadata = {
+            "promptId": prompt_id,
+            "seed": resolved_seed,
+            "workflow": workflow_label,
+            "psdRef": psd_ref,
+        }
+        return psd_bytes, metadata

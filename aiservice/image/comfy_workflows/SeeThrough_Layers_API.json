@@ -1,0 +1,103 @@
+{
+    "10": {
+        "class_type": "LoadImage",
+        "inputs": {
+            "image": "example.png"
+        },
+        "_meta": {
+            "title": "Load Image"
+        }
+    },
+    "20": {
+        "class_type": "SeeThrough_LoadLayerDiffModel",
+        "inputs": {
+            "model": "layerdifforg/seethroughv0.0.2_layerdiff3d",
+            "vae_ckpt": "",
+            "unet_ckpt": "",
+            "quant_mode": "none",
+            "cache_tag_embeds": true,
+            "group_offload": true,
+            "auto_download": true
+        },
+        "_meta": {
+            "title": "SeeThrough Load LayerDiff Model"
+        }
+    },
+    "21": {
+        "class_type": "SeeThrough_LoadDepthModel",
+        "inputs": {
+            "model": "layerdifforg/seethroughv0.0.1_marigold",
+            "quant_mode": "none",
+            "cache_tag_embeds": true,
+            "group_offload": true,
+            "auto_download": true
+        },
+        "_meta": {
+            "title": "SeeThrough Load Depth Model"
+        }
+    },
+    "30": {
+        "class_type": "SeeThrough_GenerateLayers",
+        "inputs": {
+            "image": [
+                "10",
+                0
+            ],
+            "layerdiff_model": [
+                "20",
+                0
+            ],
+            "seed": 42,
+            "resolution": 1024,
+            "num_inference_steps": 30
+        },
+        "_meta": {
+            "title": "SeeThrough Generate Layers"
+        }
+    },
+    "31": {
+        "class_type": "SeeThrough_GenerateDepth",
+        "inputs": {
+            "layers": [
+                "30",
+                0
+            ],
+            "depth_model": [
+                "21",
+                0
+            ],
+            "seed": 42,
+            "resolution_depth": -1
+        },
+        "_meta": {
+            "title": "SeeThrough Generate Depth"
+        }
+    },
+    "40": {
+        "class_type": "SeeThrough_PostProcess",
+        "inputs": {
+            "layers_depth": [
+                "31",
+                0
+            ],
+            "tblr_split": true,
+            "use_lama": true
+        },
+        "_meta": {
+            "title": "SeeThrough PostProcess"
+        }
+    },
+    "50": {
+        "class_type": "SeeThrough_SavePSD",
+        "inputs": {
+            "parts": [
+                "40",
+                0
+            ],
+            "filename_prefix": "mascot_studio_seethrough"
+        },
+        "_meta": {
+            "title": "SeeThrough Save PSD"
+        }
+    }
+}

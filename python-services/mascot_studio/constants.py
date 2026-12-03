@@ -46,6 +46,12 @@ DEFAULT_COMFYUI_QWEN21_UNET = "qwen_image_2.1_int8_convrot.safetensors"
 DEFAULT_COMFYUI_QWEN21_CLIP = "qwen3vl_8b_int8_convrot.safetensors"
 DEFAULT_COMFYUI_QWEN21_VAE = "qwen_image_2.1_vae_bf16.safetensors"
 DEFAULT_COMFYUI_QWEN21_LORA = r"qwen_21\p_qwen_image_2.1_8step_v0.1.safetensors"
+DEFAULT_COMFYUI_SEETHROUGH_TIMEOUT_SEC = 720.0
+DEFAULT_SEETHROUGH_LAYERDIFF_MODEL = "layerdifforg/seethroughv0.0.2_layerdiff3d"
+DEFAULT_SEETHROUGH_DEPTH_MODEL = "layerdifforg/seethroughv0.0.1_marigold"
+
+# 眉レイヤー配置モード（前髪サンドイッチ・裏配置・透け重畳・表情パッチ）
+EYEBROW_MODES = ("sandwich_translucent", "behind_front_hair", "overlay_translucent", "face_patch")
 
 # 許可される識別子パターン
 IDENTIFIER_PATTERN = r"^[a-zA-Z0-9_-]{1,64}$"
