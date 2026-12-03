@@ -429,3 +429,128 @@ def render_layer_sandwich_preview(
         f"EyebrowMode={eyebrow_mode} (opacity={eyebrow_opacity:.2f}) | FrontHairCoverage={cov:.4f} | OuterDiffRGBA={outer_diff:.6f}",
     )
     save_png_atomic(output_path, np.vstack([banner, body]))
+
+
+def _render_face_card(
+    frame_bgra: np.ndarray,
+    face_rect: dict[str, int],
+    label: str,
+    size: int = 220,
+) -> np.ndarray:
+    """face_rect を中心に顔アップを切り出し、市松模様背景とラベル帯を付けた BGR カードを返す。"""
+    h, w = frame_bgra.shape[:2]
+    fx = int(face_rect["x"])
+    fy = int(face_rect["y"])
+    fw = max(16, int(face_rect["width"]))
+    fh = max(16, int(face_rect["height"]))
+
+    cx = fx + fw * 0.5
+    cy = fy + fh * 0.42
+    span = max(fw, fh) * 1.65
+    half = span * 0.5
+    x1 = max(0, int(round(cx - half)))
+    y1 = max(0, int(round(cy - half)))
+    x2 = min(w, int(round(cx + half)))
+    y2 = min(h, int(round(cy + half)))
+    roi = frame_bgra[y1:y2, x1:x2] if (x2 > x1 and y2 > y1) else frame_bgra
+
+    resized = cv2.resize(roi, (size, size), interpolation=cv2.INTER_AREA)
+    comp = composite_on_checkerboard(resized, tile=14)
+    cv2.rectangle(comp, (0, size - 24), (size, size), (48, 32, 29), -1)
+    cv2.putText(comp, label, (8, size - 7), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (255, 255, 255), 1, cv2.LINE_AA)
+    return comp
+
+
+def render_lite_3x3_sheet(
+    matrix_frames: list[list[np.ndarray]],
+    face_rect: dict[str, int],
+    qa: dict[str, Any],
+    output_path: Path,
+) -> None:
+    """Lite モード検品用 3x3 コンタクトシート（目 3 状態 × 口 3 状態 + 4 指標バナー）を保存する。"""
+    eye_labels = ("OPEN", "HALF", "CLOSED")
+    mouth_labels = ("CLOSED", "SMALL", "WIDE")
+    card_size = 220
+    gap_x = np.full((card_size, 8, 3), (250, 245, 245), dtype=np.uint8)
+
+    rows_vis: list[np.ndarray] = []
+    for r, e_lbl in enumerate(eye_labels):
+        row_cards: list[np.ndarray] = []
+        for c, m_lbl in enumerate(mouth_labels):
+            if c > 0:
+                row_cards.append(gap_x)
+            row_cards.append(_render_face_card(matrix_frames[r][c], face_rect, f"E:{e_lbl} / M:{m_lbl}", card_size))
+        rows_vis.append(np.hstack(row_cards))
+
+    hgap = np.full((8, rows_vis[0].shape[1], 3), (250, 245, 245), dtype=np.uint8)
+    grid = np.vstack([rows_vis[0], hgap, rows_vis[1], hgap, rows_vis[2]])
+
+    status_tag = "PASS" if qa.get("passed") else "FAIL"
+    sub = (
+        f"[{status_tag}] OpenClosed={float(qa.get('openClosedVsOrigRgbaDiff', 0.0)):.4f} | "
+        f"Outer={float(qa.get('maxOuterRgbaDiff', 0.0)):.4f} | "
+        f"Row={float(qa.get('maxRowOutsideMouthDiff', 0.0)):.4f} | "
+        f"Col={float(qa.get('maxColOutsideEyeDiff', 0.0)):.4f} | "
+        f"Overlap={int(qa.get('eyeMouthOverlapPixels', 0))}"
+    )
+    banner = _draw_header_banner(
+        grid.shape[1],
+        "STEP 4 LITE DIAGNOSTIC: 3x3 INDEPENDENT EYE & MOUTH MATRIX",
+        sub,
+    )
+    save_png_atomic(output_path, np.vstack([banner, grid]))
+
+
+def render_lite_timeline_strip(
+    base_bgra: np.ndarray,
+    lite_result: Any,
+    face_rect: dict[str, int],
+    keyframes: list[dict[str, Any]],
+    output_path: Path,
+) -> None:
+    """工程 4（発話中の瞬き重畳＋閉眼中音声停止検証）キーフレーム比較シートを保存する。"""
+    from .lite_diff import compose_lite_frame
+
+    if not keyframes:
+        return
+
+    card_size = 200
+    cols = 4
+    gap_x = np.full((card_size, 8, 3), (250, 245, 245), dtype=np.uint8)
+    cards: list[np.ndarray] = []
+
+    for kf in keyframes:
+        e_state = str(kf.get("eye", "open"))
+        m_state = str(kf.get("mouth", "closed"))
+        e_ov = lite_result.eyes_half_bgra if e_state == "half" else (lite_result.eyes_closed_bgra if e_state == "closed" else None)
+        m_ov = lite_result.mouth_small_bgra if m_state == "small" else (lite_result.mouth_wide_bgra if m_state == "wide" else None)
+        frame = compose_lite_frame(base_bgra, e_ov, m_ov)
+        label = f"t={int(kf['timeMs'])}ms E:{e_state} M:{m_state}"
+        cards.append(_render_face_card(frame, face_rect, label, card_size))
+
+    row_imgs: list[np.ndarray] = []
+    blank_card = np.full((card_size, card_size, 3), (250, 245, 245), dtype=np.uint8)
+    for start in range(0, len(cards), cols):
+        chunk = cards[start : start + cols]
+        while len(chunk) < cols:
+            chunk.append(blank_card)
+        row_parts: list[np.ndarray] = []
+        for idx, card in enumerate(chunk):
+            if idx > 0:
+                row_parts.append(gap_x)
+            row_parts.append(card)
+        row_imgs.append(np.hstack(row_parts))
+
+    hgap = np.full((8, row_imgs[0].shape[1], 3), (250, 245, 245), dtype=np.uint8)
+    body_parts: list[np.ndarray] = []
+    for r_idx, r_img in enumerate(row_imgs):
+        if r_idx > 0:
+            body_parts.append(hgap)
+        body_parts.append(r_img)
+    body = np.vstack(body_parts)
+    banner = _draw_header_banner(
+        body.shape[1],
+        "STEP 4 LITE TIMELINE STRIP: BLINK + LIPSYNC + STOP DURING BLINK",
+        "Independent 2-track verification keyframes (Section 8 Step 4)",
+    )
+    save_png_atomic(output_path, np.vstack([banner, body]))

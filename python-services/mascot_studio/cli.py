@@ -22,6 +22,7 @@ from .step1_normalize import run_init, run_set_crop
 from .step2_structure import run_detect_structure, run_set_structure
 from .step3_layers import run_separate_layers
 from .step3_noface import parse_strokes, run_generate_noface, run_retouch_noface
+from .step4_lite import LITE_PROVIDERS, run_build_lite_diff
 
 
 def _parse_rect(raw: str) -> dict[str, int]:
@@ -158,6 +159,34 @@ def _build_parser() -> argparse.ArgumentParser:
     p_sep.add_argument("--timeout", type=float, default=DEFAULT_COMFYUI_SEETHROUGH_TIMEOUT_SEC, help="SeeThrough タイムアウト秒数")
     p_sep.add_argument("--expected-revision", type=int, default=None)
 
+    p_lite = sub.add_parser("build-lite-diff", help="Step 4 Lite 原画固定＋局所 4 枚透過差分セット生成")
+    p_lite.add_argument(
+        "--provider",
+        default="triptych",
+        choices=list(LITE_PROVIDERS),
+        help="Lite 差分生成プロバイダ",
+    )
+    p_lite.add_argument("--triptych", default=None, help="triptych 用: 横並び 3 コマ画像パス")
+    p_lite.add_argument("--eyes-half", default=None, help="manual 用: 半目差分画像パス")
+    p_lite.add_argument("--eyes-closed", default=None, help="manual 用: 閉じ目差分画像パス")
+    p_lite.add_argument("--mouth-small", default=None, help="manual 用: 小開口差分画像パス")
+    p_lite.add_argument("--mouth-wide", default=None, help="manual 用: 大開口差分画像パス")
+    p_lite.add_argument("--eye-mask", default=None, help="任意の目編集マスク PNG パス")
+    p_lite.add_argument("--mouth-mask", default=None, help="任意の口編集マスク PNG パス")
+    p_lite.add_argument("--left-eye-rect", default=None, help="画面左目矩形 x,y,width,height")
+    p_lite.add_argument("--right-eye-rect", default=None, help="画面右目矩形 x,y,width,height")
+    p_lite.add_argument("--mouth-rect", default=None, help="口矩形 x,y,width,height")
+    p_lite.add_argument("--wav", default=None, help="任意の PCM WAV ファイルパス（口パクタイムライン生成）")
+    p_lite.add_argument(
+        "--no-preview",
+        action="store_false",
+        dest="build_preview",
+        default=True,
+        help="WebP / HTML プレビュー生成をスキップする",
+    )
+    p_lite.add_argument("--strict-qa", action="store_true", help="3x3 独立性検品不合格時に終了コード 5 で失敗させる")
+    p_lite.add_argument("--expected-revision", type=int, default=None)
+
     return parser
 
 
@@ -272,6 +301,25 @@ def main(argv: list[str] | None = None) -> int:
                 timeout_sec=float(args.timeout) if args.timeout is not None else None,
                 seethrough_quant=args.seethrough_quant,
                 seethrough_offload=bool(args.seethrough_offload),
+            )
+        elif cmd == "build-lite-diff":
+            result = run_build_lite_diff(
+                store,
+                provider=args.provider,
+                triptych_image=args.triptych,
+                eyes_half_image=args.eyes_half,
+                eyes_closed_image=args.eyes_closed,
+                mouth_small_image=args.mouth_small,
+                mouth_wide_image=args.mouth_wide,
+                eye_mask=args.eye_mask,
+                mouth_mask=args.mouth_mask,
+                left_eye_rect=_parse_rect(args.left_eye_rect) if args.left_eye_rect else None,
+                right_eye_rect=_parse_rect(args.right_eye_rect) if args.right_eye_rect else None,
+                mouth_rect=_parse_rect(args.mouth_rect) if args.mouth_rect else None,
+                wav_path=args.wav,
+                build_preview=bool(args.build_preview),
+                strict_qa=bool(args.strict_qa),
+                expected_revision=args.expected_revision,
             )
         else:
             raise InvalidInputError(f"未定義のコマンドです: {cmd}")
