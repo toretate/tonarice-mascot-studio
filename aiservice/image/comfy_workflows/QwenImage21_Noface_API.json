@@ -1,0 +1,151 @@
+{
+    "1": {
+        "class_type": "UNETLoader",
+        "inputs": {
+            "unet_name": "qwen_image_2.1_int8_convrot.safetensors",
+            "weight_dtype": "default"
+        },
+        "_meta": {
+            "title": "Load Diffusion Model"
+        }
+    },
+    "2": {
+        "class_type": "CLIPLoader",
+        "inputs": {
+            "clip_name": "qwen3vl_8b_int8_convrot.safetensors",
+            "type": "qwen_image",
+            "device": "default"
+        },
+        "_meta": {
+            "title": "Load CLIP"
+        }
+    },
+    "3": {
+        "class_type": "VAELoader",
+        "inputs": {
+            "vae_name": "qwen_image_2.1_vae_bf16.safetensors"
+        },
+        "_meta": {
+            "title": "Load VAE"
+        }
+    },
+    "4": {
+        "class_type": "LoraLoaderModelOnly",
+        "inputs": {
+            "model": [
+                "1",
+                0
+            ],
+            "lora_name": "qwen_21\\p_qwen_image_2.1_8step_v0.1.safetensors",
+            "strength_model": 1.0
+        },
+        "_meta": {
+            "title": "LoraLoaderModelOnly"
+        }
+    },
+    "5": {
+        "class_type": "QwenImage21Cache",
+        "inputs": {
+            "model": [
+                "4",
+                0
+            ],
+            "device": "auto",
+            "dtype": "default"
+        },
+        "_meta": {
+            "title": "QwenImage21Cache"
+        }
+    },
+    "10": {
+        "class_type": "LoadImage",
+        "inputs": {
+            "image": "example.png"
+        },
+        "_meta": {
+            "title": "Load Image"
+        }
+    },
+    "20": {
+        "class_type": "TextEncodeQwenImage21",
+        "inputs": {
+            "clip": [
+                "2",
+                0
+            ],
+            "vae": [
+                "3",
+                0
+            ],
+            "prompt": "Edit <image1> to create a clean blank 'noface' anime character base.",
+            "negative_prompt": "",
+            "resolution": 1024,
+            "images.image_1": [
+                "10",
+                0
+            ]
+        },
+        "_meta": {
+            "title": "TextEncodeQwenImage21"
+        }
+    },
+    "30": {
+        "class_type": "KSampler",
+        "inputs": {
+            "seed": 42,
+            "steps": 8,
+            "cfg": 1,
+            "sampler_name": "deis_2m",
+            "scheduler": "simple",
+            "denoise": 1.0,
+            "model": [
+                "5",
+                0
+            ],
+            "positive": [
+                "20",
+                0
+            ],
+            "negative": [
+                "20",
+                1
+            ],
+            "latent_image": [
+                "20",
+                2
+            ]
+        },
+        "_meta": {
+            "title": "KSampler"
+        }
+    },
+    "40": {
+        "class_type": "VAEDecode",
+        "inputs": {
+            "samples": [
+                "30",
+                0
+            ],
+            "vae": [
+                "3",
+                0
+            ]
+        },
+        "_meta": {
+            "title": "VAE Decode"
+        }
+    },
+    "50": {
+        "class_type": "SaveImage",
+        "inputs": {
+            "filename_prefix": "mascot_studio_noface",
+            "images": [
+                "40",
+                0
+            ]
+        },
+        "_meta": {
+            "title": "Save Image"
+        }
+    }
+}

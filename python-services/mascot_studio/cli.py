@@ -87,13 +87,23 @@ def _build_parser() -> argparse.ArgumentParser:
     p_set.add_argument("--expected-revision", type=int, default=None)
 
     p_nof = sub.add_parser("generate-noface", help="Step 3 ベース顔（のっぺらぼう）を生成")
-    p_nof.add_argument("--provider", default="local", choices=["local", "gemini", "openai"], help="のっぺらぼう生成プロバイダ")
+    p_nof.add_argument(
+        "--provider",
+        default="local",
+        choices=["local", "gemini", "openai", "comfyui"],
+        help="のっぺらぼう生成プロバイダ",
+    )
     p_nof.add_argument("--engine", default=None, help="互換用（--provider と同義）")
-    p_nof.add_argument("--model", default=None, help="クラウド画像編集モデル名")
-    p_nof.add_argument("--base-url", default=None, help="画像編集エンドポイント URL")
+    p_nof.add_argument("--model", default=None, help="クラウド画像編集モデル名 / ComfyUI diffusion model 名")
+    p_nof.add_argument("--base-url", default=None, help="画像編集エンドポイント / ComfyUI ベース URL")
     p_nof.add_argument("--api-key-env", default=None, help="API キーを参照する任意の環境変数名")
     p_nof.add_argument("--env-file", default=None, help="API キー参照用の .env ファイルパス")
-    p_nof.add_argument("--timeout", type=float, default=DEFAULT_CLOUD_IMAGE_TIMEOUT_SEC, help="画像編集 API タイムアウト秒数")
+    p_nof.add_argument("--timeout", type=float, default=None, help="API / ワークフロー タイムアウト秒数")
+    p_nof.add_argument("--workflow", default=None, help="ComfyUI API 形式ワークフロー JSON パス")
+    p_nof.add_argument("--comfy-image-node", default=None, help="ComfyUI LoadImage ノード ID（':' 区切り対応）")
+    p_nof.add_argument("--comfy-prompt-node", default=None, help="ComfyUI プロンプトノード ID（':' 区切り対応）")
+    p_nof.add_argument("--comfy-seed-node", default=None, help="ComfyUI シードノード ID（':' 区切り対応）")
+    p_nof.add_argument("--seed", type=int, default=None, help="ComfyUI シード値")
     p_nof.add_argument("--expected-revision", type=int, default=None)
 
     p_ret = sub.add_parser("retouch-noface", help="Step 3 座標指定ストロークで手動補正")
@@ -182,7 +192,12 @@ def main(argv: list[str] | None = None) -> int:
                 base_url=args.base_url,
                 api_key_env=args.api_key_env,
                 env_file=args.env_file,
-                timeout_sec=float(args.timeout),
+                timeout_sec=float(args.timeout) if args.timeout is not None else None,
+                workflow_path=args.workflow,
+                comfy_image_node=args.comfy_image_node,
+                comfy_prompt_node=args.comfy_prompt_node,
+                comfy_seed_node=args.comfy_seed_node,
+                seed=args.seed,
             )
         elif cmd == "retouch-noface":
             result = run_retouch_noface(

@@ -3,15 +3,15 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import cv2
 import numpy as np
 
-from .constants import DEFAULT_CLOUD_IMAGE_TIMEOUT_SEC
+from .constants import DEFAULT_CLOUD_IMAGE_TIMEOUT_SEC, DEFAULT_COMFYUI_TIMEOUT_SEC
 from .diagnostics import render_noface_diff
 from .errors import InvalidInputError
-from .http_client import JsonTransportFn, MultipartTransportFn
+from .http_client import GetBytesTransportFn, GetJsonTransportFn, JsonTransportFn, MultipartTransportFn
 from .image_io import load_validated_rgba, save_png_atomic
 from .noface_providers import NofaceGenerator, create_noface_generator
 from .project_store import ProjectStore
@@ -212,22 +212,43 @@ def run_generate_noface(
     base_url: str | None = None,
     api_key_env: str | None = None,
     env_file: str | Path | None = None,
-    timeout_sec: float = DEFAULT_CLOUD_IMAGE_TIMEOUT_SEC,
+    timeout_sec: float | None = None,
     transport: JsonTransportFn | None = None,
     multipart_transport: MultipartTransportFn | None = None,
     generator: NofaceGenerator | None = None,
+    workflow_path: str | Path | None = None,
+    comfy_image_node: str | None = None,
+    comfy_prompt_node: str | None = None,
+    comfy_seed_node: str | None = None,
+    seed: int | None = None,
+    get_json_transport: GetJsonTransportFn | None = None,
+    get_bytes_transport: GetBytesTransportFn | None = None,
+    sleep_fn: Callable[[float], None] | None = None,
 ) -> dict[str, Any]:
     """Step 3 のっぺらぼう生成・頭体分離・スコア計算・3 面比較診断 PNG 出力を NofaceGenerator 経由で実行する。"""
     effective_provider = engine or provider
+    effective_timeout = (
+        float(timeout_sec)
+        if timeout_sec is not None
+        else (DEFAULT_COMFYUI_TIMEOUT_SEC if effective_provider == "comfyui" else DEFAULT_CLOUD_IMAGE_TIMEOUT_SEC)
+    )
     active_generator = generator or create_noface_generator(
         provider=effective_provider,
         model=model,
         base_url=base_url,
         api_key_env=api_key_env,
         env_file=env_file,
-        timeout_sec=timeout_sec,
+        timeout_sec=effective_timeout,
         transport=transport,
         multipart_transport=multipart_transport,
+        workflow_path=workflow_path,
+        comfy_image_node=comfy_image_node,
+        comfy_prompt_node=comfy_prompt_node,
+        comfy_seed_node=comfy_seed_node,
+        seed=seed,
+        get_json_transport=get_json_transport,
+        get_bytes_transport=get_bytes_transport,
+        sleep_fn=sleep_fn,
     )
 
     with store.locked():
@@ -282,7 +303,7 @@ def run_generate_noface(
                 store.resolve_rel(diag_rel),
             )
 
-            data["step3_noface"] = {
+            step3_entry: dict[str, Any] = {
                 "generation": gen_num,
                 "dependsOn": {
                     "step1": step1.get("generation"),
@@ -302,6 +323,9 @@ def run_generate_noface(
                 "diagnostic": diag_rel,
                 "stale": False,
             }
+            if isinstance(gen_result.metadata, dict) and gen_result.metadata.get("workflow"):
+                step3_entry["workflow"] = gen_result.metadata["workflow"]
+            data["step3_noface"] = step3_entry
             store.mark_downstream_stale(data, from_step=3)
             saved = store.save_atomic(data)
         except Exception:

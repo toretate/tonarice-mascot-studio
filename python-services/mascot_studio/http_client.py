@@ -21,6 +21,8 @@ MultipartTransportFn = Callable[
     [str, dict[str, str], dict[str, str], list[tuple[str, str, str, bytes]], float],
     tuple[int, dict[str, Any]],
 ]
+GetJsonTransportFn = Callable[[str, dict[str, str], float], tuple[int, dict[str, Any]]]
+GetBytesTransportFn = Callable[[str, dict[str, str], float], tuple[int, bytes]]
 
 
 def sanitize_secret(text: str, secret: str | None) -> str:
@@ -144,23 +146,51 @@ def default_post_multipart(
         return status, json.loads(raw)
 
 
+def default_get_json(
+    url: str,
+    headers: dict[str, str],
+    timeout_sec: float,
+) -> tuple[int, dict[str, Any]]:
+    """標準ライブラリ urllib を用いて JSON GET を実行する。"""
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+        status = int(getattr(resp, "status", 200))
+        raw = resp.read().decode("utf-8")
+        return status, json.loads(raw)
+
+
+def default_get_bytes(
+    url: str,
+    headers: dict[str, str],
+    timeout_sec: float,
+) -> tuple[int, bytes]:
+    """標準ライブラリ urllib を用いてバイナリ GET を実行する。"""
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+        status = int(getattr(resp, "status", 200))
+        return status, resp.read()
+
+
 def _execute_logged_request(
     provider: str,
     label: str,
     model: str,
     url: str,
     api_key: str,
-    call_fn: Callable[[], tuple[int, dict[str, Any]]],
-) -> dict[str, Any]:
+    call_fn: Callable[[], tuple[int, Any]],
+    quiet: bool = False,
+) -> Any:
     """外部通信の前後ログを記録し、タイムアウト・接続エラー・HTTP エラーを分離捕捉する。"""
     safe_url = sanitize_secret(url, api_key)
-    print(f"[cloud_http] request provider={provider} model={model} url={safe_url}", file=sys.stderr)
+    if not quiet:
+        print(f"[cloud_http] request provider={provider} model={model} url={safe_url}", file=sys.stderr)
     t0 = time.monotonic()
 
     try:
         status, data = call_fn()
         elapsed_ms = int(round((time.monotonic() - t0) * 1000))
-        print(f"[cloud_http] response provider={provider} status={status} elapsedMs={elapsed_ms}", file=sys.stderr)
+        if not quiet:
+            print(f"[cloud_http] response provider={provider} status={status} elapsedMs={elapsed_ms}", file=sys.stderr)
         return data
     except (TimeoutError, socket.timeout) as exc:
         print(f"[cloud_http] {label}との接続タイムアウト", file=sys.stderr)
@@ -236,4 +266,50 @@ def post_multipart_with_logging(
         url=url,
         api_key=api_key,
         call_fn=lambda: sender(url, headers, fields, files, timeout_sec),
+    )
+
+
+def get_json_with_logging(
+    provider: str,
+    label: str,
+    model: str,
+    url: str,
+    headers: dict[str, str],
+    api_key: str,
+    timeout_sec: float,
+    transport: GetJsonTransportFn | None = None,
+    quiet: bool = False,
+) -> dict[str, Any]:
+    """ログ・エラー分離付きで JSON GET を実行する。"""
+    sender = transport or default_get_json
+    return _execute_logged_request(
+        provider=provider,
+        label=label,
+        model=model,
+        url=url,
+        api_key=api_key,
+        call_fn=lambda: sender(url, headers, timeout_sec),
+        quiet=quiet,
+    )
+
+
+def get_bytes_with_logging(
+    provider: str,
+    label: str,
+    model: str,
+    url: str,
+    headers: dict[str, str],
+    api_key: str,
+    timeout_sec: float,
+    transport: GetBytesTransportFn | None = None,
+) -> bytes:
+    """ログ・エラー分離付きでバイナリ GET を実行する。"""
+    sender = transport or default_get_bytes
+    return _execute_logged_request(
+        provider=provider,
+        label=label,
+        model=model,
+        url=url,
+        api_key=api_key,
+        call_fn=lambda: sender(url, headers, timeout_sec),
     )

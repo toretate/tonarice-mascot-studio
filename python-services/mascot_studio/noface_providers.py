@@ -5,18 +5,24 @@ from __future__ import annotations
 import base64
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Callable, Protocol, runtime_checkable
 
 import cv2
 import numpy as np
 
+from .comfyui_client import ComfyUiClient
 from .constants import (
     DEFAULT_CLOUD_IMAGE_TIMEOUT_SEC,
+    DEFAULT_COMFYUI_BASE_URL,
+    DEFAULT_COMFYUI_QWEN21_UNET,
+    DEFAULT_COMFYUI_TIMEOUT_SEC,
     DEFAULT_GEMINI_IMAGE_MODEL,
     DEFAULT_OPENAI_IMAGE_MODEL,
 )
 from .errors import CloudApiError, InvalidInputError
 from .http_client import (
+    GetBytesTransportFn,
+    GetJsonTransportFn,
     JsonTransportFn,
     MultipartTransportFn,
     post_json_with_logging,
@@ -217,13 +223,16 @@ def composite_pixel_locked_face(
     return result
 
 
-def _build_noface_edit_prompt() -> str:
-    return (
+def _build_noface_edit_prompt(for_qwen21: bool = False) -> str:
+    prefix = "Edit <image1> as an anime character face image to create a clean blank 'noface' base.\n" if for_qwen21 else (
         "Edit this anime character face image to create a clean blank 'noface' base.\n"
-        "Remove ONLY the eyebrows, eyes, eyelashes, nose, mouth, and cheek blush inside the face.\n"
-        "Fill those removed areas smoothly with matching skin tone, soft shading, and gradients.\n"
-        "CRITICAL: Keep the bangs/front hair, side hair, ears, chin outline, hat, clothes, background, "
-        "exact scale, and exact position 100% identical to the input image. Do NOT crop, zoom, or shift."
+    )
+    return (
+        prefix
+        + "Remove ONLY the eyebrows, eyes, eyelashes, nose, mouth, and cheek blush inside the face.\n"
+        + "Fill those removed areas smoothly with matching skin tone, soft shading, and gradients.\n"
+        + "CRITICAL: Keep the bangs/front hair, side hair, ears, chin outline, hat, clothes, background, "
+        + "exact scale, and exact position 100% identical to the input image. Do NOT crop, zoom, or shift."
     )
 
 
@@ -374,19 +383,97 @@ class OpenAiNofaceGenerator:
         )
 
 
+class ComfyUiNofaceGenerator:
+    """ローカル ComfyUI API（Qwen Image 2.1 等）を用いたのっぺらぼう生成（Pixel-lock 合成付き）。"""
+
+    provider_id = "comfyui"
+
+    def __init__(
+        self,
+        base_url: str = DEFAULT_COMFYUI_BASE_URL,
+        model: str | None = None,
+        workflow_path: str | Path | None = None,
+        comfy_image_node: str | None = None,
+        comfy_prompt_node: str | None = None,
+        comfy_seed_node: str | None = None,
+        seed: int | None = None,
+        timeout_sec: float = DEFAULT_COMFYUI_TIMEOUT_SEC,
+        json_transport: JsonTransportFn | None = None,
+        multipart_transport: MultipartTransportFn | None = None,
+        get_json_transport: GetJsonTransportFn | None = None,
+        get_bytes_transport: GetBytesTransportFn | None = None,
+        sleep_fn: Callable[[float], None] | None = None,
+    ) -> None:
+        self.base_url = base_url.strip()
+        self.model = model
+        self.workflow_path = workflow_path
+        self.comfy_image_node = comfy_image_node
+        self.comfy_prompt_node = comfy_prompt_node
+        self.comfy_seed_node = comfy_seed_node
+        self.seed = seed
+        self.timeout_sec = timeout_sec
+        self.client = ComfyUiClient(
+            base_url=self.base_url,
+            timeout_sec=timeout_sec,
+            json_transport=json_transport,
+            multipart_transport=multipart_transport,
+            get_json_transport=get_json_transport,
+            get_bytes_transport=get_bytes_transport,
+            sleep_fn=sleep_fn,
+        )
+
+    def generate(self, src_bgra: np.ndarray, face_rect: dict[str, int]) -> NofaceGenerationResult:
+        crop_png_bytes, geom = prepare_square_face_crop(src_bgra, face_rect, target_square_size=1024)
+        edited_bytes, wf_meta = self.client.run_workflow(
+            crop_png_bytes,
+            _build_noface_edit_prompt(for_qwen21=True),
+            workflow_path=self.workflow_path,
+            model=self.model,
+            seed=self.seed,
+            image_node_id=self.comfy_image_node,
+            prompt_node_id=self.comfy_prompt_node,
+            seed_node_id=self.comfy_seed_node,
+        )
+        composited = composite_pixel_locked_face(src_bgra, edited_bytes, geom, face_rect)
+        resolved_model = (
+            self.model
+            or (Path(self.workflow_path).name if self.workflow_path is not None else DEFAULT_COMFYUI_QWEN21_UNET)
+        )
+        return NofaceGenerationResult(
+            full_noface_bgra=composited,
+            provider_id="comfyui",
+            model=resolved_model,
+            metadata={"cropGeom": geom, "pixelLocked": True, **wf_meta},
+        )
+
+
 def create_noface_generator(
     provider: str = "local",
     model: str | None = None,
     base_url: str | None = None,
     api_key_env: str | None = None,
     env_file: str | Path | None = None,
-    timeout_sec: float = DEFAULT_CLOUD_IMAGE_TIMEOUT_SEC,
+    timeout_sec: float | None = None,
     transport: JsonTransportFn | None = None,
     multipart_transport: MultipartTransportFn | None = None,
+    workflow_path: str | Path | None = None,
+    comfy_image_node: str | None = None,
+    comfy_prompt_node: str | None = None,
+    comfy_seed_node: str | None = None,
+    seed: int | None = None,
+    get_json_transport: GetJsonTransportFn | None = None,
+    get_bytes_transport: GetBytesTransportFn | None = None,
+    sleep_fn: Callable[[float], None] | None = None,
 ) -> NofaceGenerator:
     """プロバイダ名と接続設定から NofaceGenerator 実装を生成する。"""
     if provider == "local":
         return LocalNofaceGenerator()
+
+    effective_timeout = (
+        float(timeout_sec)
+        if timeout_sec is not None
+        else (DEFAULT_COMFYUI_TIMEOUT_SEC if provider == "comfyui" else DEFAULT_CLOUD_IMAGE_TIMEOUT_SEC)
+    )
 
     if provider == "gemini":
         env_keys = (api_key_env,) if api_key_env else ("GEMINI_API_KEY", "GOOGLE_GENERATIVE_AI_API_KEY", "GOOGLE_API_KEY")
@@ -394,7 +481,7 @@ def create_noface_generator(
         return GeminiNofaceGenerator(
             api_key=key,
             model=model or DEFAULT_GEMINI_IMAGE_MODEL,
-            timeout_sec=timeout_sec,
+            timeout_sec=effective_timeout,
             transport=transport,
         )
 
@@ -406,8 +493,25 @@ def create_noface_generator(
             api_key=key,
             model=model or DEFAULT_OPENAI_IMAGE_MODEL,
             base_url=endpoint,
-            timeout_sec=timeout_sec,
+            timeout_sec=effective_timeout,
             multipart_transport=multipart_transport,
+        )
+
+    if provider == "comfyui":
+        return ComfyUiNofaceGenerator(
+            base_url=base_url or DEFAULT_COMFYUI_BASE_URL,
+            model=model,
+            workflow_path=workflow_path,
+            comfy_image_node=comfy_image_node,
+            comfy_prompt_node=comfy_prompt_node,
+            comfy_seed_node=comfy_seed_node,
+            seed=seed,
+            timeout_sec=effective_timeout,
+            json_transport=transport,
+            multipart_transport=multipart_transport,
+            get_json_transport=get_json_transport,
+            get_bytes_transport=get_bytes_transport,
+            sleep_fn=sleep_fn,
         )
 
     raise InvalidInputError(f"未対応の noface 生成プロバイダです: {provider}")

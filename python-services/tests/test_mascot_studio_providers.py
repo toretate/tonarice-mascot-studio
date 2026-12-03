@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import urllib.error
 from pathlib import Path
 
 import cv2
@@ -11,7 +12,9 @@ import numpy as np
 import pytest
 
 from mascot_studio.cli import main as cli_main
+from mascot_studio.comfyui_client import load_and_patch_comfy_workflow
 from mascot_studio.constants import EXIT_OK
+from mascot_studio.errors import CloudApiError, InvalidInputError
 from mascot_studio.image_io import save_png_atomic
 from mascot_studio.noface_providers import NofaceGenerationResult, NofaceGenerator
 from mascot_studio.project_store import ProjectStore
@@ -232,3 +235,179 @@ def test_generate_noface_openai_multipart編集応答を顔枠内へPixel_lock�
     assert captured["fields"]["size"] == "1024x1024"
     assert captured["files"][0][0] == "image[]"
     assert Path(res["diagnostic"]).is_file()
+
+
+def test_generate_noface_comfyui_既定ワークフローでアップロードから履歴ポーリング取得とPixel_lock合成まで完了できる(
+    tmp_path: Path,
+) -> None:
+    store = _init_project(tmp_path, project_id="proj_comfy_ok")
+    cli_main(
+        [
+            "--workspace", str(store.workspace_root),
+            "--owner", store.owner_id,
+            "--project", store.project_id,
+            "set-structure", "--face", "350,190,320,300", "--neck-pivot", "512,520",
+        ]
+    )
+
+    edited_img = np.full((1024, 1024, 3), (232, 225, 245), dtype=np.uint8)
+    ok, buf = cv2.imencode(".png", edited_img)
+    assert ok
+    edited_png_bytes = buf.tobytes()
+
+    captured: dict = {"history_calls": 0}
+
+    def fake_upload(url: str, headers: dict, fields: dict, files: list, timeout: float):
+        captured["upload_url"] = url
+        captured["upload_fields"] = fields
+        captured["upload_files"] = files
+        return 200, {"name": "uploaded_face.png", "subfolder": "", "type": "input"}
+
+    def fake_prompt(url: str, headers: dict, payload: dict, timeout: float):
+        captured["prompt_url"] = url
+        captured["prompt_payload"] = payload
+        return 200, {"prompt_id": "pid-123", "number": 1, "node_errors": {}}
+
+    def fake_history(url: str, headers: dict, timeout: float):
+        captured["history_calls"] += 1
+        captured["history_url"] = url
+        if captured["history_calls"] == 1:
+            return 200, {}
+        return 200, {
+            "pid-123": {
+                "status": {"status_str": "success", "completed": True},
+                "outputs": {
+                    "50": {
+                        "images": [
+                            {"filename": "out_face.png", "subfolder": "sub", "type": "output"}
+                        ]
+                    }
+                },
+            }
+        }
+
+    def fake_view(url: str, headers: dict, timeout: float):
+        captured["view_url"] = url
+        return 200, edited_png_bytes
+
+    res = run_generate_noface(
+        store,
+        provider="comfyui",
+        seed=42,
+        multipart_transport=fake_upload,
+        transport=fake_prompt,
+        get_json_transport=fake_history,
+        get_bytes_transport=fake_view,
+        sleep_fn=lambda _: None,
+    )
+
+    assert res["success"] is True
+    assert res["step3"]["provider"] == "comfyui"
+    assert res["step3"]["workflow"] == "builtin:qwen_image_2.1"
+    assert res["scores"]["outerDiffRgba"] == 0.0
+    assert captured["upload_url"].endswith("/upload/image")
+    assert captured["prompt_url"].endswith("/prompt")
+    assert captured["history_calls"] == 2
+    assert "filename=out_face.png" in captured["view_url"]
+    assert "subfolder=sub" in captured["view_url"]
+    assert captured["prompt_payload"]["prompt"]["10"]["inputs"]["image"] == "uploaded_face.png"
+    assert "<image1>" in captured["prompt_payload"]["prompt"]["20"]["inputs"]["prompt"]
+    assert captured["prompt_payload"]["prompt"]["30"]["inputs"]["seed"] == 42
+    assert Path(res["diagnostic"]).is_file()
+
+
+def test_comfyui_workflow_コロン区切りノードIDのカスタムAPIワークフローへ画像とプロンプトとシードを差し込める(
+    tmp_path: Path,
+) -> None:
+    wf_path = tmp_path / "custom_api.json"
+    wf_path.write_text(
+        json.dumps(
+            {
+                "9": {
+                    "class_type": "SaveImage",
+                    "inputs": {"filename_prefix": "out", "images": ["29:40", 0]},
+                },
+                "41": {
+                    "class_type": "LoadImage",
+                    "inputs": {"image": "old.png"},
+                },
+                "29:68": {
+                    "class_type": "TextEncodeQwenImageEditPlus",
+                    "inputs": {"prompt": "old prompt"},
+                    "_meta": {"title": "TextEncodeQwenImageEditPlus (Positive)"},
+                },
+                "29:65": {
+                    "class_type": "KSampler",
+                    "inputs": {"seed": 1, "steps": 4},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    graph, out_ids = load_and_patch_comfy_workflow(
+        wf_path,
+        uploaded_image="cropped.png",
+        prompt_text="new noface prompt",
+        seed=777,
+        image_node_id="41",
+        prompt_node_id="29:68",
+        seed_node_id="29:65",
+    )
+
+    assert graph["41"]["inputs"]["image"] == "cropped.png"
+    assert graph["29:68"]["inputs"]["prompt"] == "new noface prompt"
+    assert graph["29:65"]["inputs"]["seed"] == 777
+    assert out_ids == ["9"]
+
+
+def test_comfyui_workflow_UI形式ワークフローJSONは入力不正エラーで拒否される(tmp_path: Path) -> None:
+    ui_path = tmp_path / "ui_workflow.json"
+    ui_path.write_text(
+        json.dumps({"nodes": [{"id": 1, "type": "LoadImage"}], "links": []}),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(InvalidInputError) as exc_info:
+        load_and_patch_comfy_workflow(
+            ui_path,
+            uploaded_image="cropped.png",
+            prompt_text="remove face",
+            seed=123,
+        )
+
+    assert "API 形式" in exc_info.value.message
+
+
+def test_generate_noface_comfyui_接続エラーとタイムアウトを分離してCloudApiErrorを送出する(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    store = _init_project(tmp_path, project_id="proj_comfy_err")
+    cli_main(
+        [
+            "--workspace", str(store.workspace_root),
+            "--owner", store.owner_id,
+            "--project", store.project_id,
+            "set-structure", "--face", "350,190,320,300", "--neck-pivot", "512,520",
+        ]
+    )
+
+    def fail_conn(url: str, headers: dict, fields: dict, files: list, timeout: float):
+        raise urllib.error.URLError("connection refused")
+
+    with pytest.raises(CloudApiError) as err_conn:
+        run_generate_noface(store, provider="comfyui", multipart_transport=fail_conn)
+    assert err_conn.value.code == "CLOUD_API_ERROR"
+    assert "ComfyUIとの接続エラー" in err_conn.value.message
+
+    def fail_timeout(url: str, headers: dict, fields: dict, files: list, timeout: float):
+        raise TimeoutError("timed out")
+
+    with pytest.raises(CloudApiError) as err_timeout:
+        run_generate_noface(store, provider="comfyui", multipart_transport=fail_timeout)
+    assert err_timeout.value.code == "CLOUD_API_TIMEOUT"
+    assert "ComfyUIとの接続タイムアウト" in err_timeout.value.message
+
+    stderr_text = capsys.readouterr().err
+    assert "ComfyUIとの接続エラー" in stderr_text
+    assert "ComfyUIとの接続タイムアウト" in stderr_text

@@ -38,5 +38,14 @@ DEFAULT_OLLAMA_BASE_URL = "http://127.0.0.1:11434/v1/chat/completions"
 DEFAULT_CLOUD_TIMEOUT_SEC = 30.0
 DEFAULT_CLOUD_IMAGE_TIMEOUT_SEC = 90.0
 
+# ComfyUI ローカル生成プロバイダの既定設定
+DEFAULT_COMFYUI_BASE_URL = "http://127.0.0.1:8188"
+DEFAULT_COMFYUI_TIMEOUT_SEC = 180.0
+DEFAULT_COMFYUI_POLL_INTERVAL_SEC = 0.75
+DEFAULT_COMFYUI_QWEN21_UNET = "qwen_image_2.1_int8_convrot.safetensors"
+DEFAULT_COMFYUI_QWEN21_CLIP = "qwen3vl_8b_int8_convrot.safetensors"
+DEFAULT_COMFYUI_QWEN21_VAE = "qwen_image_2.1_vae_bf16.safetensors"
+DEFAULT_COMFYUI_QWEN21_LORA = r"qwen_21\p_qwen_image_2.1_8step_v0.1.safetensors"
+
 # 許可される識別子パターン
 IDENTIFIER_PATTERN = r"^[a-zA-Z0-9_-]{1,64}$"
