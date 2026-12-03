@@ -1,0 +1,207 @@
+"""mascot-studio Headless CLI エントリポイント。"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+from .constants import DEFAULT_CLOUD_IMAGE_TIMEOUT_SEC, DEFAULT_CLOUD_TIMEOUT_SEC, EXIT_ERROR, EXIT_OK
+from .errors import InvalidInputError, StudioError
+from .project_store import ProjectStore
+from .step1_normalize import run_init, run_set_crop
+from .step2_structure import run_detect_structure, run_set_structure
+from .step3_noface import parse_strokes, run_generate_noface, run_retouch_noface
+
+
+def _parse_rect(raw: str) -> dict[str, int]:
+    parts = [p.strip() for p in raw.split(",")]
+    if len(parts) != 4:
+        raise InvalidInputError(f"矩形は 'x,y,width,height' 形式で指定してください: {raw}")
+    try:
+        x, y, w, h = [int(p) for p in parts]
+    except ValueError as exc:
+        raise InvalidInputError(f"矩形座標は整数で指定してください: {raw}") from exc
+    return {"x": x, "y": y, "width": w, "height": h}
+
+
+def _parse_point(raw: str) -> dict[str, int]:
+    parts = [p.strip() for p in raw.split(",")]
+    if len(parts) != 2:
+        raise InvalidInputError(f"座標は 'x,y' 形式で指定してください: {raw}")
+    try:
+        x, y = int(parts[0]), int(parts[1])
+    except ValueError as exc:
+        raise InvalidInputError(f"座標は整数で指定してください: {raw}") from exc
+    return {"x": x, "y": y}
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="mascot_studio", description="tonarice 次期マスコット制作 CLI")
+    parser.add_argument("--workspace", required=True, help="作業ルートディレクトリ (work/)")
+    parser.add_argument("--owner", required=True, help="所有者 ID")
+    parser.add_argument("--project", required=True, help="プロジェクト ID")
+
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    sub.add_parser("inspect", help="プロジェクトの現在状態を取得する")
+
+    p_init = sub.add_parser("init", help="新規プロジェクト作成と Step 1 正規化")
+    p_init.add_argument("--image", required=True, help="入力立ち絵画像パス")
+    p_init.add_argument("--back", default=None, help="任意の後ろ姿画像パス")
+    p_init.add_argument("--name", default="", help="マスコット表示名")
+    p_init.add_argument("--crop", default=None, help="切り抜き矩形 x,y,width,height")
+    p_init.add_argument("--remove-bg", action="store_true", help="非透過画像時に背景除去モデルを要求")
+
+    p_crop = sub.add_parser("set-crop", help="Step 1 切り抜き範囲を数値更新")
+    p_crop.add_argument("--crop", required=True, help="切り抜き矩形 x,y,width,height")
+    p_crop.add_argument("--expected-revision", type=int, default=None, help="楽観ロック用リビジョン")
+
+    p_det = sub.add_parser("detect-structure", help="Step 2 顔領域・首ピボット・漫符アンカーを初期推定")
+    p_det.add_argument("--require-model", action="store_true", help="ローカル顔検出モデル未配置時に終了コード 4")
+    p_det.add_argument("--head-split-mode", default="simple_split", choices=["none", "simple_split"])
+    p_det.add_argument(
+        "--provider",
+        default="local",
+        choices=["local", "gemini", "openai", "openrouter", "lmstudio", "ollama", "openai-compatible"],
+        help="構造推定プロバイダ",
+    )
+    p_det.add_argument("--model", default=None, help="外部・ローカル VLM/GLM 使用時のモデル名")
+    p_det.add_argument("--base-url", default=None, help="OpenAI 互換ルータ / ローカル LLM のベース URL")
+    p_det.add_argument("--api-key-env", default=None, help="API キーを参照する任意の環境変数名")
+    p_det.add_argument("--coord-space", default="auto", choices=["auto", "normalized_1000", "pixel"], help="出力座標系")
+    p_det.add_argument("--env-file", default=None, help="API キー参照用の .env ファイルパス")
+    p_det.add_argument("--timeout", type=float, default=DEFAULT_CLOUD_TIMEOUT_SEC, help="API タイムアウト秒数")
+    p_det.add_argument("--expected-revision", type=int, default=None)
+
+    p_set = sub.add_parser("set-structure", help="Step 2 構造座標を数値更新")
+    p_set.add_argument("--face", default=None, help="顔矩形 x,y,width,height")
+    p_set.add_argument("--neck-pivot", default=None, help="首ピボット x,y")
+    p_set.add_argument("--neck-split-y", type=int, default=None, help="頭体分割 Y 座標")
+    p_set.add_argument("--head-split-mode", default=None, choices=["none", "simple_split"])
+    p_set.add_argument("--anchor-top", default=None, help="頭上漫符アンカー x,y")
+    p_set.add_argument("--anchor-right", default=None, help="右こめかみアンカー x,y")
+    p_set.add_argument("--anchor-left", default=None, help="左こめかみアンカー x,y")
+    p_set.add_argument("--expected-revision", type=int, default=None)
+
+    p_nof = sub.add_parser("generate-noface", help="Step 3 ベース顔（のっぺらぼう）を生成")
+    p_nof.add_argument("--provider", default="local", choices=["local", "gemini", "openai"], help="のっぺらぼう生成プロバイダ")
+    p_nof.add_argument("--engine", default=None, help="互換用（--provider と同義）")
+    p_nof.add_argument("--model", default=None, help="クラウド画像編集モデル名")
+    p_nof.add_argument("--base-url", default=None, help="画像編集エンドポイント URL")
+    p_nof.add_argument("--api-key-env", default=None, help="API キーを参照する任意の環境変数名")
+    p_nof.add_argument("--env-file", default=None, help="API キー参照用の .env ファイルパス")
+    p_nof.add_argument("--timeout", type=float, default=DEFAULT_CLOUD_IMAGE_TIMEOUT_SEC, help="画像編集 API タイムアウト秒数")
+    p_nof.add_argument("--expected-revision", type=int, default=None)
+
+    p_ret = sub.add_parser("retouch-noface", help="Step 3 座標指定ストロークで手動補正")
+    p_ret.add_argument("--tool", default="brush", choices=["brush", "eraser"])
+    p_ret.add_argument("--strokes", required=True, help="x,y,r;x2,y2,r2 形式")
+    p_ret.add_argument("--expected-revision", type=int, default=None)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI を実行し、stdout へ結果 JSON、stderr へ診断ログを出力する。"""
+    parser = _build_parser()
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as exc:
+        return int(exc.code) if isinstance(exc.code, int) and exc.code != 0 else 2
+
+    try:
+        store = ProjectStore(Path(args.workspace), args.owner, args.project)
+        cmd = args.command
+        result: dict[str, Any]
+
+        if cmd == "inspect":
+            data = store.load()
+            result = {
+                "success": True,
+                "command": "inspect",
+                "project": data,
+                "projectDir": str(store.project_dir),
+            }
+        elif cmd == "init":
+            crop = _parse_rect(args.crop) if args.crop else None
+            result = run_init(
+                store,
+                image_path=args.image,
+                name=args.name or args.project,
+                crop=crop,
+                back_image_path=args.back,
+                remove_bg=bool(args.remove_bg),
+            )
+        elif cmd == "set-crop":
+            result = run_set_crop(
+                store,
+                crop=_parse_rect(args.crop),
+                expected_revision=args.expected_revision,
+            )
+        elif cmd == "detect-structure":
+            result = run_detect_structure(
+                store,
+                require_model=bool(args.require_model),
+                head_split_mode=args.head_split_mode,
+                expected_revision=args.expected_revision,
+                provider=args.provider,
+                model=args.model,
+                base_url=args.base_url,
+                api_key_env=args.api_key_env,
+                env_file=args.env_file,
+                timeout_sec=float(args.timeout),
+                coord_space=args.coord_space,
+            )
+        elif cmd == "set-structure":
+            anchors: dict[str, dict[str, int]] = {}
+            if args.anchor_top:
+                anchors["top"] = _parse_point(args.anchor_top)
+            if args.anchor_right:
+                anchors["rightTemple"] = _parse_point(args.anchor_right)
+            if args.anchor_left:
+                anchors["leftTemple"] = _parse_point(args.anchor_left)
+            result = run_set_structure(
+                store,
+                face_rect=_parse_rect(args.face) if args.face else None,
+                neck_pivot=_parse_point(args.neck_pivot) if args.neck_pivot else None,
+                neck_split_y=args.neck_split_y,
+                head_split_mode=args.head_split_mode,
+                effect_anchors=anchors or None,
+                expected_revision=args.expected_revision,
+            )
+        elif cmd == "generate-noface":
+            result = run_generate_noface(
+                store,
+                engine=args.engine,
+                expected_revision=args.expected_revision,
+                provider=args.provider,
+                model=args.model,
+                base_url=args.base_url,
+                api_key_env=args.api_key_env,
+                env_file=args.env_file,
+                timeout_sec=float(args.timeout),
+            )
+        elif cmd == "retouch-noface":
+            result = run_retouch_noface(
+                store,
+                tool=args.tool,
+                strokes=parse_strokes(args.strokes),
+                expected_revision=args.expected_revision,
+            )
+        else:
+            raise InvalidInputError(f"未定義のコマンドです: {cmd}")
+
+        print(json.dumps(result, ensure_ascii=False))
+        return EXIT_OK
+    except StudioError as exc:
+        print(f"[mascot_studio] {exc.code}: {exc.message}", file=sys.stderr)
+        print(json.dumps(exc.to_dict(), ensure_ascii=False))
+        return exc.exit_code
+    except Exception as exc:
+        err = StudioError("INTERNAL_ERROR", str(exc), EXIT_ERROR)
+        print(f"[mascot_studio] INTERNAL_ERROR: {exc}", file=sys.stderr)
+        print(json.dumps(err.to_dict(), ensure_ascii=False))
+        return EXIT_ERROR
