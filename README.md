@@ -94,6 +94,14 @@ npm run build
   npm run dev        # 開発サーバー (http://localhost:3000) をブラウザで開く
   ```
 
+- **ブラウザマスコットエディタ**:
+  ```bash
+  cd mascot-editor
+  npm run dev
+  ```
+  ターミナルに表示される [エディタの URL](http://localhost:3000/mascot-editor/) を開きます。エディタ用に起動した Nitro では、ルート URL もエディタに移動します。同じポートにエディタ対応の Nitro が起動済みの場合は、起動中のサーバーのエディタ URL が表示されます。
+  既存のマスコットを選ぶか新規作成し、画像を開いて切り抜きます。「立ち絵として保存」を押すと、現在のログインユーザーのマスコットに立ち絵が追加されます。tonarice を読み直すと選択済みの立ち絵として表示されます。画像単体の PNG ダウンロードもできます。
+
 - **Android WebView版**:
   Android Studio で `android/` を開き、接続先設定画面で URL を入力するか、Nuxt 起動時に表示される QR コードをカメラで読み取ります。詳細は [android/README.md](android/README.md) と [Android 仕様書](docs/specs/Android.md) を参照してください。
 

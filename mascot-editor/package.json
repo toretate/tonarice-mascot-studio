@@ -1,0 +1,7 @@
+{
+    "name": "tonarice-mascot-editor",
+    "private": true,
+    "scripts": {
+        "dev": "cd ../app && node --env-file-if-exists=.env.local scripts/dev-nuxt.js --mascot-editor"
+    }
+}
