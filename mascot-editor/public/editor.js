@@ -1,292 +1,513 @@
-const element = (id) => document.getElementById(id);
-const mascotSelect = element('mascot');
-const nameInput = element('mascot-name');
-const imageInput = element('image-file');
-const stage = element('image-stage');
-const preview = element('preview');
-const cropInputs = ['x', 'y', 'width', 'height'].map((key) => element('crop-' + key));
-const saveButton = element('save');
-const downloadButton = element('download');
-const status = element('status');
+import {
+    decodeImageFromUrl,
+    fetchMascots,
+    fetchSlotRig,
+    importSlotRigBundle,
+    initSlotRigFromMascot,
+    readLocalBundleFiles,
+    resynthesizeMouth,
+    saveBrowserOutfit,
+    saveSlotRig,
+    uploadSlotPart,
+} from './js/api.js';
+import { setupSheetDialog } from './js/sheet-dialog.js';
+import { renderStudioPanels } from './js/panels.js';
+import { StageRenderer } from './js/stage-renderer.js';
+import { createEditorState } from './js/state.js';
 
-let mascots = [];
-let source;
-let crop;
-let dragStart;
-let imageRequest = 0;
-let operationId;
-let listReady = false;
-let saving = false;
-let imageLoading = false;
+const stateManager = createEditorState();
+const { state } = stateManager;
+
+const mascotSelect = document.getElementById('mascot-select');
+const reloadBtn = document.getElementById('reload-btn');
+const newMascotBtn = document.getElementById('new-mascot-btn');
+const loginLink = document.getElementById('login-link');
+const importBundleBtn = document.getElementById('import-bundle-btn');
+const bundleInput = document.getElementById('bundle-input');
+const dirtyBadge = document.getElementById('dirty-badge');
+const saveRigBtn = document.getElementById('save-rig-btn');
+const stageViewport = document.getElementById('stage-viewport');
+const stageCanvas = document.getElementById('stage-canvas');
+const stageEmpty = document.getElementById('stage-empty');
+const statusEl = document.getElementById('status');
+const telemetryEl = document.getElementById('stage-telemetry');
+
+const sheetDialog = setupSheetDialog();
 
 function announce(message, isError = false) {
-    status.textContent = message;
-    status.classList.toggle('error', isError);
+    state.statusMessage = message;
+    state.statusError = isError;
+    statusEl.textContent = message;
+    statusEl.classList.toggle('error', isError);
 }
 
-function updateControls() {
-    mascotSelect.disabled = !listReady || saving;
-    element('reload').disabled = saving;
-    nameInput.disabled = saving;
-    imageInput.disabled = saving;
-    element('crop').disabled = saving || imageLoading;
-    saveButton.disabled = !listReady || saving || imageLoading || !source || (!mascotSelect.value && !nameInput.value.trim());
-    downloadButton.hidden = !source;
-    downloadButton.disabled = saving || imageLoading;
+function handleAuthRequired() {
+    state.authRequired = true;
+    loginLink.hidden = false;
 }
 
-async function request(url, options) {
-    const response = await fetch(url, { credentials: 'same-origin', ...options });
-    const data = await response.json().catch(() => ({}));
-    if (!response.ok || data.success !== true) {
-        if (response.status === 401) element('login').hidden = false;
-        throw new Error(data.message || data.statusMessage || ('通信に失敗しました（HTTP ' + response.status + '）。'));
-    }
-    return data;
-}
+const stageRenderer = new StageRenderer(stageCanvas, stateManager, (isDirty) => {
+    state.dirty = isDirty;
+    dirtyBadge.hidden = !state.dirty;
+});
+stageRenderer.start();
 
 function activeOutfit(mascot) {
     const outfits = mascot?.assets?.outfits ?? [];
-    return outfits.find((outfit) => outfit.id === mascot?.currentOutfitId) ?? outfits[0];
+    return outfits.find((o) => o.id === mascot?.currentOutfitId) ?? outfits[0];
 }
 
 function selectedMascot() {
-    return mascots.find((mascot) => mascot.id === mascotSelect.value);
+    return state.mascots.find((m) => m.id === state.selectedMascotId);
 }
 
-function clearImage() {
-    imageRequest++;
-    imageLoading = false;
-    source = crop = dragStart = operationId = undefined;
-    imageInput.value = '';
-    preview.hidden = true;
-    element('empty-image').hidden = false;
-    element('crop').hidden = true;
-    updateControls();
-}
+function syncToolbarAndShell() {
+    mascotSelect.disabled = !state.mascotsLoaded || state.busy;
+    reloadBtn.disabled = state.busy;
+    newMascotBtn.disabled = state.busy;
+    dirtyBadge.hidden = !state.dirty;
+    saveRigBtn.disabled = state.busy || !state.rigLoaded || !state.selectedMascotId;
 
-async function showImage(url, heading) {
-    const requestNumber = ++imageRequest;
-    imageLoading = true;
-    updateControls();
-    const image = new Image();
-    image.src = url;
-    try {
-        await image.decode();
-        if (requestNumber !== imageRequest) return;
-        source = image;
-        const scale = Math.min(1, 1200 / Math.max(image.naturalWidth, image.naturalHeight));
-        preview.width = Math.max(1, Math.round(image.naturalWidth * scale));
-        preview.height = Math.max(1, Math.round(image.naturalHeight * scale));
-        preview.hidden = false;
-        element('empty-image').hidden = true;
-        element('crop').hidden = false;
-        resetCrop();
-        announce(heading);
-    } catch {
-        if (requestNumber === imageRequest) announce('画像を開けませんでした。', true);
-    } finally {
-        if (requestNumber === imageRequest) {
-            imageLoading = false;
-            updateControls();
-        }
+    const showEmpty = !(state.stageMode === 'crop' && state.sourceImage) && !(state.rigLoaded && state.manifest && state.sheetImage);
+    stageEmpty.hidden = !showEmpty;
+
+    stageViewport.classList.remove('bg-checker', 'bg-dark', 'bg-light');
+    stageViewport.classList.add(`bg-${state.stageBg}`);
+
+    for (const btn of document.querySelectorAll('[data-zoom]')) {
+        btn.classList.toggle('active', Math.abs(Number(btn.dataset.zoom) - state.zoomPreset) < 0.01);
+    }
+    for (const btn of document.querySelectorAll('[data-stage-bg]')) {
+        btn.classList.toggle('active', btn.dataset.stageBg === state.stageBg);
+    }
+    document.getElementById('toggle-blink-btn').setAttribute('aria-pressed', String(state.autoBlink));
+    document.getElementById('toggle-talk-btn').setAttribute('aria-pressed', String(state.autoTalk));
+    document.getElementById('toggle-breath-btn').setAttribute('aria-pressed', String(state.enableBreath));
+    document.getElementById('toggle-cycle-btn').setAttribute('aria-pressed', String(state.autoCycle));
+    document.getElementById('toggle-guides-btn').setAttribute('aria-pressed', String(state.showGuides));
+    document.getElementById('toggle-onion-btn').setAttribute('aria-pressed', String(state.onionSkin));
+
+    if (state.manifest) {
+        telemetryEl.textContent = `${state.selectedEmotion} / ${state.selectedAction} · ${Math.round(state.zoomPreset * 100)}%`;
+    } else if (state.crop) {
+        telemetryEl.textContent = `切り抜き: ${state.crop.width}×${state.crop.height}`;
+    } else {
+        telemetryEl.textContent = '';
     }
 }
 
-async function selectMascot() {
-    element('new-mascot').hidden = !!mascotSelect.value;
-    clearImage();
+async function applyServerRigPayload(payload) {
+    if (!payload?.exists || !payload.manifest || !payload.sheetImageUrl) {
+        state.rigLoaded = false;
+        state.rigSource = null;
+        state.manifest = null;
+        state.sheetImage = null;
+        state.sheetImageUrl = '';
+        state.sheetBlob = null;
+        return false;
+    }
+    const sheetImg = await decodeImageFromUrl(payload.sheetImageUrl);
+    state.rigLoaded = true;
+    state.rigSource = 'server';
+    state.manifest = payload.manifest;
+    state.sheetImage = sheetImg;
+    state.sheetImageUrl = payload.sheetImageUrl;
+    state.sheetBlob = null;
+    state.dirty = false;
+    const emoKeys = Object.keys(payload.manifest.emotions || {});
+    if (emoKeys.length > 0 && !payload.manifest.emotions[state.selectedEmotion]) {
+        state.selectedEmotion = emoKeys[0];
+    }
+    const actKeys = Object.keys(payload.manifest.actions || {});
+    if (actKeys.length > 0 && !payload.manifest.actions[state.selectedAction]) {
+        state.selectedAction = actKeys[0];
+    }
+    return true;
+}
+
+const actions = {
+    announce,
+
+    async loadStandingUrl(url, heading) {
+        const img = await decodeImageFromUrl(url);
+        state.sourceImage = img;
+        state.sourceImageUrl = url;
+        state.crop = { x: 0, y: 0, width: img.naturalWidth, height: img.naturalHeight };
+        state.operationId = undefined;
+        if (state.step === 1 && !state.rigLoaded) {
+            state.stageMode = 'crop';
+        }
+        announce(heading);
+        stateManager.notify('standing-loaded');
+    },
+
+    async openStandingFile(file) {
+        if (!['image/png', 'image/webp', 'image/jpeg'].includes(file.type)) {
+            announce('PNG・WebP・JPEG のいずれかを選択してください。', true);
+            return;
+        }
+        const url = URL.createObjectURL(file);
+        try {
+            await actions.loadStandingUrl(url, `${file.name} を立ち絵として開きました。`);
+            state.stageMode = 'crop';
+            stateManager.notify('open-standing-file');
+        } catch {
+            announce('立ち絵画像を開けませんでした。', true);
+        }
+    },
+
+    updateCropField(axis, val) {
+        if (!state.sourceImage || !state.crop || !Number.isFinite(val)) return;
+        const maxW = state.sourceImage.naturalWidth;
+        const maxH = state.sourceImage.naturalHeight;
+        const next = { ...state.crop };
+        if (axis === 'x') next.x = Math.max(0, Math.min(maxW - 1, Math.round(val)));
+        if (axis === 'y') next.y = Math.max(0, Math.min(maxH - 1, Math.round(val)));
+        next.width = Math.max(1, Math.min(maxW - next.x, Math.round(axis === 'width' ? val : next.width)));
+        next.height = Math.max(1, Math.min(maxH - next.y, Math.round(axis === 'height' ? val : next.height)));
+        state.crop = next;
+        state.operationId = undefined;
+        stateManager.notify('crop-input');
+    },
+
+    resetCrop() {
+        if (!state.sourceImage) return;
+        state.crop = { x: 0, y: 0, width: state.sourceImage.naturalWidth, height: state.sourceImage.naturalHeight };
+        state.operationId = undefined;
+        stateManager.notify('crop-reset');
+    },
+
+    async saveStandingOutfit() {
+        if (state.busy || !state.sourceImage || !state.crop) return;
+        state.busy = true;
+        stateManager.notify('busy');
+        announce('共有フォルダへ立ち絵を保存しています…');
+        try {
+            const current = activeOutfit(selectedMascot());
+            state.operationId ??= crypto.randomUUID();
+            const body = new FormData();
+            body.set('operationId', state.operationId);
+            body.set('mascotId', state.selectedMascotId);
+            body.set('name', state.mascotName);
+            body.set('expectedOutfitId', current?.id ?? '');
+            body.set('expectedOutfitPath', current?.path ?? '');
+            body.set('image', await stageRenderer.exportCroppedPngBlob(), 'outfit.png');
+            const res = await saveBrowserOutfit(body, handleAuthRequired);
+            await loadMascots(res.mascotId);
+            announce('立ち絵を保存しました。');
+        } catch (err) {
+            announce(err.message, true);
+        } finally {
+            state.busy = false;
+            stateManager.notify('idle');
+        }
+    },
+
+    async initRigFromMascot() {
+        if (!state.selectedMascotId || state.busy) return;
+        state.busy = true;
+        stateManager.notify('busy');
+        announce('立ち絵から最小スロットリグを生成しています…');
+        try {
+            const payload = await initSlotRigFromMascot(state.selectedMascotId, '', handleAuthRequired);
+            await applyServerRigPayload(payload);
+            state.stageMode = 'rig';
+            announce('スロットリグを初期化しました。');
+        } catch (err) {
+            announce(err.message, true);
+        } finally {
+            state.busy = false;
+            stateManager.notify('rig-init');
+        }
+    },
+
+    async uploadPartPng(file, { regionName, emotionId, slotKind, actionId, actionLabel, resynthesizeMouth }) {
+        if (state.rigSource !== 'server' || !state.selectedMascotId) {
+            announce('サーバー側のマスコットを読み込み・初期化してからパーツ差し替えを実行してください。', true);
+            return;
+        }
+        state.busy = true;
+        stateManager.notify('busy');
+        announce(`パーツ (${regionName}) を更新して再パッキングしています…`);
+        try {
+            const fd = new FormData();
+            fd.set('mascotId', state.selectedMascotId);
+            fd.set('regionName', regionName);
+            if (emotionId) fd.set('emotionId', emotionId);
+            if (slotKind) fd.set('slotKind', slotKind);
+            if (actionId) fd.set('actionId', actionId);
+            if (actionLabel) fd.set('actionLabel', actionLabel);
+            if (resynthesizeMouth) fd.set('resynthesizeMouth', 'true');
+            fd.set('image', file, file.name);
+            const payload = await uploadSlotPart(fd, handleAuthRequired);
+            await applyServerRigPayload(payload);
+            state.stageMode = 'rig';
+            announce(`パーツを更新しました: ${(payload.updatedRegions || [regionName]).join(', ')}`);
+        } catch (err) {
+            announce(err.message, true);
+        } finally {
+            state.busy = false;
+            stateManager.notify('part-updated');
+        }
+    },
+
+    async resynthesizeEmotionMouth(emotionId) {
+        if (state.rigSource !== 'server' || !state.selectedMascotId) return;
+        state.busy = true;
+        stateManager.notify('busy');
+        announce(`${emotionId} の口パク差分を再合成しています…`);
+        try {
+            const payload = await resynthesizeMouth(state.selectedMascotId, emotionId, true, handleAuthRequired);
+            await applyServerRigPayload(payload);
+            announce('口パク差分を再合成しました。');
+        } catch (err) {
+            announce(err.message, true);
+        } finally {
+            state.busy = false;
+            stateManager.notify('mouth-resynth');
+        }
+    },
+
+    async publishRig() {
+        if (!state.rigLoaded || !state.manifest || !state.selectedMascotId || state.busy) return;
+        state.busy = true;
+        stateManager.notify('busy');
+        announce('マスコットストレージへ Publish しています…');
+        try {
+            if (state.rigSource === 'local' && state.sheetBlob) {
+                const payload = await importSlotRigBundle(
+                    state.selectedMascotId,
+                    { manifest: state.manifest, sheetBlob: state.sheetBlob },
+                    handleAuthRequired,
+                );
+                await applyServerRigPayload(payload);
+            } else {
+                await saveSlotRig(state.selectedMascotId, state.manifest, handleAuthRequired);
+                state.dirty = false;
+            }
+            announce('Publish が完了しました。');
+        } catch (err) {
+            announce(err.message, true);
+        } finally {
+            state.busy = false;
+            stateManager.notify('published');
+        }
+    },
+
+    async loadLocalBundle(fileList) {
+        state.busy = true;
+        stateManager.notify('busy');
+        try {
+            const bundle = await readLocalBundleFiles(fileList);
+            state.rigLoaded = true;
+            state.rigSource = 'local';
+            state.manifest = bundle.manifest;
+            state.sheetImage = bundle.sheetImage;
+            state.sheetBlob = bundle.sheetBlob;
+            state.sheetImageUrl = '';
+            state.stageMode = 'rig';
+            state.dirty = true;
+            const emoKeys = Object.keys(bundle.manifest.emotions || {});
+            const actKeys = Object.keys(bundle.manifest.actions || {});
+            if (emoKeys.length > 0) state.selectedEmotion = emoKeys[0];
+            if (actKeys.length > 0) state.selectedAction = actKeys[0];
+            announce('ローカルバンドルを読み込みました（確認後、Publish でサーバーへ保存できます）。');
+        } catch (err) {
+            announce(err.message, true);
+        } finally {
+            state.busy = false;
+            stateManager.notify('bundle-loaded');
+        }
+    },
+};
+
+async function onSelectMascot() {
+    state.selectedMascotId = mascotSelect.value;
+    state.sourceImage = null;
+    state.crop = null;
+    state.operationId = undefined;
+
     const mascot = selectedMascot();
     const storedPath = activeOutfit(mascot)?.path || mascot?.avatar;
-    const imagePath = typeof storedPath === 'string' && storedPath.startsWith('mascots/') ? '/' + storedPath : storedPath;
-    if (typeof imagePath === 'string' && (imagePath.startsWith('/mascots/') || imagePath.startsWith('data:image/'))) {
-        await showImage(imagePath, '現在の立ち絵を開きました。');
+    const imagePath = typeof storedPath === 'string' && storedPath.startsWith('mascots/') ? `/${storedPath}` : storedPath;
+
+    if (state.selectedMascotId) {
+        try {
+            const rigPayload = await fetchSlotRig(state.selectedMascotId, handleAuthRequired);
+            if (await applyServerRigPayload(rigPayload)) {
+                state.stageMode = 'rig';
+                announce('スロットリグを読み込みました。');
+                stateManager.notify('rig-loaded');
+            } else {
+                state.stageMode = 'crop';
+            }
+        } catch {
+            // 立ち絵表示を優先して継続
+        }
     } else {
-        announce('画像を開くか、プレビュー欄にドロップしてください。');
+        await applyServerRigPayload({ exists: false });
+        state.stageMode = 'crop';
     }
+
+    if (typeof imagePath === 'string' && (imagePath.startsWith('/mascots/') || imagePath.startsWith('data:image/'))) {
+        try {
+            await actions.loadStandingUrl(
+                imagePath,
+                state.rigLoaded ? '立ち絵とスロットリグを読み込みました。' : '現在の立ち絵を開きました。',
+            );
+        } catch {
+            announce('立ち絵画像の読み込みに失敗しました。', true);
+        }
+    } else if (!state.rigLoaded) {
+        announce('画像を開くか、ステージへドラッグ＆ドロップしてください。');
+    }
+    stateManager.notify('mascot-selected');
 }
 
-async function loadMascots(selectId = mascotSelect.value) {
-    listReady = false;
-    updateControls();
+async function loadMascots(preferredId = mascotSelect.value) {
+    state.mascotsLoaded = false;
+    stateManager.notify('loading-mascots');
     try {
-        const result = await request('/api/mascots');
-        mascots = result.mascots;
-        const initial = new Option('新規作成', '');
-        const choices = mascots.map((mascot) => new Option(mascot.name || mascot.id, mascot.id));
-        mascotSelect.replaceChildren(initial, ...choices);
-        mascotSelect.value = mascots.some((mascot) => mascot.id === selectId) ? selectId : '';
-        listReady = true;
-        element('login').hidden = true;
-        await selectMascot();
-        return true;
-    } catch (error) {
-        announce(error.message, true);
-        return false;
-    } finally {
-        updateControls();
+        const result = await fetchMascots(handleAuthRequired);
+        state.mascots = result.mascots || [];
+        const options = [
+            new Option('新規作成', ''),
+            ...state.mascots.map((m) => new Option(m.name || m.id, m.id)),
+        ];
+        mascotSelect.replaceChildren(...options);
+        mascotSelect.value = state.mascots.some((m) => m.id === preferredId) ? preferredId : (state.mascots[0]?.id || '');
+        state.mascotsLoaded = true;
+        state.authRequired = false;
+        loginLink.hidden = true;
+        await onSelectMascot();
+    } catch (err) {
+        state.mascotsLoaded = false;
+        announce(err.message, true);
+        stateManager.notify('load-mascots-failed');
     }
 }
 
-function drawCrop() {
-    const scaleX = preview.width / source.naturalWidth;
-    const scaleY = preview.height / source.naturalHeight;
-    const x = crop.x * scaleX;
-    const y = crop.y * scaleY;
-    const width = crop.width * scaleX;
-    const height = crop.height * scaleY;
-    const context = preview.getContext('2d');
-    context.clearRect(0, 0, preview.width, preview.height);
-    context.drawImage(source, 0, 0, preview.width, preview.height);
-    context.beginPath();
-    context.rect(0, 0, preview.width, preview.height);
-    context.rect(x, y, width, height);
-    context.fillStyle = 'rgba(29, 23, 45, 0.42)';
-    context.fill('evenodd');
-    context.lineWidth = 2;
-    context.strokeStyle = '#9469ef';
-    context.strokeRect(x, y, width, height);
+function switchStep(nextStep) {
+    const stepNum = Math.max(1, Math.min(4, Number(nextStep) || 1));
+    state.step = stepNum;
+    if (stepNum === 2 && state.rigLoaded) {
+        state.stageMode = 'rig';
+        if (state.zoomPreset < 1.8) state.zoomPreset = 2.2;
+    } else if ((stepNum === 3 || stepNum === 4) && state.rigLoaded) {
+        state.stageMode = 'rig';
+        if (state.zoomPreset > 1.8) state.zoomPreset = 1.0;
+    }
+    stateManager.notify('step-change');
 }
 
-function setCrop(x, y, width, height) {
-    crop = { x, y, width, height };
-    operationId = undefined;
-    cropInputs.forEach((input, index) => { input.value = [x, y, width, height][index]; });
-    drawCrop();
-    updateControls();
-}
-
-function resetCrop() {
-    if (source) setCrop(0, 0, source.naturalWidth, source.naturalHeight);
-}
-
-function limit(value, min, max) {
-    return Math.min(max, Math.max(min, Math.round(value)));
-}
-
-function changeCrop() {
-    const values = cropInputs.map((input) => input.valueAsNumber);
-    if (!source || !values.every(Number.isFinite)) return;
-    const x = limit(values[0], 0, source.naturalWidth - 1);
-    const y = limit(values[1], 0, source.naturalHeight - 1);
-    setCrop(x, y, limit(values[2], 1, source.naturalWidth - x), limit(values[3], 1, source.naturalHeight - y));
-}
-
-function point(event) {
-    const bounds = preview.getBoundingClientRect();
-    return {
-        x: limit((event.clientX - bounds.left) * source.naturalWidth / bounds.width, 0, source.naturalWidth),
-        y: limit((event.clientY - bounds.top) * source.naturalHeight / bounds.height, 0, source.naturalHeight)
-    };
-}
-
-function dragCrop(event) {
-    if (dragStart?.pointerId !== event.pointerId) return;
-    const end = point(event);
-    const width = Math.abs(end.x - dragStart.x);
-    const height = Math.abs(end.y - dragStart.y);
-    if (width && height) setCrop(Math.min(end.x, dragStart.x), Math.min(end.y, dragStart.y), width, height);
-}
-
-async function openFile(file) {
-    if (!file || saving) return;
-    if (!['image/png', 'image/webp', 'image/jpeg'].includes(file.type)) {
-        announce('PNG、WebP、JPEG のいずれかを選んでください。', true);
+// 購読者: UI 更新
+stateManager.subscribe((_st, reason) => {
+    syncToolbarAndShell();
+    // ドラッグ途中や数値スライダーの毎フレーム操作ではペイン全体を再構築せず軽量維持
+    if (reason === 'crop' || reason === 'motion-param' || reason === 'onion-opacity') {
         return;
     }
-    const url = URL.createObjectURL(file);
-    try {
-        await showImage(url, file.name);
-    } finally {
-        URL.revokeObjectURL(url);
-    }
-}
+    renderStudioPanels(stateManager, actions, stageRenderer, sheetDialog);
+});
 
-function createOutput() {
-    const canvas = document.createElement('canvas');
-    canvas.width = crop.width;
-    canvas.height = crop.height;
-    canvas.getContext('2d').drawImage(source, crop.x, crop.y, crop.width, crop.height, 0, 0, crop.width, crop.height);
-    return new Promise((resolve, reject) => {
-        canvas.toBlob((blob) => blob ? resolve(blob) : reject(new Error('PNG 画像を作れませんでした。')), 'image/png');
+// イベント登録
+mascotSelect.addEventListener('change', onSelectMascot);
+reloadBtn.addEventListener('click', () => loadMascots(mascotSelect.value));
+newMascotBtn.addEventListener('click', () => {
+    mascotSelect.value = '';
+    onSelectMascot();
+    switchStep(1);
+});
+saveRigBtn.addEventListener('click', () => actions.publishRig());
+importBundleBtn.addEventListener('click', () => bundleInput.click());
+bundleInput.addEventListener('change', () => {
+    const files = bundleInput.files;
+    bundleInput.value = '';
+    if (files?.length) actions.loadLocalBundle(files);
+});
+
+const stepTabs = Array.from(document.querySelectorAll('.step-tab'));
+for (const tab of stepTabs) {
+    tab.addEventListener('click', () => switchStep(tab.dataset.step));
+    tab.addEventListener('keydown', (e) => {
+        const idx = stepTabs.indexOf(tab);
+        let next = -1;
+        if (e.key === 'ArrowRight') next = (idx + 1) % stepTabs.length;
+        else if (e.key === 'ArrowLeft') next = (idx - 1 + stepTabs.length) % stepTabs.length;
+        else if (e.key === 'Home') next = 0;
+        else if (e.key === 'End') next = stepTabs.length - 1;
+        if (next >= 0) {
+            e.preventDefault();
+            stepTabs[next].focus();
+            switchStep(stepTabs[next].dataset.step);
+        }
     });
 }
 
-async function saveOutfit() {
-    if (saveButton.disabled) return;
-    saving = true;
-    updateControls();
-    announce('共有フォルダに保存しています。');
-    try {
-        const current = activeOutfit(selectedMascot());
-        operationId ??= crypto.randomUUID();
-        const body = new FormData();
-        body.set('operationId', operationId);
-        body.set('mascotId', mascotSelect.value);
-        body.set('name', nameInput.value);
-        body.set('expectedOutfitId', current?.id ?? '');
-        body.set('expectedOutfitPath', current?.path ?? '');
-        body.set('image', await createOutput(), 'outfit.png');
-        const result = await request('/api/mascots/browser-outfit', { method: 'POST', body });
-        if (await loadMascots(result.mascotId)) {
-            announce('保存しました。tonarice を読み直すと新しい立ち絵が表示されます。');
-        } else {
-            announce('保存しました。一覧を再読み込みしてください。');
-        }
-    } catch (error) {
-        announce(error.message, true);
-    } finally {
-        saving = false;
-        updateControls();
-    }
+for (const btn of document.querySelectorAll('[data-zoom]')) {
+    btn.addEventListener('click', () => {
+        state.zoomPreset = Number(btn.dataset.zoom);
+        stateManager.notify('zoom');
+    });
+}
+for (const btn of document.querySelectorAll('[data-stage-bg]')) {
+    btn.addEventListener('click', () => {
+        state.stageBg = btn.dataset.stageBg;
+        stateManager.notify('stage-bg');
+    });
 }
 
-mascotSelect.addEventListener('change', selectMascot);
-element('reload').addEventListener('click', () => loadMascots());
-nameInput.addEventListener('input', () => {
-    operationId = undefined;
-    updateControls();
+document.getElementById('toggle-blink-btn').addEventListener('click', () => {
+    state.autoBlink = !state.autoBlink;
+    stateManager.notify('toggle-blink');
 });
-imageInput.addEventListener('change', () => {
-    const file = imageInput.files[0];
-    imageInput.value = '';
-    openFile(file);
+document.getElementById('toggle-talk-btn').addEventListener('click', () => {
+    state.autoTalk = !state.autoTalk;
+    stateManager.notify('toggle-talk');
 });
-stage.addEventListener('dragover', (event) => {
-    event.preventDefault();
-    if (!saving) stage.classList.add('dragging');
+document.getElementById('toggle-breath-btn').addEventListener('click', () => {
+    state.enableBreath = !state.enableBreath;
+    stateManager.notify('toggle-breath');
 });
-stage.addEventListener('dragleave', () => stage.classList.remove('dragging'));
-stage.addEventListener('drop', (event) => {
-    event.preventDefault();
-    stage.classList.remove('dragging');
-    openFile(event.dataTransfer.files[0]);
+document.getElementById('toggle-cycle-btn').addEventListener('click', () => {
+    state.autoCycle = !state.autoCycle;
+    stateManager.notify('toggle-cycle');
 });
-preview.addEventListener('pointerdown', (event) => {
-    if (!source || saving || imageLoading || event.button !== 0 || dragStart) return;
-    dragStart = { ...point(event), pointerId: event.pointerId };
-    preview.setPointerCapture(event.pointerId);
+document.getElementById('toggle-guides-btn').addEventListener('click', () => {
+    state.showGuides = !state.showGuides;
+    stateManager.notify('toggle-guides');
 });
-preview.addEventListener('pointermove', dragCrop);
-preview.addEventListener('pointerup', (event) => {
-    dragCrop(event);
-    if (dragStart?.pointerId === event.pointerId) dragStart = undefined;
+document.getElementById('toggle-onion-btn').addEventListener('click', () => {
+    state.onionSkin = !state.onionSkin;
+    stateManager.notify('toggle-onion');
 });
-preview.addEventListener('lostpointercapture', () => { dragStart = undefined; });
-for (const input of cropInputs) input.addEventListener('change', changeCrop);
-element('reset-crop').addEventListener('click', resetCrop);
-saveButton.addEventListener('click', saveOutfit);
-downloadButton.addEventListener('click', async () => {
-    if (!source || saving || imageLoading) return;
-    try {
-        const url = URL.createObjectURL(await createOutput());
-        const link = document.createElement('a');
-        link.href = url;
-        link.download = 'tonarice-outfit.png';
-        link.click();
-        setTimeout(() => URL.revokeObjectURL(url), 30_000);
-    } catch (error) {
-        announce(error.message, true);
+
+stageViewport.addEventListener('dragover', (e) => {
+    e.preventDefault();
+    stageViewport.classList.add('dragging');
+});
+stageViewport.addEventListener('dragleave', () => stageViewport.classList.remove('dragging'));
+stageViewport.addEventListener('drop', (e) => {
+    e.preventDefault();
+    stageViewport.classList.remove('dragging');
+    const files = Array.from(e.dataTransfer.files || []);
+    if (files.length === 0) return;
+    if (files.some((f) => f.name.toLowerCase().endsWith('.json'))) {
+        actions.loadLocalBundle(files);
+    } else {
+        actions.openStandingFile(files[0]);
     }
 });
-loadMascots();
+
+// 初期描画＆クエリ適用
+const urlParams = new URLSearchParams(window.location.search);
+const queryStep = Number(urlParams.get('step') || '1');
+if (queryStep >= 1 && queryStep <= 4) {
+    state.step = queryStep;
+}
+stateManager.notify('init');
+loadMascots(urlParams.get('mascotId') || '').then(() => {
+    if (queryStep >= 1 && queryStep <= 4) {
+        switchStep(queryStep);
+    }
+});

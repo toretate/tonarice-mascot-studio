@@ -1,0 +1,172 @@
+"""slot_rig_editor と slot_cli のユニットテスト。"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import cv2
+import numpy as np
+import pytest
+
+from mascot_studio.errors import InvalidInputError
+from mascot_studio.image_io import save_png_atomic
+from mascot_studio.slot_cli import main as slot_cli_main
+from mascot_studio.slot_rig_editor import (
+    init_empty_slot_rig,
+    resynthesize_emotion_mouths,
+    update_slot_rig_part,
+)
+
+
+def _make_standing_png(path: Path) -> None:
+    """テスト用の簡易立ち絵 PNG を生成する。"""
+    bgra = np.zeros((768, 512, 4), dtype=np.uint8)
+    cv2.rectangle(bgra, (150, 80), (362, 720), (220, 200, 180, 255), -1)
+    cv2.circle(bgra, (256, 190), 90, (240, 225, 210, 255), -1)
+    save_png_atomic(path, bgra)
+
+
+def _make_part_png(path: Path, color: tuple[int, int, int, int], w: int = 80, h: int = 44) -> None:
+    """テスト用の表情パーツまたはポーズ PNG を生成する。"""
+    bgra = np.zeros((h, w, 4), dtype=np.uint8)
+    cv2.ellipse(bgra, (w // 2, h // 2), (w // 3, h // 3), 0, 0, 360, color, -1)
+    save_png_atomic(path, bgra)
+
+
+def test_init_empty_slot_rig_立ち絵から最小スロットリグを生成できる(tmp_path: Path) -> None:
+    base_png = tmp_path / "standing.png"
+    _make_standing_png(base_png)
+    rig_dir = tmp_path / "slot_rig"
+
+    manifest = init_empty_slot_rig(rig_dir, base_image_path=base_png, name="テスト猫ロボ")
+
+    assert (rig_dir / "slot_rig.json").is_file()
+    assert (rig_dir / "character_sheet.png").is_file()
+    assert {p.name for p in rig_dir.iterdir() if p.is_file()} == {"character_sheet.png", "slot_rig.json"}
+    assert manifest["format"] == "tonarice_slot_rig_v1"
+    assert manifest["sheetImage"] == "character_sheet.png"
+    assert manifest["name"] == "テスト猫ロボ"
+    assert "base" in manifest["regions"]
+    assert "sheet" in manifest["regions"]["base"]
+    assert manifest["actions"]["idle"]["baseRegion"] == "base"
+    assert manifest["lipSyncDefault"] == {"includeClose": False, "frames": ["open2", "open"]}
+    assert manifest["sheetSize"]["width"] <= 2048
+    assert manifest["sheetSize"]["height"] <= 2048
+
+
+def test_update_slot_rig_part_表情パーツ差し替えと口パク自動再合成でアトラスが再パッキングされる(tmp_path: Path) -> None:
+    base_png = tmp_path / "standing.png"
+    _make_standing_png(base_png)
+    rig_dir = tmp_path / "slot_rig"
+    init_empty_slot_rig(rig_dir, base_image_path=base_png)
+
+    mouth_png = tmp_path / "happy_mouth.png"
+    _make_part_png(mouth_png, (90, 120, 240, 255), w=72, h=46)
+
+    res = update_slot_rig_part(
+        rig_dir,
+        region_name="joy/mouthOpen",
+        image_path=mouth_png,
+        emotion_id="joy",
+        slot_kind="mouth_open",
+        resynthesize_mouth=True,
+    )
+
+    assert res["success"] is True
+    assert "joy/mouthOpen" in res["updatedRegions"]
+    assert "joy/mouthOpen2" in res["updatedRegions"]
+    manifest = res["manifest"]
+    assert manifest["emotions"]["joy"]["mouth_open"] == "joy/mouthOpen"
+    assert manifest["emotions"]["joy"]["mouth_open2"] == "joy/mouthOpen2"
+    assert "joy/mouthOpen2" in manifest["regions"]
+    assert "sheet" in manifest["regions"]["joy/mouthOpen2"]
+    assert {p.name for p in rig_dir.iterdir() if p.is_file()} == {"character_sheet.png", "slot_rig.json"}
+
+
+def test_update_slot_rig_part_アクション追加で新規ベースリージョンが登録される(tmp_path: Path) -> None:
+    base_png = tmp_path / "standing.png"
+    _make_standing_png(base_png)
+    rig_dir = tmp_path / "slot_rig"
+    init_empty_slot_rig(rig_dir, base_image_path=base_png)
+
+    wave_png = tmp_path / "wave.png"
+    _make_part_png(wave_png, (200, 180, 140, 255), w=420, h=900)
+
+    res = update_slot_rig_part(
+        rig_dir,
+        region_name="actions/wave/base",
+        image_path=wave_png,
+        action_id="wave",
+        action_label="手を振る",
+    )
+
+    manifest = res["manifest"]
+    assert manifest["actions"]["wave"]["label"] == "手を振る"
+    assert manifest["actions"]["wave"]["baseRegion"] == "actions/wave/base"
+    assert "actions/wave/base" in manifest["regions"]
+
+
+def test_resynthesize_emotion_mouths_怒り感情の閉口と中口を再合成しても共通閉口を壊さない(tmp_path: Path) -> None:
+    base_png = tmp_path / "standing.png"
+    _make_standing_png(base_png)
+    rig_dir = tmp_path / "slot_rig"
+    init_empty_slot_rig(rig_dir, base_image_path=base_png)
+
+    common_mc = tmp_path / "common_mc.png"
+    _make_part_png(common_mc, (20, 20, 20, 255), w=48, h=18)
+    update_slot_rig_part(
+        rig_dir,
+        region_name="common/mouthClose",
+        image_path=common_mc,
+        emotion_id="normal",
+        slot_kind="mouth_close",
+    )
+
+    anger_mo = tmp_path / "anger_mo.png"
+    _make_part_png(anger_mo, (50, 70, 230, 255), w=76, h=48)
+    update_slot_rig_part(
+        rig_dir,
+        region_name="anger/mouthOpen",
+        image_path=anger_mo,
+        emotion_id="anger",
+        slot_kind="mouth_open",
+        resynthesize_mouth=False,
+    )
+
+    res = resynthesize_emotion_mouths(rig_dir, emotion_id="anger", include_close=True)
+    manifest = res["manifest"]
+    assert manifest["emotions"]["normal"]["mouth_close"] == "common/mouthClose"
+    assert manifest["emotions"]["anger"]["mouth_open2"] == "anger/mouthOpen2"
+    assert manifest["emotions"]["anger"]["mouth_close"] == "anger/mouthClose"
+    assert "anger/mouthClose" in manifest["regions"]
+
+
+def test_slot_cli_不正なリージョン名やパストラバーサルを拒否する(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    base_png = tmp_path / "standing.png"
+    _make_standing_png(base_png)
+    rig_dir = tmp_path / "slot_rig"
+    assert slot_cli_main(["init", "--rig-dir", str(rig_dir), "--base-image", str(base_png)]) == 0
+    capsys.readouterr()
+
+    part_png = tmp_path / "part.png"
+    _make_part_png(part_png, (255, 0, 0, 255))
+
+    exit_code = slot_cli_main(
+        [
+            "update-part",
+            "--rig-dir",
+            str(rig_dir),
+            "--region",
+            "../../evil",
+            "--image",
+            str(part_png),
+        ]
+    )
+    assert exit_code != 0
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out.strip().splitlines()[-1])
+    assert payload["success"] is False
+
+    with pytest.raises(InvalidInputError):
+        update_slot_rig_part(rig_dir, region_name="../bad", image_path=part_png)

@@ -1,0 +1,457 @@
+import { getLipSyncFrames, normalizeFaceRect, resolveActionMouthEmotion } from './state.js';
+
+/** ステージキャンバス描画（Step 1 切り抜き＆ライブ 2D メッシュリグ＋ガイド操作）を担当する。 */
+export class StageRenderer {
+    constructor(canvas, stateManager, onDirtyChange) {
+        this.canvas = canvas;
+        this.ctx = canvas.getContext('2d');
+        this.stateManager = stateManager;
+        this.onDirtyChange = onDirtyChange;
+        this.rafId = 0;
+        this.startTime = performance.now();
+        this.dragSession = null;
+        this.lastViewMetrics = null;
+
+        this.offscreenCanvas = document.createElement('canvas');
+        this.offscreenCanvas.width = 1024;
+        this.offscreenCanvas.height = 1280;
+        this.offscreenCtx = this.offscreenCanvas.getContext('2d');
+
+        this.#bindPointerEvents();
+    }
+
+    start() {
+        if (this.rafId) return;
+        const tick = (now) => {
+            this.render(now);
+            this.rafId = requestAnimationFrame(tick);
+        };
+        this.rafId = requestAnimationFrame(tick);
+    }
+
+    stop() {
+        if (this.rafId) {
+            cancelAnimationFrame(this.rafId);
+            this.rafId = 0;
+        }
+    }
+
+    /** Step 1 の切り抜き済み立ち絵 PNG Blob を生成する。 */
+    exportCroppedPngBlob() {
+        const { sourceImage, crop } = this.stateManager.state;
+        if (!sourceImage || !crop) {
+            return Promise.reject(new Error('切り抜き対象の画像がありません。'));
+        }
+        const out = document.createElement('canvas');
+        out.width = Math.max(1, Math.round(crop.width));
+        out.height = Math.max(1, Math.round(crop.height));
+        const octx = out.getContext('2d');
+        octx.drawImage(sourceImage, crop.x, crop.y, crop.width, crop.height, 0, 0, out.width, out.height);
+        return new Promise((resolve, reject) => {
+            out.toBlob((blob) => (blob ? resolve(blob) : reject(new Error('PNG エンコードに失敗しました。'))), 'image/png');
+        });
+    }
+
+    /** 毎フレーム描画エントリポイント。 */
+    render(now = performance.now()) {
+        this.#syncCanvasResolution();
+        const { state } = this.stateManager;
+        const ctx = this.ctx;
+        const cw = this.canvas.width;
+        const ch = this.canvas.height;
+        ctx.clearRect(0, 0, cw, ch);
+
+        if (state.stageMode === 'crop' && state.sourceImage && state.crop) {
+            this.#renderCropMode(ctx, cw, ch, state.sourceImage, state.crop);
+            return;
+        }
+
+        if (state.rigLoaded && state.manifest && state.sheetImage) {
+            this.#renderRigMode(ctx, cw, ch, state, (now - this.startTime) / 1000);
+            return;
+        }
+
+        this.lastViewMetrics = null;
+    }
+
+    #syncCanvasResolution() {
+        const rect = this.canvas.getBoundingClientRect();
+        if (rect.width < 10 || rect.height < 10) return;
+        const dpr = Math.min(2, window.devicePixelRatio || 1);
+        const tw = Math.round(rect.width * dpr);
+        const th = Math.round(rect.height * dpr);
+        if (this.canvas.width !== tw || this.canvas.height !== th) {
+            this.canvas.width = tw;
+            this.canvas.height = th;
+        }
+    }
+
+    #renderCropMode(ctx, cw, ch, image, crop) {
+        const iw = image.naturalWidth;
+        const ih = image.naturalHeight;
+        const pad = 24;
+        const scale = Math.min((cw - pad * 2) / iw, (ch - pad * 2) / ih);
+        const drawW = iw * scale;
+        const drawH = ih * scale;
+        const ox = (cw - drawW) / 2;
+        const oy = (ch - drawH) / 2;
+        this.lastViewMetrics = { mode: 'crop', ox, oy, scale, iw, ih };
+
+        ctx.drawImage(image, ox, oy, drawW, drawH);
+
+        const rx = ox + crop.x * scale;
+        const ry = oy + crop.y * scale;
+        const rw = crop.width * scale;
+        const rh = crop.height * scale;
+
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(ox, oy, drawW, drawH);
+        ctx.rect(rx, ry, rw, rh);
+        ctx.fillStyle = 'rgba(29, 23, 45, 0.42)';
+        ctx.fill('evenodd');
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = '#9469ef';
+        ctx.strokeRect(rx, ry, rw, rh);
+        ctx.restore();
+    }
+
+    #drawRegionToLogical(tctx, sheetImg, manifest, regionName, alpha = 1.0) {
+        if (!regionName) return;
+        const reg = manifest.regions?.[regionName];
+        if (!reg) return;
+        const a = reg.sheet;
+        const c = reg.canvasPos;
+        if (!a || !c) return;
+        tctx.save();
+        tctx.globalAlpha = alpha;
+        tctx.drawImage(sheetImg, a.x, a.y, a.w, a.h, c.x, c.y, c.w, c.h);
+        tctx.restore();
+    }
+
+    #resolvePoseFrame(state, sec) {
+        const manifest = state.manifest;
+        const emotionIds = Object.keys(manifest.emotions || {});
+        const actionIds = Object.keys(manifest.actions || {});
+        let emoId = state.selectedEmotion;
+        let actId = state.selectedAction;
+
+        if (state.autoCycle && emotionIds.length > 0 && actionIds.length > 0) {
+            const slot = Math.floor(sec / 2.8);
+            actId = actionIds[slot % actionIds.length];
+            emoId = emotionIds[slot % emotionIds.length];
+        }
+        if (!manifest.emotions?.[emoId]) emoId = emotionIds[0] || 'normal';
+        if (!manifest.actions?.[actId]) actId = actionIds[0] || 'idle';
+
+        // 瞬き判定
+        let eyeClosed = state.forceEyeClose;
+        if (!eyeClosed && state.autoBlink) {
+            const cycle = sec % 3.8;
+            eyeClosed = cycle > 3.56 && cycle < 3.74;
+        }
+
+        // 口パク判定
+        const mouthEmo = resolveActionMouthEmotion(manifest, actId, emoId);
+        let mouthKey = 'mouth_close';
+        if (state.forceMouthKey && state.forceMouthKey !== 'auto') {
+            mouthKey = state.forceMouthKey;
+        } else if (state.autoTalk) {
+            const frames = getLipSyncFrames(manifest);
+            const idx = Math.floor(sec * 6.5) % frames.length;
+            mouthKey = frames[idx];
+        }
+
+        return { emoId, actId, mouthEmo, eyeClosed, mouthKey };
+    }
+
+    #renderRigMode(ctx, cw, ch, state, sec) {
+        const manifest = state.manifest;
+        const lw = manifest.canvas?.width || 1024;
+        const lh = manifest.canvas?.height || 1280;
+        if (this.offscreenCanvas.width !== lw || this.offscreenCanvas.height !== lh) {
+            this.offscreenCanvas.width = lw;
+            this.offscreenCanvas.height = lh;
+        }
+
+        const { emoId, actId, mouthEmo, eyeClosed, mouthKey } = this.#resolvePoseFrame(state, sec);
+        const octx = this.offscreenCtx;
+        octx.clearRect(0, 0, lw, lh);
+
+        const actionDef = manifest.actions?.[actId] || { baseRegion: 'base' };
+        const emoDef = manifest.emotions?.[emoId] || {};
+        const mouthEmoDef = manifest.emotions?.[mouthEmo] || emoDef;
+
+        // オニオンスキン (Step 3 比較用に待機ポーズを半透明背面描画)
+        if (state.onionSkin && actId !== 'idle' && manifest.actions?.idle?.baseRegion) {
+            this.#drawRegionToLogical(octx, state.sheetImage, manifest, manifest.actions.idle.baseRegion, state.onionOpacity);
+        }
+
+        this.#drawRegionToLogical(octx, state.sheetImage, manifest, actionDef.baseRegion || 'base', 1.0);
+        const eyeReg = eyeClosed ? emoDef.eye_close : emoDef.eye_open;
+        this.#drawRegionToLogical(octx, state.sheetImage, manifest, eyeReg || emoDef.eye_open, 1.0);
+        const mouthReg = mouthEmoDef[mouthKey] || mouthEmoDef.mouth_open || mouthEmoDef.mouth_close;
+        this.#drawRegionToLogical(octx, state.sheetImage, manifest, mouthReg, 1.0);
+
+        // 表示倍率とフォーカスの計算（220% は faceRect 中心にフォーカス）
+        const baseScale = Math.min((cw * 0.9) / lw, (ch * 0.92) / lh);
+        const scale = baseScale * state.zoomPreset;
+        const face = normalizeFaceRect(manifest.faceRect);
+        const focusX = state.zoomPreset >= 1.8 && face ? face.x + face.width / 2 : lw / 2;
+        const focusY = state.zoomPreset >= 1.8 && face ? face.y + face.height / 2 : lh / 2;
+        const ox = cw / 2 - focusX * scale;
+        const oy = ch / 2 - focusY * scale;
+        this.lastViewMetrics = { mode: 'rig', ox, oy, scale, lw, lh };
+
+        // 2D メッシュ帯状スライス描画（呼吸＋揺れ＋ホップ）
+        const motion = actionDef.motion || {};
+        const freq = Number(motion.freq ?? (actId === 'idle' ? 0.9 : 1.35));
+        const swayAmp = state.enableBreath ? Number(motion.swayAmp ?? (actId === 'idle' ? 0.65 : 1.15)) : 0;
+        const hopAmp = state.enableBreath ? Number(motion.hopAmp ?? 0) : 0;
+        const breathAmp = state.enableBreath ? Number(motion.breathAmp ?? 1.0) : 0;
+        const strips = 24;
+        const stripH = lh / strips;
+
+        for (let i = 0; i < strips; i++) {
+            const sy = i * stripH;
+            const t = i / (strips - 1);
+            const flex = Math.max(0, 1.0 - t);
+            const dx = Math.sin(sec * Math.PI * freq) * swayAmp * (flex ** 1.35);
+            const dy =
+                (-Math.abs(Math.sin(sec * Math.PI * freq * 1.1)) * hopAmp
+                    - Math.sin(sec * 2.1) * 1.4 * breathAmp)
+                * flex;
+            ctx.drawImage(
+                this.offscreenCanvas,
+                0,
+                sy,
+                lw,
+                stripH + 1,
+                ox + dx * scale,
+                oy + (sy + dy) * scale,
+                lw * scale,
+                (stripH + 1) * scale,
+            );
+        }
+
+        if (state.showGuides) {
+            this.#drawGuides(ctx, ox, oy, scale, state, emoDef);
+        }
+    }
+
+    #drawGuides(ctx, ox, oy, scale, state, emoDef) {
+        const manifest = state.manifest;
+        ctx.save();
+
+        // Step 1: faceRect と groundAnchor
+        if (state.step === 1 || state.step === 4) {
+            const f = normalizeFaceRect(manifest.faceRect);
+            if (f) {
+                ctx.setLineDash([6, 4]);
+                ctx.lineWidth = 2;
+                ctx.strokeStyle = '#2563eb';
+                ctx.strokeRect(ox + f.x * scale, oy + f.y * scale, f.width * scale, f.height * scale);
+                ctx.setLineDash([]);
+                ctx.fillStyle = '#2563eb';
+                ctx.fillRect(ox + (f.x + f.width) * scale - 6, oy + (f.y + f.height) * scale - 6, 12, 12);
+            }
+            if (manifest.groundAnchor) {
+                const g = manifest.groundAnchor;
+                const gx = ox + g.x * scale;
+                const gy = oy + g.y * scale;
+                ctx.strokeStyle = '#16a34a';
+                ctx.lineWidth = 2.5;
+                ctx.beginPath();
+                ctx.moveTo(gx - 12, gy);
+                ctx.lineTo(gx + 12, gy);
+                ctx.moveTo(gx, gy - 12);
+                ctx.lineTo(gx, gy + 12);
+                ctx.stroke();
+            }
+        }
+
+        // Step 2: 選択中のパーツ枠
+        if (state.step === 2) {
+            const regName = emoDef?.[state.selectedPartKind];
+            const box = regName ? manifest.regions?.[regName]?.canvasPos : null;
+            if (box) {
+                ctx.lineWidth = 2;
+                ctx.strokeStyle = '#dc2626';
+                ctx.strokeRect(ox + box.x * scale, oy + box.y * scale, box.w * scale, box.h * scale);
+            }
+        }
+
+        ctx.restore();
+    }
+
+    #clientToCanvas(event) {
+        const rect = this.canvas.getBoundingClientRect();
+        return {
+            cx: ((event.clientX - rect.left) * this.canvas.width) / Math.max(1, rect.width),
+            cy: ((event.clientY - rect.top) * this.canvas.height) / Math.max(1, rect.height),
+        };
+    }
+
+    #bindPointerEvents() {
+        this.canvas.addEventListener('pointerdown', (event) => {
+            if (event.button !== 0 || !this.lastViewMetrics) return;
+            const { cx, cy } = this.#clientToCanvas(event);
+            const m = this.lastViewMetrics;
+            const { state } = this.stateManager;
+
+            if (m.mode === 'crop' && state.sourceImage) {
+                const ix = Math.max(0, Math.min(m.iw, Math.round((cx - m.ox) / m.scale)));
+                const iy = Math.max(0, Math.min(m.ih, Math.round((cy - m.oy) / m.scale)));
+                this.dragSession = { type: 'crop', pointerId: event.pointerId, startX: ix, startY: iy };
+                this.canvas.setPointerCapture(event.pointerId);
+                return;
+            }
+
+            if (m.mode === 'rig' && state.manifest) {
+                const lx = (cx - m.ox) / m.scale;
+                const ly = (cy - m.oy) / m.scale;
+
+                if (state.step === 1 && state.showGuides) {
+                    const g = state.manifest.groundAnchor;
+                    if (g && Math.hypot(lx - g.x, ly - g.y) <= 24 / m.scale) {
+                        this.dragSession = { type: 'ground', pointerId: event.pointerId };
+                        this.canvas.setPointerCapture(event.pointerId);
+                        return;
+                    }
+                    const f = normalizeFaceRect(state.manifest.faceRect);
+                    if (f) {
+                        const nearCorner = Math.hypot(lx - (f.x + f.width), ly - (f.y + f.height)) <= 22 / m.scale;
+                        if (nearCorner) {
+                            this.dragSession = { type: 'face-resize', pointerId: event.pointerId, orig: { ...f } };
+                            this.canvas.setPointerCapture(event.pointerId);
+                            return;
+                        }
+                        if (lx >= f.x && lx <= f.x + f.width && ly >= f.y && ly <= f.y + f.height) {
+                            this.dragSession = {
+                                type: 'face-move',
+                                pointerId: event.pointerId,
+                                startLx: lx,
+                                startLy: ly,
+                                orig: { ...f },
+                            };
+                            this.canvas.setPointerCapture(event.pointerId);
+                            return;
+                        }
+                    }
+                }
+
+                if (state.step === 2) {
+                    const regName = state.manifest.emotions?.[state.selectedEmotion]?.[state.selectedPartKind];
+                    const box = regName ? state.manifest.regions?.[regName]?.canvasPos : null;
+                    if (box && lx >= box.x - 16 && lx <= box.x + box.w + 16 && ly >= box.y - 16 && ly <= box.y + box.h + 16) {
+                        this.dragSession = {
+                            type: 'part-move',
+                            pointerId: event.pointerId,
+                            regionName: regName,
+                            startLx: lx,
+                            startLy: ly,
+                            origX: box.x,
+                            origY: box.y,
+                        };
+                        this.canvas.setPointerCapture(event.pointerId);
+                    }
+                }
+            }
+        });
+
+        this.canvas.addEventListener('pointermove', (event) => {
+            if (!this.dragSession || this.dragSession.pointerId !== event.pointerId || !this.lastViewMetrics) return;
+            const { cx, cy } = this.#clientToCanvas(event);
+            const m = this.lastViewMetrics;
+            const { state } = this.stateManager;
+
+            if (this.dragSession.type === 'crop' && m.mode === 'crop') {
+                const ix = Math.max(0, Math.min(m.iw, Math.round((cx - m.ox) / m.scale)));
+                const iy = Math.max(0, Math.min(m.ih, Math.round((cy - m.oy) / m.scale)));
+                const w = Math.abs(ix - this.dragSession.startX);
+                const h = Math.abs(iy - this.dragSession.startY);
+                if (w > 1 && h > 1) {
+                    state.crop = {
+                        x: Math.min(ix, this.dragSession.startX),
+                        y: Math.min(iy, this.dragSession.startY),
+                        width: w,
+                        height: h,
+                    };
+                    state.operationId = undefined;
+                    this.stateManager.notify('crop');
+                }
+                return;
+            }
+
+            if (m.mode !== 'rig' || !state.manifest) return;
+            const lx = (cx - m.ox) / m.scale;
+            const ly = (cy - m.oy) / m.scale;
+
+            if (this.dragSession.type === 'ground') {
+                state.manifest.groundAnchor = {
+                    x: Math.max(0, Math.min(m.lw, Math.round(lx))),
+                    y: Math.max(0, Math.min(m.lh, Math.round(ly))),
+                };
+                this.onDirtyChange(true);
+            } else if (this.dragSession.type === 'face-resize') {
+                const f = this.dragSession.orig;
+                state.manifest.faceRect = {
+                    x: f.x,
+                    y: f.y,
+                    width: Math.max(40, Math.min(m.lw - f.x, Math.round(lx - f.x))),
+                    height: Math.max(40, Math.min(m.lh - f.y, Math.round(ly - f.y))),
+                };
+                this.onDirtyChange(true);
+            } else if (this.dragSession.type === 'face-move') {
+                const f = this.dragSession.orig;
+                state.manifest.faceRect = {
+                    x: Math.max(0, Math.min(m.lw - f.width, Math.round(f.x + (lx - this.dragSession.startLx)))),
+                    y: Math.max(0, Math.min(m.lh - f.height, Math.round(f.y + (ly - this.dragSession.startLy)))),
+                    width: f.width,
+                    height: f.height,
+                };
+                this.onDirtyChange(true);
+            } else if (this.dragSession.type === 'part-move') {
+                const box = state.manifest.regions?.[this.dragSession.regionName]?.canvasPos;
+                if (box) {
+                    box.x = Math.max(0, Math.min(m.lw - box.w, Math.round(this.dragSession.origX + (lx - this.dragSession.startLx))));
+                    box.y = Math.max(0, Math.min(m.lh - box.h, Math.round(this.dragSession.origY + (ly - this.dragSession.startLy))));
+                    this.onDirtyChange(true);
+                }
+            }
+        });
+
+        const endDrag = (event) => {
+            if (this.dragSession?.pointerId === event.pointerId) {
+                this.dragSession = null;
+                this.stateManager.notify('drag-end');
+            }
+        };
+        this.canvas.addEventListener('pointerup', endDrag);
+        this.canvas.addEventListener('lostpointercapture', () => { this.dragSession = null; });
+    }
+}
+
+/** パーツサムネイルキャンバスへリージョン画像を描画する。 */
+export function drawRegionThumbnail(canvas, sheetImg, manifest, regionName) {
+    const ctx = canvas.getContext('2d');
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    if (!sheetImg || !manifest || !regionName) return;
+    const reg = manifest.regions?.[regionName];
+    const a = reg?.sheet;
+    if (!a) return;
+    const scale = Math.min((canvas.width - 8) / Math.max(1, a.w), (canvas.height - 8) / Math.max(1, a.h));
+    const dw = a.w * scale;
+    const dh = a.h * scale;
+    ctx.drawImage(
+        sheetImg,
+        a.x,
+        a.y,
+        a.w,
+        a.h,
+        (canvas.width - dw) / 2,
+        (canvas.height - dh) / 2,
+        dw,
+        dh,
+    );
+}

@@ -1,4 +1,4 @@
-"""Spine 互換スロットアタッチメント・プロトタイプデモビルダー。"""
+"""スロットアタッチメント・プロトタイプデモビルダー。"""
 
 from __future__ import annotations
 
@@ -82,7 +82,7 @@ def build_slot_contact_sheet(
     header = np.full((56, row1.shape[1], 3), 255, dtype=np.uint8)
     cv2.putText(
         header,
-        "SPINE-STYLE SLOT ATTACHMENT PROTOTYPE (ORIGINAL POSE PRESERVED)",
+        "TONARICE SLOT ATTACHMENT PROTOTYPE (ORIGINAL POSE PRESERVED)",
         (14, 24),
         cv2.FONT_HERSHEY_SIMPLEX,
         0.58,
@@ -92,7 +92,7 @@ def build_slot_contact_sheet(
     )
     cv2.putText(
         header,
-        "1 Packed 2048x2048 Atlas + Head-Locked Action Slots + 5 Emotions (Eye/Mouth Independently Tracked)",
+        "1 Packed 2048x2048 Sheet + Head-Locked Action Slots + 5 Emotions (Eye/Mouth Independently Tracked)",
         (14, 44),
         cv2.FONT_HERSHEY_SIMPLEX,
         0.42,
@@ -109,17 +109,16 @@ def build_slot_contact_sheet(
 def build_slot_demo_html(
     out_dir: Path,
     rig_manifest: dict[str, Any],
-    atlas_png_path: Path,
-    atlas_txt_path: Path,
+    sheet_png_path: Path,
 ) -> Path:
-    """1 枚のパック済みアトラス＋.atlas 確認 UI 付きインタラクティブ HTML を出力する。"""
-    atlas_uri = _to_data_uri(atlas_png_path)
-    atlas_text = atlas_txt_path.read_text(encoding="utf-8")
+    """1 枚のパック済みパーツシート確認 UI 付きインタラクティブ HTML を出力する。"""
+    sheet_uri = _to_data_uri(sheet_png_path)
+    manifest_pretty = json.dumps(rig_manifest, ensure_ascii=False, indent=2)
     payload_json = json.dumps(
         {
             "rig": rig_manifest,
-            "atlasDataUri": atlas_uri,
-            "atlasText": atlas_text,
+            "sheetDataUri": sheet_uri,
+            "manifestJson": manifest_pretty,
         },
         ensure_ascii=False,
     )
@@ -129,7 +128,7 @@ def build_slot_demo_html(
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>tonarice — Spine型スロットアタッチメント・プロトタイプデモ</title>
+<title>tonarice — スロットアタッチメント・プロトタイプデモ</title>
 <style>
   :root {{
     --bg: #f6f2f5;
@@ -241,7 +240,7 @@ def build_slot_demo_html(
     margin-bottom: 5px;
   }}
   input[type="range"] {{ width: 100%; accent-color: var(--accent); }}
-  .atlas-modal {{
+  .sheet-modal {{
     position: fixed;
     inset: 0;
     background: rgba(32, 22, 20, 0.65);
@@ -251,8 +250,8 @@ def build_slot_demo_html(
     z-index: 9999;
     padding: 20px;
   }}
-  .atlas-modal.open {{ display: flex; }}
-  .atlas-card {{
+  .sheet-modal.open {{ display: flex; }}
+  .sheet-card {{
     background: #fff;
     border-radius: 14px;
     max-width: 1100px;
@@ -263,7 +262,7 @@ def build_slot_demo_html(
     overflow: hidden;
     box-shadow: 0 20px 50px rgba(0, 0, 0, 0.35);
   }}
-  .atlas-head {{
+  .sheet-head {{
     padding: 12px 16px;
     border-bottom: 1px solid var(--border);
     display: flex;
@@ -271,14 +270,14 @@ def build_slot_demo_html(
     justify-content: space-between;
     gap: 10px;
   }}
-  .atlas-body {{
+  .sheet-body {{
     display: grid;
     grid-template-columns: 1.3fr 1fr;
     gap: 12px;
     padding: 14px;
     overflow: auto;
   }}
-  pre#atlasTextPre {{
+  pre#manifestJsonPre {{
     margin: 0;
     background: #f8f5f6;
     border: 1px solid var(--border);
@@ -294,8 +293,8 @@ def build_slot_demo_html(
 <body>
 <div class="stage-wrap">
   <div class="stage-header">
-    <h1>Spine型スロットアタッチメント・プロトタイプ</h1>
-    <p>元ポーズ維持のまま 1 枚のアトラス (`character_atlas.png`) から感情パッチ＆随時生成アクションを切り替えて合成</p>
+    <h1>スロットアタッチメント・プロトタイプ</h1>
+    <p>元ポーズ維持のまま 1 枚のパーツシート (`character_sheet.png`) から感情パッチ＆随時生成アクションを切り替えて合成</p>
   </div>
   <canvas id="stage" width="576" height="720"></canvas>
   <div class="status-row">
@@ -316,7 +315,7 @@ def build_slot_demo_html(
   </div>
 
   <div class="section">
-    <h2>3. 目・口トラック手動テスト (Spine 同等構造)</h2>
+    <h2>3. 目・口トラック手動テスト (スロット分離構造)</h2>
     <div style="font-size:11px;color:var(--muted);margin-bottom:4px;">目アタッチメント</div>
     <div class="btn-grid" style="grid-template-columns:1fr 1fr;margin-bottom:8px;">
       <button class="ctrl active" id="btnEyeOpen" onclick="setEyeManual('open')">開眼 (eyeOpen)</button>
@@ -365,27 +364,27 @@ def build_slot_demo_html(
   </div>
 
   <div class="section">
-    <h2>6. パック済み Spine アトラス検証</h2>
-    <button class="ctrl" id="btnShowAtlas" style="width:100%;font-weight:600;" onclick="toggleAtlasModal(true)">
-      character_atlas.png &amp; .atlas を確認
+    <h2>6. パック済みパーツシート検証</h2>
+    <button class="ctrl" id="btnShowSheet" style="width:100%;font-weight:600;" onclick="toggleSheetModal(true)">
+      character_sheet.png &amp; slot_rig.json を確認
     </button>
   </div>
 </div>
 
-<div class="atlas-modal" id="atlasModal" onclick="if(event.target===this)toggleAtlasModal(false)">
-  <div class="atlas-card">
-    <div class="atlas-head">
-      <strong id="atlasTitle">Spine Atlas プレビュー</strong>
+<div class="sheet-modal" id="sheetModal" onclick="if(event.target===this)toggleSheetModal(false)">
+  <div class="sheet-card">
+    <div class="sheet-head">
+      <strong id="sheetTitle">パーツシート プレビュー</strong>
       <div style="display:flex;gap:10px;align-items:center;">
-        <label style="font-size:12px;cursor:pointer;"><input type="checkbox" id="chkAtlasBoxes" checked onchange="drawAtlasPreview()"> リージョン枠を表示</label>
-        <button class="ctrl" onclick="toggleAtlasModal(false)">閉じる</button>
+        <label style="font-size:12px;cursor:pointer;"><input type="checkbox" id="chkSheetBoxes" checked onchange="drawSheetPreview()"> リージョン枠を表示</label>
+        <button class="ctrl" onclick="toggleSheetModal(false)">閉じる</button>
       </div>
     </div>
-    <div class="atlas-body">
+    <div class="sheet-body">
       <div style="text-align:center;">
-        <canvas id="atlasPreviewCanvas" width="600" height="600" style="max-width:100%;border:1px solid var(--border);border-radius:8px;background:#f4f0f2;"></canvas>
+        <canvas id="sheetPreviewCanvas" width="600" height="600" style="max-width:100%;border:1px solid var(--border);border-radius:8px;background:#f4f0f2;"></canvas>
       </div>
-      <pre id="atlasTextPre"></pre>
+      <pre id="manifestJsonPre"></pre>
     </div>
   </div>
 </div>
@@ -403,13 +402,13 @@ charBuf.width = CW;
 charBuf.height = CH;
 const bctx = charBuf.getContext("2d");
 
-const atlasImg = new Image();
-let atlasLoaded = false;
-atlasImg.onload = () => {{
-  atlasLoaded = true;
-  drawAtlasPreview();
+const sheetImg = new Image();
+let sheetLoaded = false;
+sheetImg.onload = () => {{
+  sheetLoaded = true;
+  drawSheetPreview();
 }};
-atlasImg.src = SLOT_DATA.atlasDataUri;
+sheetImg.src = SLOT_DATA.sheetDataUri;
 
 let currentAction = "idle";
 let currentEmotion = RIG.emotions.normal ? "normal" : Object.keys(RIG.emotions)[0];
@@ -431,8 +430,8 @@ document.querySelectorAll("input").forEach((el) => {{
   else el.value = el.defaultValue;
 }});
 
-document.getElementById("atlasTextPre").textContent = SLOT_DATA.atlasText;
-document.getElementById("atlasTitle").textContent = `Spine アトラス (${{RIG.atlasSize.width}}×${{RIG.atlasSize.height}}, scale=${{RIG.atlasScale}})`;
+document.getElementById("manifestJsonPre").textContent = SLOT_DATA.manifestJson;
+document.getElementById("sheetTitle").textContent = `パーツシート (${{RIG.sheetSize.width}}×${{RIG.sheetSize.height}}, scale=${{RIG.sheetScale}})`;
 
 // 動的ボタン生成
 const actionGrid = document.getElementById("actionGrid");
@@ -478,7 +477,7 @@ function updateBadges() {{
   const msKey = getActiveMouthSetKey();
   const talkLbl = talkMode === "no_close" ? "open2↔open" : "close↔open";
   document.getElementById("rigBadge").textContent =
-    `Atlas ${{RIG.atlasSize.width}}×${{RIG.atlasSize.height}} | Action: ${{currentAction}} | Eye: ${{currentEmotion}} | MouthSet: ${{msKey}} (${{actionMouthSets[currentAction] || "auto"}}) | Talk: ${{talkLbl}}`;
+    `Sheet ${{RIG.sheetSize.width}}×${{RIG.sheetSize.height}} | Action: ${{currentAction}} | Eye: ${{currentEmotion}} | MouthSet: ${{msKey}} (${{actionMouthSets[currentAction] || "auto"}}) | Talk: ${{talkLbl}}`;
   const fr = RIG.faceRect || {{ width: 160 }};
   const fw = Math.round((fr.width * 576 / CW) * viewZoom);
   document.getElementById("sizeBadge").textContent =
@@ -557,24 +556,24 @@ stage.addEventListener("mousemove", (ev) => {{
 }});
 stage.addEventListener("mouseleave", () => {{ mousePos.gx = 0; mousePos.gy = 0; }});
 
-function toggleAtlasModal(show) {{
-  document.getElementById("atlasModal").classList.toggle("open", show);
-  if (show) drawAtlasPreview();
+function toggleSheetModal(show) {{
+  document.getElementById("sheetModal").classList.toggle("open", show);
+  if (show) drawSheetPreview();
 }}
 
-function drawAtlasPreview() {{
-  if (!atlasLoaded) return;
-  const c = document.getElementById("atlasPreviewCanvas");
+function drawSheetPreview() {{
+  if (!sheetLoaded) return;
+  const c = document.getElementById("sheetPreviewCanvas");
   const pctx = c.getContext("2d");
-  const aw = RIG.atlasSize.width, ah = RIG.atlasSize.height;
+  const aw = RIG.sheetSize.width, ah = RIG.sheetSize.height;
   pctx.clearRect(0, 0, c.width, c.height);
-  pctx.drawImage(atlasImg, 0, 0, aw, ah, 0, 0, c.width, c.height);
-  if (document.getElementById("chkAtlasBoxes").checked) {{
+  pctx.drawImage(sheetImg, 0, 0, aw, ah, 0, 0, c.width, c.height);
+  if (document.getElementById("chkSheetBoxes").checked) {{
     const sx = c.width / aw, sy = c.height / ah;
     pctx.lineWidth = 1.2;
     pctx.font = "10px monospace";
     for (const [rname, rmeta] of Object.entries(RIG.regions)) {{
-      const ab = rmeta.atlas;
+      const ab = rmeta.sheet;
       pctx.strokeStyle = rname.startsWith("actions/") || rname === "base" ? "#e45d8b" : "#1f9d9e";
       pctx.strokeRect(ab.x * sx, ab.y * sy, ab.w * sx, ab.h * sy);
     }}
@@ -584,8 +583,8 @@ function drawAtlasPreview() {{
 function drawSlotRegion(rname) {{
   const r = RIG.regions[rname];
   if (!r) return;
-  const ab = r.atlas, cb = r.canvasPos;
-  bctx.drawImage(atlasImg, ab.x, ab.y, ab.w, ab.h, cb.x, cb.y, cb.w, cb.h);
+  const ab = r.sheet, cb = r.canvasPos;
+  bctx.drawImage(sheetImg, ab.x, ab.y, ab.w, ab.h, cb.x, cb.y, cb.w, cb.h);
 }}
 
 let nextBlinkAt = performance.now() + 2200;
@@ -593,7 +592,7 @@ let blinkStart = -1;
 const cycleStart = performance.now();
 
 function tick(now) {{
-  if (atlasLoaded) {{
+  if (sheetLoaded) {{
     const emoKeys = Object.keys(RIG.emotions);
     if (document.getElementById("chkAutoCycle").checked && emoKeys.length > 0) {{
       const idx = Math.floor(((now - cycleStart) / 2100) % emoKeys.length);
@@ -625,7 +624,7 @@ function tick(now) {{
       }}
     }}
 
-    // 1. パック済みアトラスから offscreen charBuf へスロット描画
+    // 1. パック済みパーツシートから offscreen charBuf へスロット描画
     bctx.clearRect(0, 0, CW, CH);
     const actMeta = RIG.actions[currentAction] || RIG.actions.idle;
     drawSlotRegion(actMeta.baseRegion);
@@ -707,7 +706,7 @@ requestAnimationFrame(tick);
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Spine型スロットアタッチメント・プロトタイプデモ生成")
+    parser = argparse.ArgumentParser(description="スロットアタッチメント・プロトタイプデモ生成")
     parser.add_argument("--source-demo-dir", type=Path, required=True, help="元デモディレクトリ (v2_assets, v2_manifest.json)")
     parser.add_argument("--out-dir", type=Path, required=True, help="出力先スロットデモディレクトリ")
     parser.add_argument("--orig-image", type=Path, default=None, help="原画 PNG パス")
@@ -727,13 +726,12 @@ def main() -> None:
         action_raw_paths=action_raws,
         orig_image_path=args.orig_image,
     )
-    atlas_png = args.out_dir / rig["atlasImage"]
-    atlas_txt = args.out_dir / rig["atlasFile"]
-    atlas_bgra = load_validated_rgba(atlas_png).bgra
+    sheet_png = args.out_dir / rig["sheetImage"]
+    sheet_bgra = load_validated_rgba(sheet_png).bgra
 
-    sheet_path = build_slot_contact_sheet(args.out_dir, atlas_bgra, rig)
-    html_path = build_slot_demo_html(args.out_dir, rig, atlas_png, atlas_txt)
-    print("Built Spine-style slot prototype:", html_path, "sheet:", sheet_path, "atlas:", atlas_png)
+    contact_path = build_slot_contact_sheet(args.out_dir, sheet_bgra, rig)
+    html_path = build_slot_demo_html(args.out_dir, rig, sheet_png)
+    print("Built slot rig prototype:", html_path, "contact:", contact_path, "sheet:", sheet_png)
 
 
 if __name__ == "__main__":

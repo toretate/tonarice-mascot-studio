@@ -1,4 +1,4 @@
-"""Spine 互換スロットアタッチメント式リグ（アトラスパッキング・.atlas生成・合成）の単体テスト。"""
+"""スロットアタッチメント式リグ（パーツシートパッキング・口パク再合成・フレーム合成）の単体テスト。"""
 
 from __future__ import annotations
 
@@ -6,7 +6,6 @@ import numpy as np
 
 from mascot_studio.slot_atlas_rig import (
     compose_emotion_eye_patch,
-    format_spine_atlas,
     pack_regions_to_atlas,
     render_slot_rig_frame,
     synthesize_mouth_close,
@@ -47,24 +46,6 @@ def test_pack_regions_to_atlas_複数パッチを2の累乗アトラスへ重複
             assert not _rect_overlaps(pa, placements[names[j]])
 
 
-def test_format_spine_atlas_Spine互換のテキスト形式を生成できること() -> None:
-    text = format_spine_atlas(
-        "character_atlas.png",
-        1024,
-        1024,
-        {
-            "base": {"x": 2, "y": 2, "w": 400, "h": 600},
-            "joy/eyeOpen": {"x": 404, "y": 2, "w": 120, "h": 64},
-        },
-    )
-    assert "character_atlas.png\n" in text
-    assert "size: 1024,1024\n" in text
-    assert "format: RGBA8888\n" in text
-    assert "filter: Linear,Linear\n" in text
-    assert "base\n  rotate: false\n  xy: 2, 2\n  size: 400, 600\n" in text
-    assert "joy/eyeOpen\n" in text
-
-
 def test_synthesize_mouth_open2_大開口から自然な中開口サイズと配置を生成できること() -> None:
     mo = np.zeros((100, 120, 4), dtype=np.uint8)
     mo[10:90, 15:105] = (255, 220, 80, 255)
@@ -101,10 +82,10 @@ def test_synthesize_mouth_close_と_render_slot_rig_frame_感情別閉口と別�
         },
         "actions": {"idle": {"baseRegion": "base"}},
         "regions": {
-            "base": {"atlas": pls["base"], "canvasPos": {"x": 380, "y": 300, "w": 200, "h": 240}},
-            "anger/eyeOpen": {"atlas": pls["anger/eyeOpen"], "canvasPos": {"x": 420, "y": 420, "w": 80, "h": 30}},
-            "anger/mouthClose": {"atlas": pls["anger/mouthClose"], "canvasPos": {"x": 465, "y": 490, "w": 50, "h": 30}},
-            "joy/mouthOpen": {"atlas": pls["joy/mouthOpen"], "canvasPos": {"x": 465, "y": 490, "w": 50, "h": 30}},
+            "base": {"sheet": pls["base"], "canvasPos": {"x": 380, "y": 300, "w": 200, "h": 240}},
+            "anger/eyeOpen": {"sheet": pls["anger/eyeOpen"], "canvasPos": {"x": 420, "y": 420, "w": 80, "h": 30}},
+            "anger/mouthClose": {"sheet": pls["anger/mouthClose"], "canvasPos": {"x": 465, "y": 490, "w": 50, "h": 30}},
+            "joy/mouthOpen": {"sheet": pls["joy/mouthOpen"], "canvasPos": {"x": 465, "y": 490, "w": 50, "h": 30}},
         },
     }
     frame = render_slot_rig_frame(atlas, manifest, action="idle", emotion="anger", eye_state="open", mouth_state="open", mouth_emotion="joy")
@@ -147,10 +128,10 @@ def test_compose_emotion_eye_patch_と_render_slot_rig_frame_アトラス座標�
             "wave": {"baseRegion": "actions/wave/base"},
         },
         "regions": {
-            "base": {"atlas": pls["base"], "canvasPos": {"x": 380, "y": 300, "w": 200, "h": 240}},
-            "actions/wave/base": {"atlas": pls["actions/wave/base"], "canvasPos": {"x": 360, "y": 300, "w": 200, "h": 240}},
-            "joy/eyeOpen": {"atlas": pls["joy/eyeOpen"], "canvasPos": comb_box},
-            "joy/mouthOpen": {"atlas": pls["joy/mouthOpen"], "canvasPos": {"x": 465, "y": 490, "w": 50, "h": 30}},
+            "base": {"sheet": pls["base"], "canvasPos": {"x": 380, "y": 300, "w": 200, "h": 240}},
+            "actions/wave/base": {"sheet": pls["actions/wave/base"], "canvasPos": {"x": 360, "y": 300, "w": 200, "h": 240}},
+            "joy/eyeOpen": {"sheet": pls["joy/eyeOpen"], "canvasPos": comb_box},
+            "joy/mouthOpen": {"sheet": pls["joy/mouthOpen"], "canvasPos": {"x": 465, "y": 490, "w": 50, "h": 30}},
         },
     }
 

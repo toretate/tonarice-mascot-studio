@@ -21,8 +21,9 @@ Thumbs.db
 config.json
 app/mascots/
 
-# Local plan docs
+# Local plan docs & worktrees
 docs/plans/
+.worktrees/
 chat_history.json
 
 # Local Environment

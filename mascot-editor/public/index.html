@@ -3,56 +3,104 @@
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>マスコットエディタ · tonarice</title>
+    <title>Mascot Studio エディタ · tonarice</title>
     <link rel="stylesheet" href="./editor.css">
     <script type="module" src="./editor.js"></script>
 </head>
 <body data-tonarice-mascot-editor>
-    <header class="masthead">
-        <span class="brand">tonarice</span>
-        <h1>マスコットエディタ</h1>
+    <header class="studio-topbar">
+        <div class="topbar-group topbar-brand">
+            <span class="brand">tonarice</span>
+            <h1 class="studio-title">Mascot Studio</h1>
+            <select id="mascot-select" aria-label="編集するマスコット" disabled>
+                <option value="">新規作成</option>
+            </select>
+            <button id="reload-btn" type="button" class="btn-quiet">更新</button>
+            <button id="new-mascot-btn" type="button" class="btn-quiet">新規</button>
+            <a id="login-link" class="login-link" href="/api/auth/login?view=mascot-editor" hidden>tonarice にログイン</a>
+        </div>
+
+        <nav class="topbar-steps" aria-label="制作ワークフロー">
+            <div class="step-tabs" role="tablist" aria-label="制作ステップ">
+                <button id="step-tab-1" type="button" role="tab" class="step-tab" data-step="1" aria-selected="true" tabindex="0">1. ベース準備</button>
+                <button id="step-tab-2" type="button" role="tab" class="step-tab" data-step="2" aria-selected="false" tabindex="-1">2. 表情スロット</button>
+                <button id="step-tab-3" type="button" role="tab" class="step-tab" data-step="3" aria-selected="false" tabindex="-1">3. アクション</button>
+                <button id="step-tab-4" type="button" role="tab" class="step-tab" data-step="4" aria-selected="false" tabindex="-1">4. テスト＆出力</button>
+            </div>
+        </nav>
+
+        <div class="topbar-group topbar-actions">
+            <button id="import-bundle-btn" type="button" class="btn-quiet" title="slot_rig.json と character_sheet.png をローカルから読み込み">バンドル読込</button>
+            <input id="bundle-input" type="file" multiple accept=".json,.png" hidden>
+            <span id="dirty-badge" class="dirty-badge" hidden>未保存</span>
+            <button id="save-rig-btn" type="button" class="btn-primary" disabled>リグ保存</button>
+        </div>
     </header>
-    <main class="workspace">
-        <section class="sidebar" aria-label="マスコットと保存">
-            <h2>マスコット</h2>
-            <label for="mascot">編集するマスコット</label>
-            <div class="selection">
-                <select id="mascot" disabled><option value="">新規作成</option></select>
-                <button id="reload" type="button" class="quiet">更新</button>
-            </div>
-            <div id="new-mascot">
-                <label for="mascot-name">マスコット名</label>
-                <input id="mascot-name" type="text" maxlength="100" placeholder="名前を入力">
-            </div>
-            <a id="login" href="/api/auth/login?view=mascot-editor" hidden>tonarice にログイン</a>
-            <button id="save" type="button" class="primary" disabled>立ち絵として保存</button>
-            <button id="download" type="button" class="download" hidden>切り抜き画像をダウンロード</button>
-        </section>
-        <section class="editor" aria-labelledby="image-title">
-            <div class="editor-heading">
-                <h2 id="image-title">立ち絵</h2>
-                <label class="picker">
-                    <input id="image-file" type="file" accept="image/png,image/webp,image/jpeg">
-                    画像を開く
-                </label>
-            </div>
-            <div id="image-stage" class="stage">
-                <p id="empty-image">ここに画像をドロップ</p>
-                <canvas id="preview" hidden aria-label="立ち絵と切り抜き範囲"></canvas>
-            </div>
-            <fieldset id="crop" hidden>
-                <legend>切り抜き範囲</legend>
-                <p class="crop-instructions">画像上をドラッグするか、ピクセル単位で入力してください。</p>
-                <div class="crop-inputs">
-                    <label>左<input id="crop-x" type="number" step="1" min="0" inputmode="numeric"></label>
-                    <label>上<input id="crop-y" type="number" step="1" min="0" inputmode="numeric"></label>
-                    <label>幅<input id="crop-width" type="number" step="1" min="1" inputmode="numeric"></label>
-                    <label>高さ<input id="crop-height" type="number" step="1" min="1" inputmode="numeric"></label>
-                    <button id="reset-crop" type="button" class="quiet">全体に戻す</button>
+
+    <main class="studio-workspace">
+        <aside id="left-pane" class="pane pane-left" aria-label="スロット・アセット一覧"></aside>
+
+        <section class="pane pane-stage" aria-label="ライブプレビューステージ">
+            <div class="stage-toolbar">
+                <div class="toolbar-cluster" role="group" aria-label="表示倍率">
+                    <span class="toolbar-label">拡大</span>
+                    <button type="button" class="chip-btn" data-zoom="2.2">220%</button>
+                    <button type="button" class="chip-btn" data-zoom="1.0">100%</button>
+                    <button type="button" class="chip-btn" data-zoom="0.55">55%</button>
+                    <button type="button" class="chip-btn" data-zoom="0.35">35%</button>
                 </div>
-            </fieldset>
-            <p id="status" class="status" role="status" aria-live="polite"></p>
+
+                <div class="toolbar-cluster" role="group" aria-label="ステージ背景">
+                    <button type="button" class="chip-btn" data-stage-bg="checker">市松</button>
+                    <button type="button" class="chip-btn" data-stage-bg="dark">暗</button>
+                    <button type="button" class="chip-btn" data-stage-bg="light">明</button>
+                </div>
+
+                <div class="toolbar-cluster" role="group" aria-label="再生オプション">
+                    <button id="toggle-blink-btn" type="button" class="chip-btn" aria-pressed="true">瞬き</button>
+                    <button id="toggle-talk-btn" type="button" class="chip-btn" aria-pressed="true">口パク</button>
+                    <button id="toggle-breath-btn" type="button" class="chip-btn" aria-pressed="true">呼吸</button>
+                    <button id="toggle-cycle-btn" type="button" class="chip-btn" aria-pressed="false">巡回</button>
+                    <button id="toggle-guides-btn" type="button" class="chip-btn" aria-pressed="true">ガイド</button>
+                    <button id="toggle-onion-btn" type="button" class="chip-btn" aria-pressed="false">オニオン</button>
+                </div>
+            </div>
+
+            <div id="stage-viewport" class="stage-viewport bg-checker">
+                <canvas id="stage-canvas" width="900" height="760" aria-label="マスコット表示キャンバス"></canvas>
+                <div id="stage-empty" class="stage-empty" hidden>
+                    <p>立ち絵画像、または <code>slot_rig.json</code> + <code>character_sheet.png</code> をここへドロップするか、右のパネルから開いてください。</p>
+                </div>
+            </div>
+
+            <footer class="stage-footer">
+                <p id="status" class="status" role="status" aria-live="polite">読み込み中…</p>
+                <span id="stage-telemetry" class="telemetry"></span>
+            </footer>
         </section>
+
+        <aside id="right-pane" class="pane pane-right" aria-label="インスペクタと設定"></aside>
     </main>
+
+    <dialog id="sheet-dialog" closedby="any" aria-labelledby="sheet-dialog-title">
+        <div class="dialog-shell">
+            <header class="dialog-header">
+                <div>
+                    <h1 id="sheet-dialog-title">パーツシート確認</h1>
+                    <p id="sheet-dialog-meta" class="dialog-meta"></p>
+                </div>
+                <form method="dialog">
+                    <button type="submit" class="btn-quiet" autofocus>閉じる</button>
+                </form>
+            </header>
+            <div class="dialog-body">
+                <div class="sheet-canvas-wrap">
+                    <canvas id="sheet-preview-canvas" width="640" height="640"></canvas>
+                    <p id="sheet-hover-info" class="sheet-hover-info">リージョンにカーソルを合わせると座標を表示します。</p>
+                </div>
+                <pre id="sheet-json-view" class="sheet-json-view" tabindex="0"></pre>
+            </div>
+        </div>
+    </dialog>
 </body>
 </html>

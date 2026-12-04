@@ -1,0 +1,109 @@
+/** tonarice サーバー API 通信およびローカルバンドル読込クライアント。 */
+
+/** 共通 fetch JSON ラッパー。401 時は onAuthRequired を通知する。 */
+async function requestJson(url, options = {}, onAuthRequired = null) {
+    const response = await fetch(url, { credentials: 'same-origin', ...options });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok || data.success !== true) {
+        if (response.status === 401 && typeof onAuthRequired === 'function') {
+            onAuthRequired();
+        }
+        throw new Error(data.message || data.statusMessage || `通信エラー (HTTP ${response.status})`);
+    }
+    return data;
+}
+
+export function fetchMascots(onAuthRequired) {
+    return requestJson('/api/mascots', { method: 'GET' }, onAuthRequired);
+}
+
+export function saveBrowserOutfit(formData, onAuthRequired) {
+    return requestJson('/api/mascots/browser-outfit', { method: 'POST', body: formData }, onAuthRequired);
+}
+
+export function fetchSlotRig(mascotId, onAuthRequired) {
+    const q = new URLSearchParams({ mascotId });
+    return requestJson(`/api/mascot-studio/slot-rig?${q.toString()}`, { method: 'GET' }, onAuthRequired);
+}
+
+export function saveSlotRig(mascotId, manifest, onAuthRequired) {
+    return requestJson(
+        '/api/mascot-studio/slot-rig',
+        {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ mascotId, manifest }),
+        },
+        onAuthRequired,
+    );
+}
+
+export function uploadSlotPart(formData, onAuthRequired) {
+    return requestJson('/api/mascot-studio/slot-part', { method: 'POST', body: formData }, onAuthRequired);
+}
+
+export function resynthesizeMouth(mascotId, emotionId, includeClose = true, onAuthRequired = null) {
+    return requestJson(
+        '/api/mascot-studio/resynthesize-mouth',
+        {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ mascotId, emotionId, includeClose }),
+        },
+        onAuthRequired,
+    );
+}
+
+export function initSlotRigFromMascot(mascotId, sourceImagePath = '', onAuthRequired = null) {
+    return requestJson(
+        '/api/mascot-studio/init-rig',
+        {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ mascotId, sourceImagePath }),
+        },
+        onAuthRequired,
+    );
+}
+
+export function importSlotRigBundle(mascotId, { manifest, sheetBlob }, onAuthRequired = null) {
+    const body = new FormData();
+    body.set('mascotId', mascotId);
+    body.set('manifest', JSON.stringify(manifest));
+    body.set('sheetImage', sheetBlob, 'character_sheet.png');
+    return requestJson('/api/mascot-studio/init-rig', { method: 'POST', body }, onAuthRequired);
+}
+
+/** URL または Blob から Image をデコードして返す。 */
+export async function decodeImageFromUrl(url) {
+    const img = new Image();
+    img.src = url;
+    await img.decode();
+    return img;
+}
+
+/** 選択された複数ファイル（slot_rig.json + character_sheet.png）を読み込む。 */
+export async function readLocalBundleFiles(fileList) {
+    const files = Array.from(fileList || []);
+    if (files.length === 0) {
+        throw new Error('ファイルが選択されていません。');
+    }
+    const jsonFile = files.find((f) => f.name.toLowerCase().endsWith('.json'));
+    const pngFile = files.find((f) => f.name.toLowerCase().endsWith('.png') || f.type === 'image/png');
+
+    if (!jsonFile || !pngFile) {
+        throw new Error('slot_rig.json と character_sheet.png の両方を同時に選択してください。');
+    }
+
+    const manifest = JSON.parse(await jsonFile.text());
+    if (!manifest?.canvas || !manifest?.regions) {
+        throw new Error('有効な slot_rig.json 形式ではありません。');
+    }
+    const objectUrl = URL.createObjectURL(pngFile);
+    try {
+        const sheetImage = await decodeImageFromUrl(objectUrl);
+        return { manifest, sheetImage, sheetBlob: pngFile };
+    } finally {
+        URL.revokeObjectURL(objectUrl);
+    }
+}

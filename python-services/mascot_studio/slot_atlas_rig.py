@@ -1,4 +1,4 @@
-"""Spine 互換スロットアタッチメント式リグ（元ポーズ維持＋感情パッチ＋随時アクション差し替え）モジュール。"""
+"""スロットアタッチメント式リグ（元ポーズ維持＋感情パッチ＋随時アクション差し替え）モジュール。"""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ import numpy as np
 from .body_rig import CANVAS_H, CANVAS_W, _alpha_over, _trim_bgra, composite_fullbody_frame
 from .image_io import load_validated_rgba, save_png_atomic
 
-# リッチ v2 プリセット名 → Spine 互換感情スロット名マッピング
+# リッチ v2 プリセット名 → スロット感情名マッピング
 EMOTION_PRESET_MAP: tuple[tuple[str, str], ...] = (
     ("neutral", "normal"),
     ("happy", "joy"),
@@ -115,41 +115,6 @@ def pack_regions_to_atlas(
     return atlas, placements
 
 
-def format_spine_atlas(
-    image_filename: str,
-    atlas_w: int,
-    atlas_h: int,
-    placements: dict[str, dict[str, int]],
-) -> str:
-    """LibGDX / Spine 互換の `.atlas` テキストを生成する。"""
-    lines = [
-        image_filename,
-        f"size: {atlas_w},{atlas_h}",
-        "format: RGBA8888",
-        "filter: Linear,Linear",
-        "repeat: none",
-    ]
-    for name in sorted(placements.keys()):
-        p = placements[name]
-        pw, ph = int(p["w"]), int(p["h"])
-        orig_w = int(p.get("origW", pw))
-        orig_h = int(p.get("origH", ph))
-        off_x = int(p.get("offsetX", 0))
-        off_y = int(p.get("offsetY", 0))
-        lines.extend(
-            [
-                name,
-                "  rotate: false",
-                f"  xy: {int(p['x'])}, {int(p['y'])}",
-                f"  size: {pw}, {ph}",
-                f"  orig: {orig_w}, {orig_h}",
-                f"  offset: {off_x}, {off_y}",
-                "  index: -1",
-            ]
-        )
-    return "\n".join(lines) + "\n"
-
-
 def synthesize_mouth_open2(
     mouth_open_bgra: np.ndarray,
     mouth_open_box: dict[str, int],
@@ -205,7 +170,7 @@ def compose_emotion_eye_patch(
     canvas_w: int = CANVAS_W,
     canvas_h: int = CANVAS_H,
 ) -> tuple[np.ndarray, dict[str, int]]:
-    """左右目・眉など複数の局所パーツを Spine 型 1 枚パッチ (`eyeOpen` / `eyeClose`) へ統合する。"""
+    """左右目・眉など複数の局所パーツをスロット用 1 枚パッチ (`eyeOpen` / `eyeClose`) へ統合する。"""
     canvas = np.zeros((canvas_h, canvas_w, 4), dtype=np.uint8)
     for arr, box in parts_list:
         if arr is None or arr.ndim != 3 or arr.shape[2] != 4:
@@ -412,8 +377,9 @@ def align_and_build_action_base(
 
 
 def _blit_atlas_region(frame: np.ndarray, atlas_bgra: np.ndarray, reg_meta: dict[str, Any]) -> None:
-    """アトラス領域を切り出し、canvasPos サイズへリサイズしてフレームへ合成する。"""
-    ab, cb = reg_meta["atlas"], reg_meta["canvasPos"]
+    """パーツシート領域を切り出し、canvasPos サイズへリサイズしてフレームへ合成する。"""
+    ab = reg_meta.get("sheet") or reg_meta["atlas"]
+    cb = reg_meta["canvasPos"]
     patch = atlas_bgra[ab["y"] : ab["y"] + ab["h"], ab["x"] : ab["x"] + ab["w"]]
     tw, th = int(cb["w"]), int(cb["h"])
     if patch.shape[1] != tw or patch.shape[0] != th:
@@ -529,7 +495,7 @@ def build_slot_rig_from_demo(
     atlas_scale: float | None = None,
     auto_fit: bool = True,
 ) -> dict[str, Any]:
-    """既存の v2_assets / v2_manifest と随時アクション生成画像から Spine 互換アトラスリグを構築・保存する。"""
+    """既存の v2_assets / v2_manifest と随時アクション生成画像からパーツシート式リグを構築・保存する。"""
     out_dir.mkdir(parents=True, exist_ok=True)
     v2_dir = source_demo_dir / "v2_assets"
     v2_manifest = json.loads((source_demo_dir / "v2_manifest.json").read_text(encoding="utf-8"))
@@ -674,12 +640,8 @@ def build_slot_rig_from_demo(
     atlas_scale = chosen_scale
     ah, aw = atlas_bgra.shape[:2]
 
-    atlas_img_path = out_dir / "character_atlas.png"
-    save_png_atomic(atlas_img_path, atlas_bgra)
-
-    spine_txt = format_spine_atlas("character_atlas.png", aw, ah, atlas_placements)
-    atlas_txt_path = out_dir / "character.atlas"
-    atlas_txt_path.write_text(spine_txt, encoding="utf-8")
+    sheet_img_path = out_dir / "character_sheet.png"
+    save_png_atomic(sheet_img_path, atlas_bgra)
 
     # 接地アンカー・呼吸ピボット
     pivots = v2_manifest.get("pivots", {})
@@ -690,17 +652,16 @@ def build_slot_rig_from_demo(
     for rname, (_arr, cbox) in raw_regions.items():
         ap = atlas_placements[rname]
         regions_meta[rname] = {
-            "atlas": {"x": ap["x"], "y": ap["y"], "w": ap["w"], "h": ap["h"]},
+            "sheet": {"x": ap["x"], "y": ap["y"], "w": ap["w"], "h": ap["h"]},
             "canvasPos": cbox,
         }
 
     rig_manifest: dict[str, Any] = {
         "schemaVersion": 1,
-        "format": "spine_slot_attachment_prototype",
-        "atlasImage": "character_atlas.png",
-        "atlasFile": "character.atlas",
-        "atlasSize": {"width": aw, "height": ah},
-        "atlasScale": float(atlas_scale),
+        "format": "tonarice_slot_rig_v1",
+        "sheetImage": "character_sheet.png",
+        "sheetSize": {"width": aw, "height": ah},
+        "sheetScale": float(atlas_scale),
         "canvas": {"width": cw, "height": ch},
         "faceRect": v2_manifest.get("faceRect"),
         "faceCardCrop": v2_manifest.get("faceCardCrop"),

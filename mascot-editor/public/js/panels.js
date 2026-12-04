@@ -1,0 +1,679 @@
+import { DEFAULT_EMOTION_SLOTS, getLipSyncFrames, normalizeFaceRect } from './state.js';
+import { drawRegionThumbnail } from './stage-renderer.js';
+
+function el(tag, attrs = {}, ...children) {
+    const node = document.createElement(tag);
+    for (const [k, v] of Object.entries(attrs)) {
+        if (k === 'className') node.className = v;
+        else if (k === 'hidden') node.hidden = Boolean(v);
+        else if (k === 'disabled') node.disabled = Boolean(v);
+        else if (k === 'checked') node.checked = Boolean(v);
+        else if (k === 'value') node.value = v;
+        else if (k.startsWith('on') && typeof v === 'function') node.addEventListener(k.slice(2).toLowerCase(), v);
+        else if (v !== undefined && v !== null) node.setAttribute(k, String(v));
+    }
+    for (const ch of children) {
+        if (ch === null || ch === undefined) continue;
+        node.append(typeof ch === 'string' ? document.createTextNode(ch) : ch);
+    }
+    return node;
+}
+
+function downloadBlob(blob, filename) {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 30_000);
+}
+
+/** 左ペイン・右ペイン・ステップタブを現在状態に応じて構築し、イベントをハンドラへ委譲する。 */
+export function renderStudioPanels(stateManager, actions, stageRenderer, sheetDialog) {
+    const leftPane = document.getElementById('left-pane');
+    const rightPane = document.getElementById('right-pane');
+    const stepTabs = Array.from(document.querySelectorAll('.step-tab'));
+    const { state } = stateManager;
+
+    // タブ選択表示更新
+    for (const tab of stepTabs) {
+        const isSel = Number(tab.dataset.step) === state.step;
+        tab.setAttribute('aria-selected', isSel ? 'true' : 'false');
+        tab.tabIndex = isSel ? 0 : -1;
+    }
+
+    leftPane.replaceChildren();
+    rightPane.replaceChildren();
+
+    if (state.step === 1) renderStep1(leftPane, rightPane, stateManager, actions, stageRenderer);
+    else if (state.step === 2) renderStep2(leftPane, rightPane, stateManager, actions);
+    else if (state.step === 3) renderStep3(leftPane, rightPane, stateManager, actions);
+    else renderStep4(leftPane, rightPane, stateManager, actions, sheetDialog);
+}
+
+function renderStep1(leftPane, rightPane, stateManager, actions, stageRenderer) {
+    const { state } = stateManager;
+    const m = state.manifest;
+
+    // 左ペイン: ベース資産概要と初期化操作
+    const statusBox = el('div', { className: 'pane-section' },
+        el('h2', { className: 'pane-heading' }, 'ベース立ち絵・リグ'),
+        el('p', { className: 'sub-note' },
+            state.rigLoaded
+                ? `読込中 (${state.rigSource === 'local' ? 'ローカルバンドル' : 'サーバー'}): リージョン ${Object.keys(m?.regions || {}).length} 件`
+                : '立ち絵 PNG を保存するか、ローカルの slot_rig バンドルを読み込んで開始します。',
+        ),
+        state.rigLoaded
+            ? el('button', {
+                type: 'button',
+                className: state.stageMode === 'rig' ? 'btn-primary' : 'btn-quiet',
+                onClick: () => {
+                    state.stageMode = state.stageMode === 'rig' ? (state.sourceImage ? 'crop' : 'rig') : 'rig';
+                    stateManager.notify('stage-mode');
+                },
+            }, state.stageMode === 'rig' && state.sourceImage ? '切り抜き表示へ戻す' : 'リグプレビューを表示')
+            : null,
+        el('button', {
+            type: 'button',
+            className: 'btn-quiet',
+            disabled: state.busy || !state.selectedMascotId,
+            onClick: () => actions.initRigFromMascot(),
+        }, '立ち絵から最小リグを初期化'),
+        el('button', {
+            type: 'button',
+            className: 'btn-quiet',
+            onClick: () => document.getElementById('bundle-input')?.click(),
+        }, 'ローカルバンドルを読込'),
+    );
+    leftPane.append(statusBox);
+
+    if (m) {
+        const normalizedFace = normalizeFaceRect(m.faceRect);
+        const list = el('div', { className: 'pane-section' },
+            el('div', { className: 'divider' }),
+            el('h2', { className: 'pane-heading' }, 'ベースアンカー'),
+            el('p', { className: 'sub-note' }, `canvas: ${m.canvas?.width || 1024}×${m.canvas?.height || 1280}`),
+            el('p', { className: 'sub-note' }, normalizedFace ? `faceRect: (${normalizedFace.x}, ${normalizedFace.y}, ${normalizedFace.width}×${normalizedFace.height})` : 'faceRect: 未設定'),
+            el('p', { className: 'sub-note' }, m.groundAnchor ? `groundAnchor: (${m.groundAnchor.x}, ${m.groundAnchor.y})` : 'groundAnchor: 未設定'),
+        );
+        leftPane.append(list);
+    }
+
+    // 右ペイン: 既存 MVP の立ち絵保存＋切り抜き範囲＋faceRect/groundAnchor 微調整
+    const fileInput = el('input', {
+        id: 'image-file',
+        type: 'file',
+        accept: 'image/png,image/webp,image/jpeg',
+        onChange: (e) => {
+            const file = e.target.files?.[0];
+            e.target.value = '';
+            if (file) actions.openStandingFile(file);
+        },
+    });
+    const outfitSection = el('div', { className: 'pane-section' },
+        el('h2', { className: 'pane-heading' }, '立ち絵の取り込み・保存'),
+        !state.selectedMascotId
+            ? el('label', { className: 'field-label' }, 'マスコット名',
+                el('input', {
+                    id: 'mascot-name',
+                    type: 'text',
+                    maxlength: '100',
+                    placeholder: '名前を入力',
+                    value: state.mascotName,
+                    onInput: (e) => {
+                        state.mascotName = e.target.value;
+                        state.operationId = undefined;
+                        stateManager.notify('name-input');
+                    },
+                }))
+            : null,
+        el('label', { className: 'file-btn btn-block' }, fileInput, '立ち絵画像を開く'),
+        state.crop
+            ? el('div', { className: 'field-grid' },
+                ...['x', 'y', 'width', 'height'].map((axis, idx) =>
+                    el('label', { className: 'field-label' }, ['左 (X)', '上 (Y)', '幅', '高さ'][idx],
+                        el('input', {
+                            id: `crop-${axis}`,
+                            type: 'number',
+                            step: '1',
+                            min: axis === 'x' || axis === 'y' ? '0' : '1',
+                            value: state.crop[axis],
+                            onChange: (e) => actions.updateCropField(axis, e.target.valueAsNumber),
+                        })),
+                ),
+            )
+            : null,
+        el('div', { className: 'row-inline' },
+            el('button', {
+                id: 'reset-crop',
+                type: 'button',
+                className: 'btn-quiet',
+                hidden: !state.crop,
+                onClick: () => actions.resetCrop(),
+            }, '全体に戻す'),
+            el('button', {
+                id: 'download',
+                type: 'button',
+                className: 'btn-quiet',
+                hidden: !state.sourceImage,
+                onClick: async () => {
+                    const blob = await stageRenderer.exportCroppedPngBlob();
+                    downloadBlob(blob, 'tonarice-outfit.png');
+                },
+            }, '切り抜き PNG 保存'),
+        ),
+        el('button', {
+            id: 'save',
+            type: 'button',
+            className: 'btn-primary btn-block',
+            disabled: state.busy || !state.mascotsLoaded || !state.sourceImage || (!state.selectedMascotId && !state.mascotName.trim()),
+            onClick: () => actions.saveStandingOutfit(),
+        }, '立ち絵として保存'),
+    );
+    rightPane.append(outfitSection);
+
+    if (m) {
+        const f = normalizeFaceRect(m.faceRect) || { x: 300, y: 120, width: 320, height: 280 };
+        const g = m.groundAnchor || { x: 512, y: 1220 };
+        const setAnchor = (patch) => {
+            Object.assign(m, patch);
+            state.dirty = true;
+            stateManager.notify('anchor-edit');
+        };
+        const guideSection = el('div', { className: 'pane-section' },
+            el('div', { className: 'divider' }),
+            el('h2', { className: 'pane-heading' }, '顔矩形 & 接地アンカー'),
+            el('p', { className: 'sub-note' }, 'ガイド ON 時はステージ上の青枠・緑十字をドラッグでも調整できます。'),
+            el('div', { className: 'field-grid' },
+                ...['x', 'y', 'width', 'height'].map((k) =>
+                    el('label', { className: 'field-label' }, `face.${k}`,
+                        el('input', {
+                            type: 'number',
+                            value: f[k],
+                            onChange: (e) => {
+                                const next = { ...f, [k]: Math.round(e.target.valueAsNumber || 0) };
+                                setAnchor({ faceRect: next });
+                            },
+                        })),
+                ),
+                el('label', { className: 'field-label' }, 'ground.x',
+                    el('input', {
+                        type: 'number',
+                        value: g.x,
+                        onChange: (e) => setAnchor({ groundAnchor: { ...g, x: Math.round(e.target.valueAsNumber || 0) } }),
+                    })),
+                el('label', { className: 'field-label' }, 'ground.y',
+                    el('input', {
+                        type: 'number',
+                        value: g.y,
+                        onChange: (e) => setAnchor({ groundAnchor: { ...g, y: Math.round(e.target.valueAsNumber || 0) } }),
+                    })),
+            ),
+        );
+        rightPane.append(guideSection);
+    }
+}
+
+function renderStep2(leftPane, rightPane, stateManager, actions) {
+    const { state } = stateManager;
+    const m = state.manifest;
+    if (!m) {
+        leftPane.append(el('p', { className: 'sub-note' }, '先に Step 1 でスロットリグを初期化またはバンドル読込してください。'));
+        return;
+    }
+
+    const emotions = m.emotions || {};
+    const emoKeys = Object.keys(emotions);
+    if (!emotions[state.selectedEmotion] && emoKeys.length > 0) {
+        state.selectedEmotion = emoKeys[0];
+    }
+
+    const newEmoId = el('input', { type: 'text', placeholder: '例: shy (半角英数)', maxlength: '32' });
+    const newEmoLabel = el('input', { type: 'text', placeholder: '例: 照れ', maxlength: '40' });
+
+    leftPane.append(
+        el('div', { className: 'pane-section' },
+            el('h2', { className: 'pane-heading' }, '感情スロット一覧'),
+            el('div', { className: 'slot-list' },
+                ...emoKeys.map((eid) => {
+                    const emo = emotions[eid];
+                    const readyCount = DEFAULT_EMOTION_SLOTS.filter((s) => emo?.[s.key]).length;
+                    return el('button', {
+                        type: 'button',
+                        className: `slot-item ${state.selectedEmotion === eid ? 'active' : ''}`,
+                        onClick: () => {
+                            state.selectedEmotion = eid;
+                            stateManager.notify('select-emotion');
+                        },
+                    },
+                        el('span', {}, `${emo?.label || eid} (${eid})`),
+                        el('span', { className: 'slot-item-meta' }, `${readyCount}/5`),
+                    );
+                }),
+            ),
+        ),
+        el('div', { className: 'pane-section' },
+            el('div', { className: 'divider' }),
+            el('h2', { className: 'pane-heading' }, '感情スロット追加'),
+            newEmoId,
+            newEmoLabel,
+            el('button', {
+                type: 'button',
+                className: 'btn-quiet',
+                onClick: () => {
+                    const id = newEmoId.value.trim();
+                    if (!/^[a-zA-Z0-9_-]{1,40}$/.test(id)) {
+                        actions.announce('感情 ID は半角英数字・ハイフン・アンダースコアで入力してください。', true);
+                        return;
+                    }
+                    m.emotions[id] = {
+                        label: newEmoLabel.value.trim() || id,
+                        eye_open: null,
+                        eye_close: m.emotions?.normal?.eye_close || 'common/eyeClose',
+                        mouth_close: null,
+                        mouth_open2: null,
+                        mouth_open: null,
+                    };
+                    state.selectedEmotion = id;
+                    state.dirty = true;
+                    stateManager.notify('add-emotion');
+                },
+            }, '感情スロットを追加'),
+        ),
+    );
+
+    const curEmo = emotions[state.selectedEmotion] || {};
+    const partGrid = el('div', { className: 'part-grid' });
+    for (const slot of DEFAULT_EMOTION_SLOTS) {
+        const regionName = curEmo[slot.key];
+        const thumb = el('canvas', { className: 'part-thumb', width: 120, height: 84 });
+        if (regionName && state.sheetImage) {
+            drawRegionThumbnail(thumb, state.sheetImage, m, regionName);
+        }
+        partGrid.append(
+            el('button', {
+                type: 'button',
+                className: `part-card ${state.selectedPartKind === slot.key ? 'active' : ''}`,
+                onClick: () => {
+                    state.selectedPartKind = slot.key;
+                    stateManager.notify('select-part');
+                },
+            },
+                thumb,
+                el('span', { className: 'part-title' }, slot.label),
+                el('span', { className: 'part-region' }, regionName || '未設定'),
+            ),
+        );
+    }
+
+    const activeRegion = curEmo[state.selectedPartKind];
+    const activeBox = activeRegion ? m.regions?.[activeRegion]?.canvasPos : null;
+    const nudgeBox = (dx, dy) => {
+        if (!activeBox) return;
+        activeBox.x = Math.max(0, Math.min((m.canvas?.width || 1024) - activeBox.w, activeBox.x + dx));
+        activeBox.y = Math.max(0, Math.min((m.canvas?.height || 1280) - activeBox.h, activeBox.y + dy));
+        state.dirty = true;
+        stateManager.notify('nudge-part');
+    };
+
+    const replaceInput = el('input', {
+        type: 'file',
+        accept: 'image/png',
+        onChange: (e) => {
+            const f = e.target.files?.[0];
+            e.target.value = '';
+            if (f) {
+                const targetRegion = activeRegion || `${state.selectedEmotion}/${state.selectedPartKind.replace(/_([a-z0-9])/g, (_, c) => c.toUpperCase())}`;
+                actions.uploadPartPng(f, {
+                    regionName: targetRegion,
+                    emotionId: state.selectedEmotion,
+                    slotKind: state.selectedPartKind,
+                    resynthesizeMouth: state.selectedPartKind === 'mouth_open',
+                });
+            }
+        },
+    });
+
+    rightPane.append(
+        el('div', { className: 'pane-section' },
+            el('h2', { className: 'pane-heading' }, `${curEmo.label || state.selectedEmotion} · 5パーツ`),
+            partGrid,
+            el('div', { className: 'row-inline' },
+                el('button', {
+                    type: 'button',
+                    className: `chip-btn ${state.forceEyeClose ? 'active' : ''}`,
+                    onClick: () => {
+                        state.forceEyeClose = !state.forceEyeClose;
+                        stateManager.notify('force-eye');
+                    },
+                }, '閉じ目固定'),
+                ...['auto', 'mouth_close', 'mouth_open2', 'mouth_open'].map((mk) =>
+                    el('button', {
+                        type: 'button',
+                        className: `chip-btn ${state.forceMouthKey === mk ? 'active' : ''}`,
+                        onClick: () => {
+                            state.forceMouthKey = mk;
+                            stateManager.notify('force-mouth');
+                        },
+                    }, { auto: '自動口パク', mouth_close: '閉口', mouth_open2: '中口', mouth_open: '大口' }[mk]),
+                ),
+            ),
+        ),
+        el('div', { className: 'pane-section' },
+            el('div', { className: 'divider' }),
+            el('h2', { className: 'pane-heading' }, '選択パーツ調整・差し替え'),
+            el('p', { className: 'sub-note' }, `選択リージョン: ${activeRegion || '新規割当'}`),
+            activeBox
+                ? el('div', { className: 'pane-section' },
+                    el('div', { className: 'field-grid' },
+                        el('label', { className: 'field-label' }, 'X 位置',
+                            el('input', {
+                                type: 'number',
+                                value: activeBox.x,
+                                onChange: (e) => nudgeBox(Math.round(e.target.valueAsNumber || 0) - activeBox.x, 0),
+                            })),
+                        el('label', { className: 'field-label' }, 'Y 位置',
+                            el('input', {
+                                type: 'number',
+                                value: activeBox.y,
+                                onChange: (e) => nudgeBox(0, Math.round(e.target.valueAsNumber || 0) - activeBox.y),
+                            })),
+                    ),
+                    el('div', { className: 'nudge-row' },
+                        el('button', { type: 'button', onClick: () => nudgeBox(-4, 0) }, '← 4'),
+                        el('button', { type: 'button', onClick: () => nudgeBox(4, 0) }, '→ 4'),
+                        el('button', { type: 'button', onClick: () => nudgeBox(0, -4) }, '↑ 4'),
+                        el('button', { type: 'button', onClick: () => nudgeBox(0, 4) }, '↓ 4'),
+                    ),
+                )
+                : null,
+            el('label', { className: 'file-btn btn-block' }, replaceInput, 'PNG で選択パーツを差し替え'),
+            el('button', {
+                type: 'button',
+                className: 'btn-quiet',
+                disabled: state.busy || !curEmo.mouth_open || state.rigSource !== 'server',
+                onClick: () => actions.resynthesizeEmotionMouth(state.selectedEmotion),
+            }, 'mouthOpen から中口・閉口を再合成'),
+        ),
+    );
+}
+
+function renderStep3(leftPane, rightPane, stateManager, actions) {
+    const { state } = stateManager;
+    const m = state.manifest;
+    if (!m) {
+        leftPane.append(el('p', { className: 'sub-note' }, '先に Step 1 でスロットリグを読み込んでください。'));
+        return;
+    }
+
+    const acts = m.actions || {};
+    const actKeys = Object.keys(acts);
+    if (!acts[state.selectedAction] && actKeys.length > 0) {
+        state.selectedAction = actKeys[0];
+    }
+
+    const newActId = el('input', { type: 'text', placeholder: '例: point (半角英数)', maxlength: '32' });
+    const newActLabel = el('input', { type: 'text', placeholder: '例: 指差し', maxlength: '40' });
+
+    leftPane.append(
+        el('div', { className: 'pane-section' },
+            el('h2', { className: 'pane-heading' }, 'アクション一覧'),
+            el('div', { className: 'slot-list' },
+                ...actKeys.map((aid) => {
+                    const a = acts[aid];
+                    return el('button', {
+                        type: 'button',
+                        className: `slot-item ${state.selectedAction === aid ? 'active' : ''}`,
+                        onClick: () => {
+                            state.selectedAction = aid;
+                            stateManager.notify('select-action');
+                        },
+                    },
+                        el('span', {}, `${a?.label || aid} (${aid})`),
+                        el('span', { className: 'slot-item-meta' }, a?.mouthSet || 'auto'),
+                    );
+                }),
+            ),
+        ),
+        el('div', { className: 'pane-section' },
+            el('div', { className: 'divider' }),
+            el('h2', { className: 'pane-heading' }, 'アクション追加'),
+            newActId,
+            newActLabel,
+            el('button', {
+                type: 'button',
+                className: 'btn-quiet',
+                onClick: () => {
+                    const id = newActId.value.trim();
+                    if (!/^[a-zA-Z0-9_-]{1,40}$/.test(id)) {
+                        actions.announce('アクション ID は半角英数字・ハイフン・アンダースコアで入力してください。', true);
+                        return;
+                    }
+                    m.actions[id] = {
+                        label: newActLabel.value.trim() || id,
+                        baseRegion: 'base',
+                        mouthSet: 'auto',
+                        motion: { swayAmp: 1.15, hopAmp: 3.5, freq: 1.3, breathAmp: 1.0 },
+                        alignMetrics: { ecc: 1.0, inliers: 0 },
+                    };
+                    state.selectedAction = id;
+                    state.dirty = true;
+                    stateManager.notify('add-action');
+                },
+            }, 'アクション枠を追加'),
+        ),
+    );
+
+    const curAct = acts[state.selectedAction] || {};
+    curAct.motion ??= {
+        swayAmp: state.selectedAction === 'idle' ? 0.65 : 1.15,
+        hopAmp: state.selectedAction === 'idle' ? 0 : 4.0,
+        freq: state.selectedAction === 'idle' ? 0.9 : 1.35,
+        breathAmp: 1.0,
+    };
+
+    const mouthOptions = [
+        el('option', { value: 'auto' }, 'auto（現在の感情に追従）'),
+        ...Object.entries(m.emotions || {}).map(([eid, emo]) =>
+            el('option', { value: eid }, `${emo?.label || eid} (${eid}) の口セット`),
+        ),
+    ];
+    const mouthSelect = el('select', {
+        id: 'action-mouth-set',
+        onChange: (e) => {
+            curAct.mouthSet = e.target.value;
+            state.dirty = true;
+            stateManager.notify('mouth-set');
+        },
+    }, ...mouthOptions);
+    mouthSelect.value = curAct.mouthSet || 'auto';
+
+    const lipModeSelect = el('select', {
+        id: 'lip-sync-mode',
+        onChange: (e) => {
+            const includeClose = e.target.value === 'three';
+            m.lipSyncDefault = {
+                includeClose,
+                frames: includeClose ? ['close', 'open2', 'open'] : ['open2', 'open'],
+            };
+            state.dirty = true;
+            stateManager.notify('lip-sync-mode');
+        },
+    },
+        el('option', { value: 'two' }, '2コマ標準 (中口 ↔ 大口 · 閉口戻し無し)'),
+        el('option', { value: 'three' }, '3コマ (閉口 ↔ 中口 ↔ 大口)'),
+    );
+    lipModeSelect.value = m.lipSyncDefault?.includeClose ? 'three' : 'two';
+
+    const uploadActionInput = el('input', {
+        type: 'file',
+        accept: 'image/png',
+        onChange: (e) => {
+            const f = e.target.files?.[0];
+            e.target.value = '';
+            if (f) {
+                const regionName = state.selectedAction === 'idle' ? 'base' : `actions/${state.selectedAction}/base`;
+                actions.uploadPartPng(f, {
+                    regionName,
+                    actionId: state.selectedAction,
+                    actionLabel: curAct.label || state.selectedAction,
+                });
+            }
+        },
+    });
+
+    const slider = (label, key, min, max, step) =>
+        el('label', { className: 'field-label' }, `${label}: ${Number(curAct.motion[key]).toFixed(2)}`,
+            el('input', {
+                type: 'range',
+                min,
+                max,
+                step,
+                value: curAct.motion[key],
+                onInput: (e) => {
+                    curAct.motion[key] = Number(e.target.value);
+                    state.dirty = true;
+                    stateManager.notify('motion-param');
+                },
+            }));
+
+    rightPane.append(
+        el('div', { className: 'pane-section' },
+            el('h2', { className: 'pane-heading' }, `${curAct.label || state.selectedAction} 設定`),
+            el('label', { className: 'field-label' }, 'アクション表示名',
+                el('input', {
+                    type: 'text',
+                    value: curAct.label || state.selectedAction,
+                    onChange: (e) => {
+                        curAct.label = e.target.value.trim() || state.selectedAction;
+                        state.dirty = true;
+                        stateManager.notify('action-label');
+                    },
+                })),
+            el('label', { className: 'field-label' }, '口画像セット (mouthSet)', mouthSelect),
+            el('label', { className: 'field-label' }, '口パクフレーム構成', lipModeSelect),
+        ),
+        el('div', { className: 'pane-section' },
+            el('div', { className: 'divider' }),
+            el('h2', { className: 'pane-heading' }, '2D メッシュ揺れ・オニオン'),
+            el('label', { className: 'field-label' }, `オニオン不透明度 (${Math.round(state.onionOpacity * 100)}%)`,
+                el('input', {
+                    type: 'range',
+                    min: '0.1',
+                    max: '0.8',
+                    step: '0.05',
+                    value: state.onionOpacity,
+                    onInput: (e) => {
+                        state.onionOpacity = Number(e.target.value);
+                        stateManager.notify('onion-opacity');
+                    },
+                })),
+            slider('横揺れ振幅 (swayAmp)', 'swayAmp', '0', '3.0', '0.05'),
+            slider('ホップ振幅 (hopAmp)', 'hopAmp', '0', '14.0', '0.5'),
+            slider('呼吸振幅 (breathAmp)', 'breathAmp', '0', '2.5', '0.05'),
+            slider('周期係数 (freq)', 'freq', '0.3', '2.5', '0.05'),
+        ),
+        el('div', { className: 'pane-section' },
+            el('div', { className: 'divider' }),
+            el('h2', { className: 'pane-heading' }, 'ベース差し替え / 生成下書き'),
+            el('label', { className: 'file-btn btn-block' }, uploadActionInput, 'のっぺらぼうアクション PNG を差し替え'),
+            el('label', { className: 'field-label' }, 'AI 生成プロンプト下書き (Milestone 2 連携予定)',
+                el('textarea', {
+                    rows: '2',
+                    placeholder: '例: Keep exact character design, raise left arm slightly to wave…',
+                    value: state.actionPromptDraft,
+                    onInput: (e) => { state.actionPromptDraft = e.target.value; },
+                })),
+        ),
+    );
+}
+
+function renderStep4(leftPane, rightPane, stateManager, actions, sheetDialog) {
+    const { state } = stateManager;
+    const m = state.manifest;
+    if (!m) {
+        leftPane.append(el('p', { className: 'sub-note' }, '先にスロットリグを読み込んでください。'));
+        return;
+    }
+
+    const emotions = Object.entries(m.emotions || {});
+    const actionEntries = Object.entries(m.actions || {});
+
+    leftPane.append(
+        el('div', { className: 'pane-section' },
+            el('h2', { className: 'pane-heading' }, '感情×アクション切替テスト'),
+            el('p', { className: 'sub-note' }, '感情'),
+            el('div', { className: 'slot-list' },
+                ...emotions.map(([eid, emo]) =>
+                    el('button', {
+                        type: 'button',
+                        className: `slot-item ${state.selectedEmotion === eid ? 'active' : ''}`,
+                        onClick: () => {
+                            state.selectedEmotion = eid;
+                            stateManager.notify('test-emotion');
+                        },
+                    }, `${emo?.label || eid} (${eid})`),
+                ),
+            ),
+            el('p', { className: 'sub-note' }, 'アクション'),
+            el('div', { className: 'slot-list' },
+                ...actionEntries.map(([aid, act]) =>
+                    el('button', {
+                        type: 'button',
+                        className: `slot-item ${state.selectedAction === aid ? 'active' : ''}`,
+                        onClick: () => {
+                            state.selectedAction = aid;
+                            stateManager.notify('test-action');
+                        },
+                    }, `${act?.label || aid} (${aid})`),
+                ),
+            ),
+        ),
+    );
+
+    const lipFrames = getLipSyncFrames(m).join(' → ');
+    const sizeObj = m.sheetSize || m.atlasSize || {};
+    const sheetScale = m.sheetScale ?? m.atlasScale ?? 1;
+    rightPane.append(
+        el('div', { className: 'pane-section' },
+            el('h2', { className: 'pane-heading' }, 'アセット仕様サマリ'),
+            el('p', { className: 'sub-note' }, `パーツシート: ${sizeObj.width || '?'}×${sizeObj.height || '?'} (scale=${sheetScale})`),
+            el('p', { className: 'sub-note' }, `リージョン総数: ${Object.keys(m.regions || {}).length}`),
+            el('p', { className: 'sub-note' }, `口パク順序: ${lipFrames}`),
+            el('button', {
+                id: 'open-sheet-dialog-btn',
+                type: 'button',
+                className: 'btn-quiet btn-block',
+                onClick: () => sheetDialog.open(state),
+            }, 'パーツシート確認'),
+        ),
+        el('div', { className: 'pane-section' },
+            el('div', { className: 'divider' }),
+            el('h2', { className: 'pane-heading' }, 'Publish＆ダウンロード'),
+            el('button', {
+                type: 'button',
+                className: 'btn-primary btn-block',
+                disabled: state.busy || !state.selectedMascotId,
+                onClick: () => actions.publishRig(),
+            }, 'サーバーのマスコットへ保存 / Publish'),
+            el('button', {
+                type: 'button',
+                className: 'btn-quiet btn-block',
+                onClick: () => downloadBlob(new Blob([JSON.stringify(m, null, 4)], { type: 'application/json' }), 'slot_rig.json'),
+            }, 'slot_rig.json をダウンロード'),
+            state.sheetBlob
+                ? el('button', {
+                    type: 'button',
+                    className: 'btn-quiet btn-block',
+                    onClick: () => downloadBlob(state.sheetBlob, 'character_sheet.png'),
+                }, 'character_sheet.png をダウンロード')
+                : state.sheetImageUrl
+                    ? el('a', {
+                        className: 'file-btn btn-block',
+                        href: state.sheetImageUrl,
+                        download: 'character_sheet.png',
+                    }, 'character_sheet.png をダウンロード')
+                    : null,
+        ),
+    );
+}
