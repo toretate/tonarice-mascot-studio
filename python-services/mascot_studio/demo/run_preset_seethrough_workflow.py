@@ -77,15 +77,41 @@ def _remove_background_floodfill(panel_bgr: np.ndarray) -> np.ndarray:
     return rgba
 
 
-def _make_static_expression_mask(orig_bgra: np.ndarray) -> np.ndarray:
-    """表情差分で動く目・眉・口を除いた帽子・前髪・輪郭・首元の固定マスク (1536x1920 uint8) を作る。"""
+def _make_static_expression_mask(
+    orig_bgra: np.ndarray,
+    crop_box: dict[str, Any] | None = None,
+) -> np.ndarray:
+    """表情差分で動く目・眉・口を除いた帽子・前髪・輪郭・首元の固定マスクを作る。"""
     h, w = orig_bgra.shape[:2]
     mask = np.zeros((h, w), dtype=np.uint8)
-    mask[140:590, 560:1020] = 255
+    if crop_box is None:
+        mask[140:590, 560:1020] = 255
+        mask[orig_bgra[:, :, 3] < 64] = 0
+        # 眉・両目・口（表情ごとに形が大きく変わる可動領域）を除外
+        cv2.rectangle(mask, (650, 340), (925, 474), 0, -1)
+        cv2.rectangle(mask, (735, 464), (845, 536), 0, -1)
+        return mask
+
+    cx = int(crop_box["x"])
+    cy = int(crop_box["y"])
+    cw = int(crop_box["width"])
+    ch = int(crop_box["height"])
+    rx1 = max(0, cx + int(round(cw * 0.05)))
+    ry1 = max(0, cy + int(round(ch * 0.04)))
+    rx2 = min(w, cx + cw - int(round(cw * 0.05)))
+    ry2 = min(h, cy + ch)
+    mask[ry1:ry2, rx1:rx2] = 255
     mask[orig_bgra[:, :, 3] < 64] = 0
-    # 眉・両目・口（表情ごとに形が大きく変わる可動領域）を除外
-    cv2.rectangle(mask, (650, 340), (925, 474), 0, -1)
-    cv2.rectangle(mask, (735, 464), (845, 536), 0, -1)
+
+    fr = crop_box.get("faceRect")
+    if isinstance(fr, dict):
+        fx, fy, fw, fh = int(fr["x"]), int(fr["y"]), int(fr["width"]), int(fr["height"])
+        # 眉・両目・口帯を余裕をもって保護除外
+        ex1 = max(0, fx - 14)
+        ex2 = min(w, fx + fw + 14)
+        ey1 = max(0, fy - int(round(fh * 0.45)))
+        ey2 = min(h, fy + fh + 6)
+        cv2.rectangle(mask, (ex1, ey1), (ex2, ey2), 0, -1)
     return mask
 
 
@@ -93,9 +119,22 @@ def _align_preset_to_orig(
     orig_white_bgr: np.ndarray,
     panel_bgr: np.ndarray,
     static_mask_orig: np.ndarray,
+    crop_box: dict[str, Any] | None = None,
 ) -> tuple[np.ndarray, dict[str, float]]:
-    """SIFT(AKAZE) + 固定領域マスク ECC で 724x724 生成画像を 1536x1920 原画座標へ整列する。"""
-    roi_x1, roi_y1, roi_x2, roi_y2 = 420, 40, 1140, 760
+    """SIFT(AKAZE) + 固定領域マスク ECC で 724x724 生成画像を原画座標へ整列する。"""
+    oh, ow = orig_white_bgr.shape[:2]
+    if crop_box is None:
+        roi_x1, roi_y1, roi_x2, roi_y2 = 420, 40, 1140, 760
+        ex1, ey1, ex2, ey2 = 540, 150, 1040, 600
+    else:
+        cx, cy = int(crop_box["x"]), int(crop_box["y"])
+        cw, ch = int(crop_box["width"]), int(crop_box["height"])
+        pad_x = max(60, int(round(cw * 0.25)))
+        pad_y = max(40, int(round(ch * 0.20)))
+        roi_x1, roi_y1 = max(0, cx - pad_x), max(0, cy - pad_y)
+        roi_x2, roi_y2 = min(ow, cx + cw + pad_x), min(oh, cy + ch + pad_y)
+        ex1, ey1 = max(0, cx - 24), max(0, cy - 20)
+        ex2, ey2 = min(ow, cx + cw + 24), min(oh, cy + ch + 24)
     orig_roi_gray = cv2.cvtColor(orig_white_bgr[roi_y1:roi_y2, roi_x1:roi_x2], cv2.COLOR_BGR2GRAY)
     panel_gray = cv2.cvtColor(panel_bgr, cv2.COLOR_BGR2GRAY)
 
@@ -127,7 +166,6 @@ def _align_preset_to_orig(
     if m_p2o is None:
         raise RuntimeError("初期アフィン変換の推定に失敗しました。")
 
-    ex1, ey1, ex2, ey2 = 540, 150, 1040, 600
     sw, sh = ex2 - ex1, ey2 - ey1
     orig_sub_gray = cv2.cvtColor(orig_white_bgr[ey1:ey2, ex1:ex2], cv2.COLOR_BGR2GRAY).astype(np.float32) / 255.0
     sub_mask = static_mask_orig[ey1:ey2, ex1:ex2]
@@ -177,6 +215,7 @@ def _run_one_preset(
     client: ComfyUiClient,
     comfy_output_dir: Path,
     *,
+    crop_box: dict[str, Any] | None = None,
     force: bool = False,
 ) -> dict[str, Any]:
     """単一プリセットの正規化・透過・整列・SeeThrough 実行と成果物退避を行う。"""
@@ -197,7 +236,7 @@ def _run_one_preset(
         save_png_atomic(face_rgba_path, rgba)
 
     if force or not align_path.is_file():
-        m_p2o, metrics = _align_preset_to_orig(orig_white, panel_bgr, static_mask)
+        m_p2o, metrics = _align_preset_to_orig(orig_white, panel_bgr, static_mask, crop_box=crop_box)
         align_payload = {
             "preset": preset,
             "panelSize": {"width": 724, "height": 724},
@@ -286,6 +325,54 @@ def build_presets_index(demo_dir: Path) -> dict[str, Any]:
     return index
 
 
+def _run_neutral_if_needed(
+    demo_dir: Path,
+    client: ComfyUiClient,
+    comfy_output_dir: Path,
+    *,
+    force: bool = False,
+) -> None:
+    """seethrough_face_summary.json が無い新規衣装向けに neutral 右パネルへ SeeThrough を実行する。"""
+    st_summary_path = demo_dir / "seethrough_face_summary.json"
+    st_raw_dir = demo_dir / "seethrough_face_raw"
+    right_panel_path = demo_dir / "right_panel_rgba.png"
+    if not right_panel_path.is_file():
+        return
+    if not force and st_summary_path.is_file() and st_raw_dir.is_dir():
+        prev = json.loads(st_summary_path.read_text(encoding="utf-8"))
+        if prev.get("layersJson") and (st_raw_dir / prev["layersJson"]).is_file():
+            return
+
+    print("[neutral] starting SeeThrough workflow...", flush=True)
+    _, meta = client.run_seethrough_workflow(
+        right_panel_path.read_bytes(),
+        seed=42,
+        timeout_sec=720.0,
+        quant_mode="none",
+        group_offload=True,
+    )
+    layers_json_name = str(meta.get("layersJson", "")).strip()
+    cw, ch, layers = meta["seethroughLayers"]
+    st_raw_dir.mkdir(parents=True, exist_ok=True)
+    stem_prefix = layers_json_name.removesuffix("_layers.json")
+    copied = 0
+    if stem_prefix and comfy_output_dir.is_dir():
+        for f in comfy_output_dir.glob(f"{stem_prefix}*"):
+            if f.is_file():
+                shutil.copy2(f, st_raw_dir / f.name)
+                copied += 1
+    summary = {
+        "preset": "neutral",
+        "layersJson": layers_json_name,
+        "width": cw,
+        "height": ch,
+        "layerNames": [ly.name for ly in layers],
+        "copiedFilesCount": copied,
+        "rawDir": str(st_raw_dir),
+    }
+    st_summary_path.write_text(json.dumps(summary, ensure_ascii=False, indent=4), encoding="utf-8")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="表情プリセット毎 See-Through ワークフロー実行")
     parser.add_argument("--demo-dir", type=Path, default=DEFAULT_DEMO_DIR, help="デモ作業ディレクトリパス")
@@ -295,11 +382,15 @@ def main() -> None:
     parser.add_argument("--force", action="store_true", help="完了済みでも再実行する")
     args = parser.parse_args()
 
+    crop_box_path = args.demo_dir / "presets" / "face_crop_box.json"
+    crop_box = json.loads(crop_box_path.read_text(encoding="utf-8")) if crop_box_path.is_file() else None
+
     loaded_orig = load_validated_rgba(args.orig_image)
     orig_white = _rgba_to_white_bgr(loaded_orig.bgra)
-    static_mask = _make_static_expression_mask(loaded_orig.bgra)
+    static_mask = _make_static_expression_mask(loaded_orig.bgra, crop_box=crop_box)
     client = ComfyUiClient(timeout_sec=720.0)
 
+    _run_neutral_if_needed(args.demo_dir, client, args.comfy_output_dir, force=bool(args.force))
     targets = [args.preset] if args.preset else list(PRESET_ORDER)
     for preset in targets:
         _run_one_preset(
@@ -309,6 +400,7 @@ def main() -> None:
             static_mask,
             client,
             args.comfy_output_dir,
+            crop_box=crop_box,
             force=bool(args.force),
         )
         build_presets_index(args.demo_dir)

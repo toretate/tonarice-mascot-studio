@@ -197,8 +197,8 @@ def _align_raw_to_canvas(raw_bgr: np.ndarray, ref_bgr: np.ndarray, static_mask_c
     # 左腕側（生成で新規ポーズになっている側）を特徴点検出から除外し、胴体・顔・右腕に絞って安定化
     rx, ry, rw, rh = UPPER_REF_ROI["x"], UPPER_REF_ROI["y"], UPPER_REF_ROI["w"], UPPER_REF_ROI["h"]
     ref_sift_mask = np.zeros((rh, rw), dtype=np.uint8)
-    # キャンバス x >= 445 に相当する ROI 内範囲を残す（帽子・顔・胴体・キャラ左腕）
-    cut_x_in_ref = max(0, 445 - rx)
+    # 右腕（画面左）以外の静止側 (x >= cut_x) に特徴点を絞る
+    cut_x_in_ref = max(0, int(round(rw * 0.42)))
     ref_sift_mask[:, cut_x_in_ref:] = 255
 
     detector = cv2.SIFT_create() if hasattr(cv2, "SIFT_create") else cv2.AKAZE_create()
@@ -245,7 +245,7 @@ def _align_raw_to_canvas(raw_bgr: np.ndarray, ref_bgr: np.ndarray, static_mask_c
     # 静的パーツ ROI マスク（静止部位のエッジ・内部に限定）
     static_sub = (static_mask_canvas[ry : ry + rh, rx : rx + rw] > 32).astype(np.uint8) * 255
     static_sub = cv2.dilate(static_sub, np.ones((7, 7), np.uint8))
-    static_sub[:, : max(0, 456 - rx)] = 0
+    static_sub[:, : max(0, int(round(rw * 0.435)))] = 0
 
     warp_delta = np.eye(2, 3, dtype=np.float32)
     criteria = (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 160, 1e-6)
@@ -341,9 +341,12 @@ def extract_wave_arm(demo_dir: Path, raw_image_path: Path | None = None) -> dict
     )
     warped_bgra = _remove_white_background(warped_bgr)
 
-    # 静的パーツ除外マスクを構築（元 arm_r の肩付け根範囲だけ保護して torso 裏へ綺麗に差し込む）
+    # 静的パーツ除外マスクを構築（肩ピボット＋元 arm_r の肩付け根範囲だけ保護して torso 裏へ綺麗に差し込む）
     static_dil = cv2.dilate((static_alpha > 20).astype(np.uint8) * 255, np.ones((7, 7), np.uint8))
     manifest = json.loads(paths["manifest"].read_text(encoding="utf-8"))
+    piv_arm_r = manifest.get("pivots", {}).get("armR", {"x": 454, "y": 412})
+    arm_sx = int(round(piv_arm_r["x"]))
+    arm_sy = int(round(piv_arm_r["y"]))
     arm_r_orig_box = manifest["bodyParts"]["arm_r"]
     arm_r_orig = load_validated_rgba(body_dir / "arm_r.png").bgra
     arm_r_orig_full = np.zeros((CANVAS_H, CANVAS_W), dtype=np.uint8)
@@ -351,27 +354,27 @@ def extract_wave_arm(demo_dir: Path, raw_image_path: Path | None = None) -> dict
         arm_r_orig_box["y"] : arm_r_orig_box["y"] + arm_r_orig_box["h"],
         arm_r_orig_box["x"] : arm_r_orig_box["x"] + arm_r_orig_box["w"],
     ] = arm_r_orig[:, :, 3]
-    # 元 arm_r の肩周辺 (y <= 462) のみをわずかに膨張して保護し、襟の白・胴体脇のはみ出しを防ぐ
+    # 元 arm_r の肩周辺 (肩ピボット y + 50 まで) のみをわずかに膨張して保護し、襟の白・胴体脇のはみ出しを防ぐ
     shoulder_seed = (arm_r_orig_full > 20).astype(np.uint8) * 255
-    shoulder_seed[462:, :] = 0
+    shoulder_seed[min(CANVAS_H, arm_sy + 50) :, :] = 0
     protect_shoulder = cv2.dilate(shoulder_seed, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
-    protect_shoulder[:, 462:] = 0
-    protect_shoulder[:398, :] = 0
+    protect_shoulder[:, min(CANVAS_W, arm_sx + 8) :] = 0
+    protect_shoulder[: max(0, arm_sy - 14), :] = 0
 
     remove_mask = static_dil.copy()
     remove_mask[protect_shoulder > 0] = 0
-    # 肩付け根に混入しやすい白い丸襟画素（高明度・低彩度のクリーム白）を確実に除去する
+    # 肩付け根に混入しやすい白い丸襟・肩フリル画素（高明度・低彩度の白クリーム色）を確実に除去する
     warped_hsv = cv2.cvtColor(warped_bgr, cv2.COLOR_BGR2HSV)
     collar_cream = (
         (warped_hsv[:, :, 2] > 195)
         & (warped_hsv[:, :, 1] < 80)
-        & (np.arange(CANVAS_W)[None, :] >= 418)
-        & (np.arange(CANVAS_H)[:, None] <= 445)
+        & (np.arange(CANVAS_W)[None, :] >= max(0, arm_sx - 36))
+        & (np.arange(CANVAS_H)[:, None] <= min(CANVAS_H, arm_sy + 33))
     )
     remove_mask[collar_cream] = 255
-    remove_mask[:, 464:] = 255
+    remove_mask[:, min(CANVAS_W, arm_sx + 10) :] = 255
     remove_mask[:120, :] = 255
-    remove_mask[720:, :] = 255
+    remove_mask[min(CANVAS_H, arm_r_orig_box["y"] + arm_r_orig_box["h"] + 25) :, :] = 255
 
     remove_soft = cv2.GaussianBlur(remove_mask.astype(np.float32) / 255.0, (0, 0), sigmaX=1.2)
     arm_only = warped_bgra.copy()
@@ -382,12 +385,13 @@ def extract_wave_arm(demo_dir: Path, raw_image_path: Path | None = None) -> dict
     num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(fg_bin, connectivity=8)
     best_label = 0
     best_score = -1
+    ox1, ox2 = max(0, arm_sx - 44), min(CANVAS_W, arm_sx + 18)
+    oy1, oy2 = max(0, arm_sy - 22), min(CANVAS_H, arm_sy + 53)
     for lbl in range(1, num_labels):
         area = int(stats[lbl, cv2.CC_STAT_AREA])
         if area < 300:
             continue
-        # 肩ピボット近傍 (410..472, 390..465) と重なる成分を優先
-        overlap = int(np.sum(labels[390:465, 410:472] == lbl))
+        overlap = int(np.sum(labels[oy1:oy2, ox1:ox2] == lbl))
         score = overlap * 100 + area
         if score > best_score:
             best_score = score
@@ -411,8 +415,8 @@ def extract_wave_arm(demo_dir: Path, raw_image_path: Path | None = None) -> dict
     solo_bg = _checkerboard(dw, dh)
     sa = solo_crop[:, :, 3:4].astype(np.float32) / 255.0
     solo_vis = np.clip(solo_crop[:, :, :3].astype(np.float32) * sa + solo_bg.astype(np.float32) * (1.0 - sa), 0, 255).astype(np.uint8)
-    px_mark = int(round((454 - roi_x1) * dw / (roi_x2 - roi_x1)))
-    py_mark = int(round((412 - roi_y1) * dh / (roi_y2 - roi_y1)))
+    px_mark = int(round((arm_sx - roi_x1) * dw / (roi_x2 - roi_x1)))
+    py_mark = int(round((arm_sy - roi_y1) * dh / (roi_y2 - roi_y1)))
     cv2.circle(solo_vis, (px_mark, py_mark), 6, (0, 0, 255), -1)
     cv2.putText(solo_vis, "EXTRACTED arm_r_wave (red=shoulder)", (10, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (48, 32, 29), 1, cv2.LINE_AA)
 

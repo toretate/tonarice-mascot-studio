@@ -14,10 +14,10 @@ import numpy as np
 from PIL import Image
 
 from ..arm_mesh_rig import ARM_BONE_DEFS
-from ..body_rig import BODY_PIVOTS, build_body_rig_assets, composite_fullbody_frame
+from ..body_rig import BODY_PIVOTS, build_body_rig_assets, composite_fullbody_frame, infer_rig_geometry_from_seethrough
 from ..comfyui_client import load_seethrough_layers_json
 from ..image_io import load_validated_rgba, save_png_atomic
-from ..layer_providers import _inpaint_under_front_hair, alpha_composite_bgra
+from ..layer_providers import _inpaint_under_front_hair, _render_psd_layer_to_target, alpha_composite_bgra
 from ..step1_normalize import _normalize_crop_and_canvas
 
 _WORKTREE_ROOT = Path(__file__).resolve().parents[3]
@@ -105,9 +105,15 @@ def _paste_bgra(canvas: np.ndarray, patch: np.ndarray, x: float, y: float, opaci
     dst[:, :, 3] = d_a
 
 
-def _extract_closed_mouth_line(src_norm: np.ndarray) -> tuple[np.ndarray, dict[str, int]]:
+def _extract_closed_mouth_line(
+    src_norm: np.ndarray,
+    mouth_roi: dict[str, int] | None = None,
+) -> tuple[np.ndarray, dict[str, int]]:
     """原画 1024x1280 の閉口領域から肌背景を除いた閉口線のみを透過抽出する。"""
-    x1, y1, x2, y2 = 502, 314, 550, 342
+    if mouth_roi is not None:
+        x1, y1, x2, y2 = int(mouth_roi["x1"]), int(mouth_roi["y1"]), int(mouth_roi["x2"]), int(mouth_roi["y2"])
+    else:
+        x1, y1, x2, y2 = 502, 314, 550, 342
     roi = src_norm[y1:y2, x1:x2]
     lab = cv2.cvtColor(roi[:, :, :3], cv2.COLOR_BGR2LAB).astype(np.float32)
     border_pixels = np.vstack([lab[0, :, :], lab[-1, :, :], lab[:, 0, :], lab[:, -1, :]])
@@ -171,6 +177,8 @@ def build_v2_assets(
     demo_dir: Path,
     orig_image: Path,
     fullbody_seethrough_json: Path,
+    *,
+    auto_geometry: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """原画固定ベース＋全 5 表情プリセット See-Through パーツセットを構築・保存する。"""
     lite_manifest_path = demo_dir / "lite_manifest.json"
@@ -184,6 +192,25 @@ def build_v2_assets(
         {"x": 0, "y": 0, "width": loaded_orig.width, "height": loaded_orig.height},
     )
     nh, nw = src_norm.shape[:2]
+
+    geom: dict[str, Any] | None = None
+    if auto_geometry:
+        psd_w, psd_h, full_raw = load_seethrough_layers_json(fullbody_seethrough_json)
+        full_layers_map: dict[str, np.ndarray] = {}
+        for ly in full_raw:
+            rendered = _render_psd_layer_to_target(ly, psd_w, psd_h, nw, nh)
+            rendered[rendered[:, :, 3] == 0] = 0
+            full_layers_map[ly.name] = rendered
+        geom = infer_rig_geometry_from_seethrough(full_layers_map)
+
+    face_rect = geom["faceRect"] if geom is not None else FACE_RECT
+    neck_pivot = geom["neckPivot"] if geom is not None else NECK_PIVOT
+    neck_split_y = int(geom["neckSplitY"]) if geom is not None else NECK_SPLIT_Y
+    pivots = geom["pivots"] if geom is not None else BODY_PIVOTS
+    arm_bones = geom["armBones"] if geom is not None else ARM_BONE_DEFS
+    mouth_roi = geom["mouthRoi"] if geom is not None else None
+    face_card_crop = geom["faceCardCrop"] if geom is not None else {"x1": 372, "y1": 155, "x2": 672, "y2": 455}
+
     norm_scale = float(norm_meta["scale"])
     m_orig_to_norm = np.array(
         [[norm_scale, 0.0, float(norm_meta["padX"])], [0.0, norm_scale, float(norm_meta["padY"])], [0.0, 0.0, 1.0]],
@@ -213,11 +240,11 @@ def build_v2_assets(
     front_hair_raw = neutral_layers["front hair"]
     front_hair_alpha = front_hair_raw[:, :, 3].astype(np.float32) / 255.0
 
-    fx, fy, fw, fh = FACE_RECT["x"], FACE_RECT["y"], FACE_RECT["width"], FACE_RECT["height"]
+    fx, fy, fw, fh = face_rect["x"], face_rect["y"], face_rect["width"], face_rect["height"]
     src_lab = cv2.cvtColor(src_norm[:, :, :3], cv2.COLOR_BGR2LAB).astype(np.float32)
     st_lab = cv2.cvtColor(st_face[:, :, :3], cv2.COLOR_BGR2LAB).astype(np.float32)
     skin_sample = np.zeros((nh, nw), dtype=bool)
-    skin_sample[fy : min(nh, NECK_SPLIT_Y), fx : fx + fw] = True
+    skin_sample[fy : min(nh, neck_split_y), fx : fx + fw] = True
     skin_sample &= (src_norm[:, :, 3] > 200) & (st_face[:, :, 3] > 200) & (front_hair_alpha < 0.08)
     skin_sample &= (src_lab[:, :, 0] > 210.0) & (st_lab[:, :, 0] > 195.0)
     if np.any(skin_sample):
@@ -227,7 +254,7 @@ def build_v2_assets(
 
     gate = np.zeros((nh, nw), dtype=np.float32)
     gx1, gx2 = max(0, fx + 10), min(nw, fx + fw - 10)
-    gy1, gy2 = max(0, fy - int(round(fh * 0.34))), min(nh, NECK_SPLIT_Y, fy + fh - 6)
+    gy1, gy2 = max(0, fy - int(round(fh * 0.34))), min(nh, neck_split_y, fy + fh - 6)
     gate[fy:gy2, gx1:gx2] = 1.0
     if gy1 < fy:
         gate[gy1:fy, gx1:gx2] = np.clip(front_hair_alpha[gy1:fy, gx1:gx2] * 1.45, 0.0, 1.0)
@@ -245,19 +272,26 @@ def build_v2_assets(
         src_norm[:, :, 3],
         np.clip(st_face[:, :, 3].astype(np.float32) * gate, 0, 255).astype(np.uint8),
     )
-    full_noface = _inpaint_under_front_hair(full_noface, front_hair_alpha, FACE_RECT, NECK_SPLIT_Y)
+    full_noface = _inpaint_under_front_hair(full_noface, front_hair_alpha, face_rect, neck_split_y)
 
     # 頭部と体部（背中の羽根上端は 100% body に残し、首かしげで動かないようにする）
     yy_grid, xx_grid = np.ogrid[:nh, :nw]
-    wing_zone = ((yy_grid >= 245) & ((xx_grid < 350) | (xx_grid > 700))) | (
-        (yy_grid >= 295) & ((xx_grid < 402) | (xx_grid > 648))
-    )
-    head_keep = (yy_grid < NECK_SPLIT_Y + 8) & (~wing_zone)
+    if geom is not None:
+        ts = geom["topwearSplit"]
+        hw_lx, hw_rx, hw_y = float(ts["head_wing_left_x"]), float(ts["head_wing_right_x"]), float(ts["head_wing_y"])
+        wing_zone = ((yy_grid >= hw_y) & ((xx_grid < hw_lx - 35.0) | (xx_grid > hw_rx + 35.0))) | (
+            (yy_grid >= hw_y + 45.0) & ((xx_grid < hw_lx + 15.0) | (xx_grid > hw_rx - 15.0))
+        )
+    else:
+        wing_zone = ((yy_grid >= 245) & ((xx_grid < 350) | (xx_grid > 700))) | (
+            (yy_grid >= 295) & ((xx_grid < 402) | (xx_grid > 648))
+        )
+    head_keep = (yy_grid < neck_split_y + 8) & (~wing_zone)
 
     head_noface = np.zeros_like(full_noface)
     head_noface[head_keep] = full_noface[head_keep]
     body_bgra = np.zeros_like(src_norm)
-    body_keep = (yy_grid >= NECK_SPLIT_Y - 4) | wing_zone
+    body_keep = (yy_grid >= neck_split_y - 4) | wing_zone
     body_bgra[body_keep] = src_norm[body_keep]
 
     # 前髪: 眉・まつ毛周辺以外は原画 RGB を 70% 引き戻し
@@ -280,14 +314,14 @@ def build_v2_assets(
     ).astype(np.uint8)
 
     nose_trim, nose_box = _trim_layer(neutral_layers["nose"], pad=2)
-    mouth_closed_trim, mouth_closed_box = _extract_closed_mouth_line(src_norm)
+    mouth_closed_trim, mouth_closed_box = _extract_closed_mouth_line(src_norm, mouth_roi=mouth_roi)
 
     # 中コマ由来の自然閉じ目（左右分離）＋ Lite モード 4 枚パーツ
     lite_dir = demo_dir / "lite_parts"
     lite_eyes_closed_1536 = load_validated_rgba(lite_dir / "eyes_closed.png").bgra
     lite_eyes_closed_1024 = cv2.resize(lite_eyes_closed_1536, (nw, nh), interpolation=cv2.INTER_AREA)
 
-    split_x = NECK_PIVOT["x"]
+    split_x = int(neck_pivot["x"])
     ec_r_full = lite_eyes_closed_1024.copy()
     ec_r_full[:, split_x:] = 0
     ec_l_full = lite_eyes_closed_1024.copy()
@@ -331,6 +365,7 @@ def build_v2_assets(
         head_noface,
         v2_dir,
         fullbody_seethrough_json=fullbody_seethrough_json,
+        geometry=geom,
     )
     common_assets["head_noface"] = cleaned_head
 
@@ -380,11 +415,12 @@ def build_v2_assets(
     }
     manifest: dict[str, Any] = {
         "canvas": {"width": nw, "height": nh},
-        "faceRect": FACE_RECT,
-        "neckPivot": NECK_PIVOT,
-        "neckSplitY": NECK_SPLIT_Y,
-        "pivots": BODY_PIVOTS,
-        "armBones": ARM_BONE_DEFS,
+        "faceRect": face_rect,
+        "faceCardCrop": face_card_crop,
+        "neckPivot": neck_pivot,
+        "neckSplitY": neck_split_y,
+        "pivots": pivots,
+        "armBones": arm_bones,
         "hasWaveArm": ("arm_r_wave" in body_parts),
         "availablePresets": available_presets,
         "presetAlignMetrics": preset_align_metrics,
@@ -575,7 +611,14 @@ def render_v2_frame(assets: dict[str, Any], manifest: dict[str, Any], params: di
     if params.get("nofaceOnly"):
         head_only = alpha_composite_bgra(head, common_assets["front_hair"])
         if use_body_rig:
-            return composite_fullbody_frame(assets["bodyParts"], manifest["bodyParts"], head_only, params)
+            return composite_fullbody_frame(
+                assets["bodyParts"],
+                manifest["bodyParts"],
+                head_only,
+                params,
+                pivots=manifest.get("pivots"),
+                arm_bones=manifest.get("armBones"),
+            )
         return alpha_composite_bgra(body, head_only)
 
     eye_l = float(params.get("eyeOpenL", 1.0))
@@ -615,7 +658,14 @@ def render_v2_frame(assets: dict[str, Any], manifest: dict[str, Any], params: di
         _draw_rotated_part(head, p_assets["eyebrow-l"], p_boxes["eyebrow-l"]["x"], p_boxes["eyebrow-l"]["y"] + brow_y, -brow_ang, brow_op)
 
     if use_body_rig:
-        return composite_fullbody_frame(assets["bodyParts"], manifest["bodyParts"], head, params)
+        return composite_fullbody_frame(
+            assets["bodyParts"],
+            manifest["bodyParts"],
+            head,
+            params,
+            pivots=manifest.get("pivots"),
+            arm_bones=manifest.get("armBones"),
+        )
 
     tilt = float(params.get("headTiltDeg", 0.0))
     if abs(tilt) >= 0.05:
@@ -626,8 +676,14 @@ def render_v2_frame(assets: dict[str, Any], manifest: dict[str, Any], params: di
     return alpha_composite_bgra(body, head)
 
 
-def _crop_card(frame_bgra: np.ndarray, label: str, size: int = 210) -> np.ndarray:
-    roi = frame_bgra[155:455, 372:672]
+def _crop_card(
+    frame_bgra: np.ndarray,
+    label: str,
+    size: int = 210,
+    crop_box: dict[str, int] | None = None,
+) -> np.ndarray:
+    bx = crop_box or {"x1": 372, "y1": 155, "x2": 672, "y2": 455}
+    roi = frame_bgra[int(bx["y1"]) : int(bx["y2"]), int(bx["x1"]) : int(bx["x2"])]
     resized = cv2.resize(roi, (size, size), interpolation=cv2.INTER_AREA)
     yy = np.arange(size, dtype=np.int32)[:, None] // 14
     xx = np.arange(size, dtype=np.int32)[None, :] // 14
@@ -682,6 +738,7 @@ def build_v2_contact_sheet_and_webp(demo_dir: Path, assets: dict[str, Any], mani
     ]
 
     card_size = 210
+    face_crop_box = manifest.get("faceCardCrop")
     gap_x = np.full((card_size, 8, 3), (255, 255, 255), dtype=np.uint8)
     row_imgs: list[np.ndarray] = []
     for row in rows_spec:
@@ -690,7 +747,7 @@ def build_v2_contact_sheet_and_webp(demo_dir: Path, assets: dict[str, Any], mani
             frame = render_v2_frame(assets, manifest, spec)
             if idx > 0:
                 cards.append(gap_x)
-            cards.append(_crop_card(frame, lbl, card_size))
+            cards.append(_crop_card(frame, lbl, card_size, crop_box=face_crop_box))
         row_imgs.append(np.hstack(cards))
 
     hgap = np.full((10, row_imgs[0].shape[1], 3), (255, 255, 255), dtype=np.uint8)
@@ -743,7 +800,7 @@ def build_v2_contact_sheet_and_webp(demo_dir: Path, assets: dict[str, Any], mani
                 "eyebrowOpacity": 0.78,
             },
         )
-        card = _crop_card(frame, f"PRESET: {expr.upper()} ({idx + 1}/{total_frames})", 340)
+        card = _crop_card(frame, f"PRESET: {expr.upper()} ({idx + 1}/{total_frames})", 340, crop_box=face_crop_box)
         pil_frames.append(Image.fromarray(cv2.cvtColor(card, cv2.COLOR_BGR2RGB)))
 
     pil_frames[0].save(
@@ -2120,9 +2177,15 @@ def main() -> None:
         default=DEFAULT_FULLBODY_SEETHROUGH_JSON,
         help="全身 See-Through layers.json パス",
     )
+    parser.add_argument("--auto-geometry", action="store_true", help="全身 See-Through レイヤーから顔枠・ピボット・ボーンを自動推定する")
     args = parser.parse_args()
 
-    assets, manifest = build_v2_assets(args.demo_dir, args.orig_image, args.fullbody_seethrough_json)
+    assets, manifest = build_v2_assets(
+        args.demo_dir,
+        args.orig_image,
+        args.fullbody_seethrough_json,
+        auto_geometry=bool(args.auto_geometry),
+    )
     build_v2_contact_sheet_and_webp(args.demo_dir, assets, manifest)
     build_fullbody_contact_sheet_and_webp(args.demo_dir, assets, manifest)
     build_demo_v2_html(args.demo_dir, assets, manifest)

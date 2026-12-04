@@ -11,6 +11,7 @@ from mascot_studio.body_rig import (
     _split_legs_and_shoes,
     _split_topwear_and_wings,
     composite_fullbody_frame,
+    infer_rig_geometry_from_seethrough,
 )
 from mascot_studio.wave_arm_extractor import _remove_white_background
 
@@ -172,3 +173,58 @@ def test_remove_white_background_純白背景が透過除去され前景が保�
     assert rgba[5, 5, 3] == 0
     assert rgba[75, 75, 3] == 0
     assert int(rgba[40, 40, 3]) >= 254
+
+
+def test_infer_rig_geometry_from_seethrough_任意位置のレイヤーから顔枠と脚分割と腕ボーンを自動推定できること() -> None:
+    """右寄りのキャラクター立ち絵を模したダミーレイヤー群から顔枠・脚分割X・両腕ボーンが自動推定されることを確認する。"""
+    def _blank() -> np.ndarray:
+        return np.zeros((CANVAS_H, CANVAS_W, 4), dtype=np.uint8)
+
+    eyelash_r = _blank()
+    eyelash_r[250:285, 510:565] = (40, 40, 40, 255)
+    eyelash_l = _blank()
+    eyelash_l[254:289, 605:660] = (40, 40, 40, 255)
+    mouth = _blank()
+    mouth[312:326, 568:602] = (120, 120, 180, 255)
+    face = _blank()
+    face[170:350, 500:670] = (220, 230, 245, 255)
+    neck = _blank()
+    neck[320:390, 560:610] = (210, 220, 240, 255)
+    back_hair = _blank()
+    back_hair[90:380, 420:740] = (180, 220, 190, 255)
+    topwear = _blank()
+    topwear[350:740, 440:730] = (60, 60, 60, 255)
+    bottomwear = _blank()
+    bottomwear[530:830, 370:800] = (50, 50, 50, 255)
+    arm_r = _blank()
+    arm_r[390:690, 340:530] = (70, 70, 70, 255)
+    arm_l = _blank()
+    arm_l[390:690, 640:830] = (70, 70, 70, 255)
+    legwear = _blank()
+    legwear[660:1150, 470:545] = (230, 230, 235, 255)
+    legwear[660:1150, 625:700] = (230, 230, 235, 255)
+    footwear = _blank()
+    footwear[1140:1220, 480:545] = (40, 40, 40, 255)
+    footwear[1140:1220, 625:690] = (40, 40, 40, 255)
+
+    layers = {
+        "eyelash-r": eyelash_r,
+        "eyelash-l": eyelash_l,
+        "mouth": mouth,
+        "face": face,
+        "neck": neck,
+        "back hair": back_hair,
+        "topwear": topwear,
+        "bottomwear": bottomwear,
+        "handwear-r": arm_r,
+        "handwear-l": arm_l,
+        "legwear": legwear,
+        "footwear": footwear,
+    }
+    geom = infer_rig_geometry_from_seethrough(layers)
+
+    assert 490 <= geom["faceRect"]["x"] <= 510
+    assert 560 <= geom["neckPivot"]["x"] <= 610
+    assert 546 <= geom["legSplitX"] <= 624
+    assert geom["armBones"]["arm_r"]["shoulder"]["x"] < geom["armBones"]["arm_l"]["shoulder"]["x"]
+    assert geom["pivots"]["hip"]["x"] >= 560

@@ -71,31 +71,285 @@ def _alpha_over(canvas: np.ndarray, src: np.ndarray, opacity: float = 1.0) -> No
     canvas[:, :, 3] = c_a
 
 
-def _split_topwear_and_wings(topwear_bgra: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def _layer_bbox(bgra: np.ndarray, thresh: int = 20) -> dict[str, int] | None:
+    """非透明画素の外接矩形 (x, y, w, h) を返す（空なら None）。"""
+    ys, xs = np.where(bgra[:, :, 3] > thresh)
+    if len(xs) == 0 or len(ys) == 0:
+        return None
+    x1, x2 = int(xs.min()), int(xs.max())
+    y1, y2 = int(ys.min()), int(ys.max())
+    return {"x": x1, "y": y1, "w": x2 - x1 + 1, "h": y2 - y1 + 1}
+
+
+def _estimate_arm_bone_from_layer(arm_bgra: np.ndarray, is_right_arm: bool) -> dict[str, Any]:
+    """腕シルエットから shoulder / elbow / wrist と bendRadius を自動推定する。"""
+    ha = arm_bgra[:, :, 3] > 20
+    ys = np.where(ha)[0]
+    if len(ys) == 0:
+        return dict(ARM_BONE_DEFS["arm_r" if is_right_arm else "arm_l"])
+    y0, y1 = int(ys.min()), int(ys.max())
+    span = max(20, y1 - y0)
+
+    def _row_stats(frac: float) -> tuple[float, float, float, float]:
+        ry = int(round(y0 + span * frac))
+        for dy in (0, -2, 2, -4, 4, -8, 8):
+            py = max(0, min(ha.shape[0] - 1, ry + dy))
+            xs = np.where(ha[py])[0]
+            if len(xs) > 0:
+                return float(xs.min()), float(xs.max()), float(xs.mean()), float(py)
+        return 512.0, 512.0, 512.0, float(ry)
+
+    s_min, s_max, s_cx, s_y = _row_stats(0.08)
+    e_min, e_max, e_cx, e_y = _row_stats(0.45)
+    _, _, w_cx, w_y = _row_stats(0.80)
+
+    # 肩ピボットは体中心側へ少し寄せて胴体接続部と揃える
+    shoulder_x = (0.65 * s_cx + 0.35 * s_max) if is_right_arm else (0.65 * s_cx + 0.35 * s_min)
+    elbow_w = max(20.0, e_max - e_min + 1.0)
+    bend_radius = max(44.0, min(68.0, elbow_w * 0.72))
+    return {
+        "shoulder": {"x": round(shoulder_x, 1), "y": round(s_y, 1)},
+        "elbow": {"x": round(e_cx, 1), "y": round(e_y, 1)},
+        "wrist": {"x": round(w_cx, 1), "y": round(w_y, 1)},
+        "bendRadius": round(bend_radius, 1),
+        "cols": 4,
+        "rows": 18,
+    }
+
+
+def infer_rig_geometry_from_seethrough(full_layers: dict[str, np.ndarray]) -> dict[str, Any]:
+    """全身 See-Through レイヤー群から顔枠・首・羽根境界・脚分割・関節ピボット・腕ボーンを自動推定する。"""
+    el_r = _layer_bbox(full_layers.get("eyelash-r", np.zeros((CANVAS_H, CANVAS_W, 4), dtype=np.uint8)))
+    el_l = _layer_bbox(full_layers.get("eyelash-l", np.zeros((CANVAS_H, CANVAS_W, 4), dtype=np.uint8)))
+    ew_r = _layer_bbox(full_layers.get("eyewhite-r", np.zeros((CANVAS_H, CANVAS_W, 4), dtype=np.uint8)))
+    ew_l = _layer_bbox(full_layers.get("eyewhite-l", np.zeros((CANVAS_H, CANVAS_W, 4), dtype=np.uint8)))
+    mouth_b = _layer_bbox(full_layers.get("mouth", np.zeros((CANVAS_H, CANVAS_W, 4), dtype=np.uint8)))
+    eb_r = _layer_bbox(full_layers.get("eyebrow-r", np.zeros((CANVAS_H, CANVAS_W, 4), dtype=np.uint8)))
+    eb_l = _layer_bbox(full_layers.get("eyebrow-l", np.zeros((CANVAS_H, CANVAS_W, 4), dtype=np.uint8)))
+    face_b = _layer_bbox(full_layers.get("face", np.zeros((CANVAS_H, CANVAS_W, 4), dtype=np.uint8)))
+    neck_b = _layer_bbox(full_layers.get("neck", np.zeros((CANVAS_H, CANVAS_W, 4), dtype=np.uint8)))
+    bh_b = _layer_bbox(full_layers.get("back hair", np.zeros((CANVAS_H, CANVAS_W, 4), dtype=np.uint8)))
+    skirt_b = _layer_bbox(full_layers.get("bottomwear", np.zeros((CANVAS_H, CANVAS_W, 4), dtype=np.uint8)))
+    tw_b = _layer_bbox(full_layers.get("topwear", np.zeros((CANVAS_H, CANVAS_W, 4), dtype=np.uint8)))
+
+    eye_boxes = [b for b in (el_r, el_l, ew_r, ew_l) if b is not None]
+    if eye_boxes and mouth_b is not None:
+        fx1 = max(0, min(b["x"] for b in eye_boxes) - 12)
+        fx2 = min(CANVAS_W, max(b["x"] + b["w"] for b in eye_boxes) + 12)
+        fy1 = max(0, min(b["y"] for b in eye_boxes) - 2)
+        fy2 = min(CANVAS_H, mouth_b["y"] + mouth_b["h"] + 24)
+        face_rect = {"x": int(fx1), "y": int(fy1), "width": int(fx2 - fx1), "height": int(fy2 - fy1)}
+    elif face_b is not None:
+        face_rect = {
+            "x": int(face_b["x"]),
+            "y": int(face_b["y"] + face_b["h"] * 0.40),
+            "width": int(face_b["w"]),
+            "height": int(face_b["h"] * 0.56),
+        }
+    else:
+        face_rect = {"x": 438, "y": 260, "width": 179, "height": 98}
+
+    fcx = face_rect["x"] + face_rect["width"] // 2
+    neck_x = (neck_b["x"] + neck_b["w"] // 2) if neck_b is not None else fcx
+    if neck_b is not None:
+        neck_split_y = max(face_rect["y"] + face_rect["height"] + 2, neck_b["y"] + int(round(neck_b["h"] * 0.58)))
+        neck_y = neck_b["y"] + int(round(neck_b["h"] * 0.80))
+    else:
+        neck_split_y = face_rect["y"] + face_rect["height"] + 6
+        neck_y = neck_split_y + 18
+
+    if mouth_b is not None:
+        mouth_roi = {
+            "x1": max(0, mouth_b["x"] - 10),
+            "y1": max(0, mouth_b["y"] - 8),
+            "x2": min(CANVAS_W, mouth_b["x"] + mouth_b["w"] + 10),
+            "y2": min(CANVAS_H, mouth_b["y"] + mouth_b["h"] + 12),
+        }
+    else:
+        mouth_roi = {"x1": fcx - 24, "y1": face_rect["y"] + int(face_rect["height"] * 0.55), "x2": fcx + 24, "y2": neck_split_y - 4}
+
+    face_card_cy = face_rect["y"] + face_rect["height"] // 2 - 4
+    face_card_crop = {
+        "x1": max(0, min(CANVAS_W - 300, fcx - 150)),
+        "y1": max(0, min(CANVAS_H - 300, face_card_cy - 150)),
+        "x2": max(300, min(CANVAS_W, fcx + 150)),
+        "y2": max(300, min(CANVAS_H, face_card_cy + 150)),
+    }
+
+    # 両腕ボーン推定
+    arm_r_layer = full_layers.get("handwear-r", np.zeros((CANVAS_H, CANVAS_W, 4), dtype=np.uint8))
+    arm_l_layer = full_layers.get("handwear-l", np.zeros((CANVAS_H, CANVAS_W, 4), dtype=np.uint8))
+    arm_r_bone = _estimate_arm_bone_from_layer(arm_r_layer, is_right_arm=True)
+    arm_l_bone = _estimate_arm_bone_from_layer(arm_l_layer, is_right_arm=False)
+    arm_bones = {"arm_r": arm_r_bone, "arm_l": arm_l_bone}
+
+    # 脚隙間の最小アルファ列から分割 X と左右脚接地ピボットを推定
+    legwear_arr = full_layers.get("legwear", np.zeros((CANVAS_H, CANVAS_W, 4), dtype=np.uint8))
+    footwear_arr = full_layers.get("footwear", np.zeros((CANVAS_H, CANVAS_W, 4), dtype=np.uint8))
+    legs_mask = (legwear_arr[:, :, 3] > 20) | (footwear_arr[:, :, 3] > 20)
+    ys_leg, xs_leg = np.where(legs_mask)
+    if len(xs_leg) > 0:
+        leg_top = int(ys_leg.min())
+        col_sum = legs_mask[leg_top:, :].sum(axis=0)
+        mid_leg = (int(xs_leg.min()) + int(xs_leg.max())) // 2
+        band_start = max(1, mid_leg - 36)
+        band_end = min(CANVAS_W - 1, mid_leg + 37)
+        leg_split_x = int(band_start + np.argmin(col_sum[band_start:band_end]))
+        r_xs = xs_leg[xs_leg < leg_split_x]
+        l_xs = xs_leg[xs_leg >= leg_split_x]
+        leg_r_px = int(round(float(np.median(r_xs)))) if len(r_xs) > 0 else leg_split_x - 54
+        leg_l_px = int(round(float(np.median(l_xs)))) if len(l_xs) > 0 else leg_split_x + 54
+        leg_py = leg_top + 18
+    else:
+        leg_split_x = fcx
+        leg_r_px, leg_l_px, leg_py = fcx - 56, fcx + 52, 675
+
+    # 胴体・羽根境界の自動算出（腕肩位置とエプロン裾を考慮）
+    arm_r_sx = float(arm_r_bone["shoulder"]["x"])
+    arm_l_sx = float(arm_l_bone["shoulder"]["x"])
+    arm_r_sy = float(arm_r_bone["shoulder"]["y"])
+    arm_l_sy = float(arm_l_bone["shoulder"]["y"])
+    arm_r_ey = float(arm_r_bone["elbow"]["y"])
+    collar_y = min(arm_r_sy, arm_l_sy) + 14.0
+    apron_y = float(skirt_b["y"]) if skirt_b is not None else (collar_y + 100.0)
+    wing_bot_y = max(apron_y + 72.0, arm_r_ey + 95.0)
+    apron_half_w = max(132.0, (arm_l_sx - arm_r_sx) * 0.94)
+    body_cx = 0.5 * (arm_r_sx + arm_l_sx)
+
+    topwear_split = {
+        "collar_y": collar_y,
+        "apron_y": apron_y,
+        "wing_bot_y": wing_bot_y,
+        "wr_top": arm_r_sx - 20.0,
+        "wl_top": arm_l_sx + 20.0,
+        "wr_mid": arm_r_sx - 4.0,
+        "wl_mid": arm_l_sx + 4.0,
+        "wr_apron": body_cx - apron_half_w,
+        "wl_apron": body_cx + apron_half_w,
+        "head_wing_left_x": max(0.0, arm_r_sx - 68.0),
+        "head_wing_right_x": min(float(CANVAS_W), arm_l_sx + 68.0),
+        "head_wing_y": float(face_rect["y"] - 15),
+    }
+
+    skirt_top_y = skirt_b["y"] if skirt_b is not None else 556
+    hip_x = (skirt_b["x"] + skirt_b["w"] // 2) if skirt_b is not None else fcx
+    hip_y = skirt_top_y + 12
+
+    pivots: dict[str, dict[str, int]] = {
+        "hip": {"x": int(hip_x), "y": int(hip_y)},
+        "neckPivot": {"x": int(neck_x), "y": int(neck_split_y)},
+        "neck": {"x": int(neck_x), "y": int(neck_y)},
+        "backHair": {
+            "x": int((bh_b["x"] + bh_b["w"] // 2) if bh_b is not None else fcx),
+            "y": int((face_rect["y"] - 20)),
+        },
+        "wingR": {"x": int(round(arm_r_sx - 4.0)), "y": int(round(arm_r_sy + 54.0))},
+        "wingL": {"x": int(round(arm_l_sx + 10.0)), "y": int(round(arm_l_sy + 54.0))},
+        "armR": {"x": int(round(arm_r_sx)), "y": int(round(arm_r_sy))},
+        "armL": {"x": int(round(arm_l_sx)), "y": int(round(arm_l_sy))},
+        "skirt": {"x": int(hip_x), "y": int(skirt_top_y + 16)},
+        "legR": {"x": int(leg_r_px), "y": int(leg_py)},
+        "legL": {"x": int(leg_l_px), "y": int(leg_py)},
+    }
+
+    # 保護する眉上端（帽子やカチューシャなどの頭頂部飾りを back_hair 除去対象から外す）
+    brow_ys = [b["y"] for b in (eb_r, eb_l) if b is not None]
+    protect_above_y = max(0, (min(brow_ys) - 18) if brow_ys else (face_rect["y"] - 36))
+    if face_b is not None:
+        protect_rect = (
+            max(0, face_b["x"] - 42),
+            max(0, face_b["y"] - 10),
+            min(CANVAS_W, face_b["x"] + face_b["w"] + 42),
+            min(CANVAS_H, neck_split_y + 4),
+        )
+    else:
+        protect_rect = (max(0, fcx - 120), max(0, face_rect["y"] - 95), min(CANVAS_W, fcx + 120), neck_split_y + 4)
+
+    return {
+        "faceRect": face_rect,
+        "neckPivot": {"x": int(neck_x), "y": int(neck_split_y)},
+        "neckSplitY": int(neck_split_y),
+        "mouthRoi": mouth_roi,
+        "faceCardCrop": face_card_crop,
+        "legSplitX": int(leg_split_x),
+        "topwearSplit": topwear_split,
+        "pivots": pivots,
+        "armBones": arm_bones,
+        "headNofaceProtectRect": list(protect_rect),
+        "protectAboveFaceY": int(protect_above_y),
+        "topwearBottomY": int((tw_b["y"] + tw_b["h"]) if tw_b is not None else 565),
+    }
+
+
+def _split_topwear_and_wings(
+    topwear_bgra: np.ndarray,
+    split_cfg: dict[str, float] | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """全身 topwear レイヤーから左右の羽根 (wing_r, wing_l) と胴体＋襟 (torso) を分離する。"""
     h, w = topwear_bgra.shape[:2]
     xs = np.arange(w, dtype=np.float32)[None, :]
     ys = np.arange(h, dtype=np.float32)[:, None]
 
-    # 襟帯 (y < 438) は襟外縁が羽根へ混入しないよう外側で切り、胴体側 (y >= 438) は内側へ差し込む
-    wing_y_blend = np.clip((ys - 428.0) / 16.0, 0.0, 1.0)
-    wr_cut = 434.0 * (1.0 - wing_y_blend) + 458.0 * wing_y_blend
-    wl_cut = 620.0 * (1.0 - wing_y_blend) + 598.0 * wing_y_blend
+    if split_cfg is None:
+        # 既定値 (outfit_base.png 互換)
+        wing_y_blend = np.clip((ys - 428.0) / 16.0, 0.0, 1.0)
+        wr_cut = 434.0 * (1.0 - wing_y_blend) + 458.0 * wing_y_blend
+        wl_cut = 620.0 * (1.0 - wing_y_blend) + 598.0 * wing_y_blend
 
-    wing_r_w = np.clip((wr_cut - xs) / 14.0, 0.0, 1.0)
+        wing_r_w = np.clip((wr_cut - xs) / 14.0, 0.0, 1.0)
+        wing_r = topwear_bgra.copy()
+        wing_r[:, :, 3] = np.clip(wing_r[:, :, 3].astype(np.float32) * wing_r_w, 0, 255).astype(np.uint8)
+        wing_r[wing_r[:, :, 3] == 0] = 0
+
+        wing_l_w = np.clip((xs - wl_cut) / 14.0, 0.0, 1.0)
+        wing_l = topwear_bgra.copy()
+        wing_l[:, :, 3] = np.clip(wing_l[:, :, 3].astype(np.float32) * wing_l_w, 0, 255).astype(np.uint8)
+        wing_l[wing_l[:, :, 3] == 0] = 0
+
+        lower_blend = np.clip((ys - 426.0) / 12.0, 0.0, 1.0)
+        left_edge = 435.0 * (1.0 - lower_blend) + 452.0 * lower_blend
+        right_edge = 619.0 * (1.0 - lower_blend) + 601.0 * lower_blend
+        torso_left_w = np.clip((xs - (left_edge - 3.0)) / 4.0, 0.0, 1.0)
+        torso_right_w = np.clip(((right_edge + 3.0) - xs) / 4.0, 0.0, 1.0)
+        torso_w = torso_left_w * torso_right_w
+
+        torso = topwear_bgra.copy()
+        torso[:, :, 3] = np.clip(torso[:, :, 3].astype(np.float32) * torso_w, 0, 255).astype(np.uint8)
+        torso[torso[:, :, 3] == 0] = 0
+        return torso, wing_r, wing_l
+
+    # 自動幾何設定: 襟・肩フリル帯は外寄りで切り、脇帯は内側寄り、腰より下のエプロン裾帯は中央幅を広げつつ外側の下羽根先端だけ分離する
+    collar_y = float(split_cfg["collar_y"])
+    apron_y = float(split_cfg.get("apron_y", collar_y + 100.0))
+    wing_bot_y = float(split_cfg["wing_bot_y"])
+    wing_y_blend = np.clip((ys - collar_y) / 16.0, 0.0, 1.0)
+    apron_blend = np.clip((ys - apron_y) / 22.0, 0.0, 1.0)
+
+    wr_apron = float(split_cfg.get("wr_apron", split_cfg["wr_mid"] - 56.0))
+    wl_apron = float(split_cfg.get("wl_apron", split_cfg["wl_mid"] + 56.0))
+
+    wr_cut_upper = float(split_cfg["wr_top"]) * (1.0 - wing_y_blend) + float(split_cfg["wr_mid"]) * wing_y_blend
+    wl_cut_upper = float(split_cfg["wl_top"]) * (1.0 - wing_y_blend) + float(split_cfg["wl_mid"]) * wing_y_blend
+    wr_cut = wr_cut_upper * (1.0 - apron_blend) + wr_apron * apron_blend
+    wl_cut = wl_cut_upper * (1.0 - apron_blend) + wl_apron * apron_blend
+
+    lower_gate = 1.0 - np.clip((ys - wing_bot_y) / 16.0, 0.0, 1.0)
+
+    wing_r_w = np.clip((wr_cut - xs) / 14.0, 0.0, 1.0) * lower_gate
     wing_r = topwear_bgra.copy()
     wing_r[:, :, 3] = np.clip(wing_r[:, :, 3].astype(np.float32) * wing_r_w, 0, 255).astype(np.uint8)
     wing_r[wing_r[:, :, 3] == 0] = 0
 
-    wing_l_w = np.clip((xs - wl_cut) / 14.0, 0.0, 1.0)
+    wing_l_w = np.clip((xs - wl_cut) / 14.0, 0.0, 1.0) * lower_gate
     wing_l = topwear_bgra.copy()
     wing_l[:, :, 3] = np.clip(wing_l[:, :, 3].astype(np.float32) * wing_l_w, 0, 255).astype(np.uint8)
     wing_l[wing_l[:, :, 3] == 0] = 0
 
-    # 胴体＋襟: 丸襟上部 (y < 428) は襟丸みを丸ごと残し、脇より下 (y >= 432) は羽根残りを完全に除く
-    lower_blend = np.clip((ys - 426.0) / 12.0, 0.0, 1.0)
-    left_edge = 435.0 * (1.0 - lower_blend) + 452.0 * lower_blend
-    right_edge = 619.0 * (1.0 - lower_blend) + 601.0 * lower_blend
+    lower_blend = np.clip((ys - (collar_y - 2.0)) / 12.0, 0.0, 1.0)
+    left_mid = (float(split_cfg["wr_top"]) + 1.0) * (1.0 - lower_blend) + (float(split_cfg["wr_mid"]) - 6.0) * lower_blend
+    right_mid = (float(split_cfg["wl_top"]) - 1.0) * (1.0 - lower_blend) + (float(split_cfg["wl_mid"]) + 6.0) * lower_blend
+    left_edge = left_mid * (1.0 - apron_blend) + wr_apron * apron_blend
+    right_edge = right_mid * (1.0 - apron_blend) + wl_apron * apron_blend
     torso_left_w = np.clip((xs - (left_edge - 3.0)) / 4.0, 0.0, 1.0)
     torso_right_w = np.clip(((right_edge + 3.0) - xs) / 4.0, 0.0, 1.0)
     torso_w = torso_left_w * torso_right_w
@@ -103,7 +357,7 @@ def _split_topwear_and_wings(topwear_bgra: np.ndarray) -> tuple[np.ndarray, np.n
     torso = topwear_bgra.copy()
     torso[:, :, 3] = np.clip(torso[:, :, 3].astype(np.float32) * torso_w, 0, 255).astype(np.uint8)
     torso[torso[:, :, 3] == 0] = 0
-    return torso, wing_r, wing_l
+    return _keep_largest_component(torso), wing_r, wing_l
 
 
 def _keep_largest_component(bgra: np.ndarray) -> np.ndarray:
@@ -121,13 +375,16 @@ def _keep_largest_component(bgra: np.ndarray) -> np.ndarray:
     return out
 
 
-def _split_legs_and_shoes(legwear_bgra: np.ndarray, footwear_bgra: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """legwear と footwear を合成し、x=522 の隙間中央で左右脚 (leg_r, leg_l) へ分離する。"""
+def _split_legs_and_shoes(
+    legwear_bgra: np.ndarray,
+    footwear_bgra: np.ndarray,
+    split_x: int = 522,
+) -> tuple[np.ndarray, np.ndarray]:
+    """legwear と footwear を合成し、split_x の隙間中央で左右脚 (leg_r, leg_l) へ分離する。"""
     combined = legwear_bgra.copy()
     _alpha_over(combined, footwear_bgra, opacity=1.0)
     combined[combined[:, :, 3] == 0] = 0
 
-    split_x = 522
     leg_r = combined.copy()
     leg_r[:, split_x:] = 0
     leg_l = combined.copy()
@@ -138,6 +395,9 @@ def _split_legs_and_shoes(legwear_bgra: np.ndarray, footwear_bgra: np.ndarray) -
 def strip_back_hair_from_head_noface(
     head_noface: np.ndarray,
     fullbody_layers: dict[str, np.ndarray],
+    *,
+    protect_rect: tuple[int, int, int, int] = (405, 165, 645, 368),
+    protect_above_y: int | None = None,
 ) -> np.ndarray:
     """高精細 head_noface から純粋な後ろ髪領域だけを抜き、独立した back_hair レイヤーへ委譲する。"""
     h, w = head_noface.shape[:2]
@@ -149,7 +409,11 @@ def strip_back_hair_from_head_noface(
         if k in fullbody_layers:
             protect = np.maximum(protect, (fullbody_layers[k][:, :, 3] > 24).astype(np.uint8) * 255)
     # 顔中央〜葉飾り・頬周辺をさらに安全膨張（葉飾りが back hair と近いため少し余白を持たせる）
-    cv2.rectangle(protect, (405, 165), (645, 368), 255, -1)
+    rx1, ry1, rx2, ry2 = protect_rect
+    cv2.rectangle(protect, (rx1, ry1), (rx2, ry2), 255, -1)
+    # headwear が無い衣装（カチューシャ等）では顔上端より上の頭頂飾りを head_noface 側へ保護する
+    if protect_above_y is not None and protect_above_y > 0:
+        protect[:protect_above_y, :] = 255
     protect_dil = cv2.dilate(protect, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (17, 17)))
     protect_soft = cv2.GaussianBlur(protect_dil.astype(np.float32) / 255.0, (0, 0), sigmaX=3.2)
 
@@ -169,6 +433,8 @@ def build_body_rig_assets(
     *,
     fullbody_seethrough_json: Path,
     wave_align_path: Path | None = None,
+    geometry: dict[str, Any] | None = None,
+    auto_geometry: bool = False,
 ) -> tuple[dict[str, np.ndarray], dict[str, dict[str, int]], np.ndarray]:
     """全身 See-Through 23 レイヤーから体パーツ 10 種と調整済み head_noface を構築・保存する。"""
     psd_w, psd_h, raw_layers = load_seethrough_layers_json(fullbody_seethrough_json)
@@ -178,8 +444,17 @@ def build_body_rig_assets(
         rendered[rendered[:, :, 3] == 0] = 0
         full_layers[ly.name] = rendered
 
-    torso, wing_r, wing_l = _split_topwear_and_wings(full_layers["topwear"])
-    leg_r, leg_l = _split_legs_and_shoes(full_layers["legwear"], full_layers["footwear"])
+    geom = geometry or (infer_rig_geometry_from_seethrough(full_layers) if auto_geometry else None)
+    if geom is not None:
+        torso, wing_r, wing_l = _split_topwear_and_wings(full_layers["topwear"], split_cfg=geom["topwearSplit"])
+        leg_r, leg_l = _split_legs_and_shoes(
+            full_layers["legwear"],
+            full_layers["footwear"],
+            split_x=int(geom["legSplitX"]),
+        )
+    else:
+        torso, wing_r, wing_l = _split_topwear_and_wings(full_layers["topwear"])
+        leg_r, leg_l = _split_legs_and_shoes(full_layers["legwear"], full_layers["footwear"])
 
     raw_parts = {
         "wing_r": wing_r,
@@ -219,7 +494,16 @@ def build_body_rig_assets(
                 "h": int(wave_meta["box"]["h"]),
             }
 
-    cleaned_head = strip_back_hair_from_head_noface(head_noface, full_layers)
+    if geom is not None:
+        rx1, ry1, rx2, ry2 = [int(v) for v in geom["headNofaceProtectRect"]]
+        cleaned_head = strip_back_hair_from_head_noface(
+            head_noface,
+            full_layers,
+            protect_rect=(rx1, ry1, rx2, ry2),
+            protect_above_y=int(geom["protectAboveFaceY"]),
+        )
+    else:
+        cleaned_head = strip_back_hair_from_head_noface(head_noface, full_layers)
     return part_imgs, part_boxes, cleaned_head
 
 
@@ -268,10 +552,14 @@ def composite_fullbody_frame(
     body_boxes: dict[str, dict[str, int]],
     head_canvas: np.ndarray,
     params: dict[str, Any],
+    *,
+    pivots: dict[str, dict[str, int]] | None = None,
+    arm_bones: dict[str, dict[str, Any]] | None = None,
 ) -> np.ndarray:
     """親子階層と Z 順に従って全身パーツ＋頭キャンバスを 1024x1280 へ合成する。"""
     canvas = np.zeros((CANVAS_H, CANVAS_W, 4), dtype=np.uint8)
-    piv = BODY_PIVOTS
+    piv = pivots or BODY_PIVOTS
+    bones = arm_bones or ARM_BONE_DEFS
     exploded = bool(params.get("exploded", False))
 
     def _exp(dx: float, dy: float) -> tuple[float, float]:
@@ -345,7 +633,7 @@ def composite_fullbody_frame(
                 canvas,
                 body_parts["arm_r"],
                 body_boxes["arm_r"],
-                ARM_BONE_DEFS["arm_r"],
+                bones["arm_r"],
                 m_hip,
                 arm_r_deg,
                 arm_r_elbow,
@@ -355,7 +643,7 @@ def composite_fullbody_frame(
             canvas,
             body_parts["arm_l"],
             body_boxes["arm_l"],
-            ARM_BONE_DEFS["arm_l"],
+            bones["arm_l"],
             m_hip,
             arm_l_deg,
             arm_l_elbow,
