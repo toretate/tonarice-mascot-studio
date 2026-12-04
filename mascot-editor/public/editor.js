@@ -1,13 +1,16 @@
 import {
+    cancelStudioJob,
     decodeImageFromUrl,
     fetchMascots,
     fetchSlotRig,
+    fetchStudioJob,
     importSlotRigBundle,
     initSlotRigFromMascot,
     readLocalBundleFiles,
     resynthesizeMouth,
     saveBrowserOutfit,
     saveSlotRig,
+    startStudioJob,
     uploadSlotPart,
 } from './js/api.js';
 import { setupSheetDialog } from './js/sheet-dialog.js';
@@ -29,6 +32,11 @@ const saveRigBtn = document.getElementById('save-rig-btn');
 const stageViewport = document.getElementById('stage-viewport');
 const stageCanvas = document.getElementById('stage-canvas');
 const stageEmpty = document.getElementById('stage-empty');
+const jobBanner = document.getElementById('job-banner');
+const jobBannerText = document.getElementById('job-banner-text');
+const retryPollBtn = document.getElementById('retry-poll-btn');
+const cancelJobBtn = document.getElementById('cancel-job-btn');
+const closeJobBtn = document.getElementById('close-job-btn');
 const statusEl = document.getElementById('status');
 const telemetryEl = document.getElementById('stage-telemetry');
 
@@ -68,6 +76,11 @@ function syncToolbarAndShell() {
     dirtyBadge.hidden = !state.dirty;
     saveRigBtn.disabled = state.busy || !state.rigLoaded || !state.selectedMascotId;
 
+    const standingSaveBtn = document.getElementById('save');
+    if (standingSaveBtn) {
+        standingSaveBtn.disabled = state.busy || !state.mascotsLoaded || !state.sourceImage || (!state.selectedMascotId && !state.mascotName.trim());
+    }
+
     const showEmpty = !(state.stageMode === 'crop' && state.sourceImage) && !(state.rigLoaded && state.manifest && state.sheetImage);
     stageEmpty.hidden = !showEmpty;
 
@@ -93,6 +106,23 @@ function syncToolbarAndShell() {
         telemetryEl.textContent = `切り抜き: ${state.crop.width}×${state.crop.height}`;
     } else {
         telemetryEl.textContent = '';
+    }
+
+    const job = state.activeJob;
+    if (!job) {
+        jobBanner.hidden = true;
+        retryPollBtn.hidden = true;
+    } else {
+        jobBanner.hidden = false;
+        const isRunning = job.status === 'queued' || job.status === 'running';
+        const isError = job.status === 'failed';
+        jobBanner.classList.toggle('is-error', isError);
+        jobBannerText.textContent = isError
+            ? `AI 生成エラー: ${job.error || '失敗しました'}`
+            : (job.progressText || 'AI 生成処理中…');
+        retryPollBtn.hidden = !state.retryPollJobId || isRunning;
+        cancelJobBtn.hidden = !isRunning;
+        closeJobBtn.hidden = isRunning;
     }
 }
 
@@ -193,8 +223,8 @@ const actions = {
             body.set('expectedOutfitPath', current?.path ?? '');
             body.set('image', await stageRenderer.exportCroppedPngBlob(), 'outfit.png');
             const res = await saveBrowserOutfit(body, handleAuthRequired);
-            await loadMascots(res.mascotId);
-            announce('立ち絵を保存しました。');
+            await loadMascots(res.mascotId, { keepCropMode: true });
+            announce('立ち絵を保存しました。次は右パネルの「のっぺらぼうベースを自動生成」を押してください。');
         } catch (err) {
             announce(err.message, true);
         } finally {
@@ -319,9 +349,126 @@ const actions = {
             stateManager.notify('bundle-loaded');
         }
     },
+
+    async pollActiveJob(jobId, jobKind) {
+        state.retryPollJobId = null;
+        state.busy = true;
+        stateManager.notify('job-started');
+        let consecutiveErrors = 0;
+        const maxRetries = 5;
+
+        try {
+            while (state.activeJob && (state.activeJob.status === 'queued' || state.activeJob.status === 'running')) {
+                const delayMs = consecutiveErrors > 0 ? Math.min(8000, Math.round(1200 * (1.5 ** (consecutiveErrors - 1)))) : 900;
+                await new Promise((r) => setTimeout(r, delayMs));
+                if (!state.activeJob) break;
+                try {
+                    const polled = await fetchStudioJob(jobId, handleAuthRequired);
+                    consecutiveErrors = 0;
+                    state.activeJob = polled.job;
+                    stateManager.notify('job-progress');
+                } catch (pollErr) {
+                    const status = Number(pollErr?.status || 0);
+                    if (status === 401 || status === 404) {
+                        state.activeJob = { ...(state.activeJob || { id: jobId }), status: 'failed', error: pollErr.message };
+                        state.retryPollJobId = null;
+                        announce(pollErr.message, true);
+                        break;
+                    }
+                    consecutiveErrors += 1;
+                    if (consecutiveErrors <= maxRetries) {
+                        announce(`ジョブ状態を再確認しています (${consecutiveErrors}/${maxRetries})…`);
+                        continue;
+                    }
+                    state.activeJob = { ...(state.activeJob || { id: jobId }), status: 'failed', error: pollErr.message };
+                    state.retryPollJobId = jobId;
+                    announce(pollErr.message, true);
+                    break;
+                }
+            }
+
+            if (state.activeJob?.status === 'succeeded') {
+                if (state.activeJob.result) {
+                    await applyServerRigPayload(state.activeJob.result);
+                    state.stageMode = 'rig';
+                }
+                const resolvedKind = jobKind || state.activeJob.kind;
+                state.retryPollJobId = null;
+                state.activeJob = null;
+                if (resolvedKind === 'generate-base' && state.manifest?.characterStyle === 'humanoid') {
+                    state.autoTalk = false;
+                    announce('のっぺらぼうベースを生成しました。青枠（顔範囲）を確認したら「2. 表情スロット」タブで通常・各感情と閉じ目を AI 生成してください。');
+                } else if (resolvedKind === 'generate-emotion') {
+                    state.autoTalk = true;
+                    announce('表情 5 パーツの AI 生成が完了しました。口パク・瞬きを確認してください。');
+                } else {
+                    announce('AI 生成が完了し、パーツシートを更新しました。');
+                }
+            } else if (state.activeJob?.status === 'cancelled') {
+                state.retryPollJobId = null;
+                announce('AI 生成ジョブをキャンセルしました。');
+            } else if (state.activeJob?.status === 'failed' && !state.retryPollJobId) {
+                announce(state.activeJob.error || 'AI 生成に失敗しました。', true);
+            }
+        } finally {
+            state.busy = false;
+            stateManager.notify('job-finished');
+        }
+    },
+
+    async startAiJob(jobRequest) {
+        if (!state.selectedMascotId) {
+            announce('先に上のセレクトボックスからサーバー側のマスコットを選択してください。', true);
+            return;
+        }
+        if (state.rigSource === 'local' && jobRequest.kind !== 'generate-base') {
+            announce('ローカル読込状態では、まず右上の「リグ保存」でサーバーへ Publish してください。', true);
+            return;
+        }
+        if (state.busy) return;
+
+        state.busy = true;
+        state.retryPollJobId = null;
+        try {
+            const started = await startStudioJob(
+                { mascotId: state.selectedMascotId, ...jobRequest },
+                handleAuthRequired,
+            );
+            state.activeJob = started.job;
+        } catch (err) {
+            state.busy = false;
+            announce(err.message, true);
+            stateManager.notify('job-finished');
+            return;
+        }
+        await actions.pollActiveJob(state.activeJob.id, jobRequest.kind);
+    },
+
+    async resumePollingJob(jobId) {
+        if (!jobId || state.busy) return;
+        state.activeJob = {
+            ...(state.activeJob || {}),
+            id: jobId,
+            status: 'running',
+            progressText: 'ジョブ状態を再取得しています…',
+        };
+        await actions.pollActiveJob(jobId, state.activeJob.kind);
+    },
+
+    async cancelActiveJob() {
+        const jobId = state.activeJob?.id;
+        if (!jobId) return;
+        try {
+            const res = await cancelStudioJob(jobId, handleAuthRequired);
+            state.activeJob = res.job;
+            stateManager.notify('job-cancelled');
+        } catch (err) {
+            announce(err.message, true);
+        }
+    },
 };
 
-async function onSelectMascot() {
+async function onSelectMascot({ keepCropMode = false } = {}) {
     state.selectedMascotId = mascotSelect.value;
     state.sourceImage = null;
     state.crop = null;
@@ -335,8 +482,8 @@ async function onSelectMascot() {
         try {
             const rigPayload = await fetchSlotRig(state.selectedMascotId, handleAuthRequired);
             if (await applyServerRigPayload(rigPayload)) {
-                state.stageMode = 'rig';
-                announce('スロットリグを読み込みました。');
+                state.stageMode = keepCropMode ? 'crop' : 'rig';
+                announce(keepCropMode ? '立ち絵を保存しました。次は右パネルの「のっぺらぼうベースを自動生成」を押してください。' : 'スロットリグを読み込みました。');
                 stateManager.notify('rig-loaded');
             } else {
                 state.stageMode = 'crop';
@@ -353,7 +500,9 @@ async function onSelectMascot() {
         try {
             await actions.loadStandingUrl(
                 imagePath,
-                state.rigLoaded ? '立ち絵とスロットリグを読み込みました。' : '現在の立ち絵を開きました。',
+                keepCropMode
+                    ? '立ち絵を保存しました。次は右パネルの「のっぺらぼうベースを自動生成」を押してください。'
+                    : (state.rigLoaded ? '立ち絵とスロットリグを読み込みました。' : '現在の立ち絵を開きました。'),
             );
         } catch {
             announce('立ち絵画像の読み込みに失敗しました。', true);
@@ -364,7 +513,7 @@ async function onSelectMascot() {
     stateManager.notify('mascot-selected');
 }
 
-async function loadMascots(preferredId = mascotSelect.value) {
+async function loadMascots(preferredId = mascotSelect.value, { keepCropMode = false } = {}) {
     state.mascotsLoaded = false;
     stateManager.notify('loading-mascots');
     try {
@@ -379,7 +528,7 @@ async function loadMascots(preferredId = mascotSelect.value) {
         state.mascotsLoaded = true;
         state.authRequired = false;
         loginLink.hidden = true;
-        await onSelectMascot();
+        await onSelectMascot({ keepCropMode });
     } catch (err) {
         state.mascotsLoaded = false;
         announce(err.message, true);
@@ -403,15 +552,15 @@ function switchStep(nextStep) {
 // 購読者: UI 更新
 stateManager.subscribe((_st, reason) => {
     syncToolbarAndShell();
-    // ドラッグ途中や数値スライダーの毎フレーム操作ではペイン全体を再構築せず軽量維持
-    if (reason === 'crop' || reason === 'motion-param' || reason === 'onion-opacity') {
+    // 入力中・ドラッグ中・ジョブ進捗更新ではペイン DOM を再構築せずフォーカスと IME 変換を維持する
+    if (reason === 'crop' || reason === 'motion-param' || reason === 'onion-opacity' || reason === 'name-input' || reason === 'job-progress') {
         return;
     }
     renderStudioPanels(stateManager, actions, stageRenderer, sheetDialog);
 });
 
 // イベント登録
-mascotSelect.addEventListener('change', onSelectMascot);
+mascotSelect.addEventListener('change', () => onSelectMascot());
 reloadBtn.addEventListener('click', () => loadMascots(mascotSelect.value));
 newMascotBtn.addEventListener('click', () => {
     mascotSelect.value = '';
@@ -419,6 +568,15 @@ newMascotBtn.addEventListener('click', () => {
     switchStep(1);
 });
 saveRigBtn.addEventListener('click', () => actions.publishRig());
+retryPollBtn.addEventListener('click', () => {
+    if (state.retryPollJobId) actions.resumePollingJob(state.retryPollJobId);
+});
+cancelJobBtn.addEventListener('click', () => actions.cancelActiveJob());
+closeJobBtn.addEventListener('click', () => {
+    state.activeJob = null;
+    state.retryPollJobId = null;
+    stateManager.notify('job-dismissed');
+});
 importBundleBtn.addEventListener('click', () => bundleInput.click());
 bundleInput.addEventListener('change', () => {
     const files = bundleInput.files;

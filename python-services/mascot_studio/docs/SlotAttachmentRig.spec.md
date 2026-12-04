@@ -85,3 +85,28 @@
 - `update-part --rig-dir <dir> --region <name> --image <png> [--canvas-pos x,y,w,h] [--emotion <id>] [--slot-kind <kind>] [--action <id>] [--action-label <str>] [--resynthesize-mouth]`
 - `resynthesize-mouth --rig-dir <dir> --emotion <id> [--no-include-close]`
 - `repack --rig-dir <dir>`
+- `generate-base --rig-dir <dir> [--base-image <png>] [--style auto|humanoid|nonhuman_crt] [--provider local|gemini] [--model <str>] [--env-file <path>]`
+- `generate-emotion --rig-dir <dir> --emotion <id> [--label <str>] [--prompt <str>] [--provider gemini|local] [--model <str>] [--env-file <path>]`
+- `generate-action --rig-dir <dir> --action <id> [--label <str>] [--prompt <str>] [--mouth-set <str>] [--provider gemini|local] [--model <str>] [--env-file <path>]`
+
+---
+
+## 6. Milestone 2: 非同期 AI 生成ジョブ接続
+
+ブラウザエディタの Step 1（ベース生成）・Step 2（感情 5 パーツ自動生成）・Step 3（元向き維持アクション生成）から、Nuxt サーバー内インメモリジョブマネージャ（[mascot-studio-jobs.ts](../../../app/src/server/utils/mascot-studio-jobs.ts)）経由で `mascot_studio.slot_cli` を非同期実行する。
+
+- `POST /api/mascot-studio/jobs`: `kind`（`generate-base` | `generate-emotion` | `generate-action`）を受け付け、同一マスコット排他ロック（409）付きでジョブを起動し `202 Accepted` で返却。
+- `GET /api/mascot-studio/jobs/:jobId`: 進捗状況（stderr `[progress] ...` 行）・完了後 `slot_rig` ペイロード・失敗時メッセージ（秘密情報マスク済み）をポーリング取得。
+- `DELETE /api/mascot-studio/jobs/:jobId`: 所有者検証のうえ実行中サブプロセスを停止・キャンセル。
+
+---
+
+## 7. スタンドアロンローカルサーバー（ログイン不要モード）
+
+`mascot-editor/` 単体で完結して起動できるよう、Node.js 標準モジュールのみで構築したスタンドアロン HTTP サーバーを提供する（外部 npm 依存なし・tonarice ログイン不要）。
+
+- エントリポイント: [server.mjs](../../../mascot-editor/server.mjs) / [server/app.mjs](../../../mascot-editor/server/app.mjs)
+- 起動コマンド: `npm --prefix mascot-editor run dev`（既定 URL: `http://127.0.0.1:4173/`）
+- 環境変数: `GEMINI_API_KEY`（`.env.local` / `.env` またはシェル環境変数から読み込み。`local` プロバイダは API キー未設定でも動作）
+- 保存先: `mascot-editor/workspace/<mascotId>/`（`outfits/` および `slot_rig/`、公開 URL `/mascots/local/<mascotId>/...`）
+- ヘルスチェック: `GET /api/health` は接続設定の真偽値（`geminiConfigured`, `envFileConfigured`）のみを返し、キー文字列や秘密値は返却・出力しない。

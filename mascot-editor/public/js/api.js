@@ -8,7 +8,9 @@ async function requestJson(url, options = {}, onAuthRequired = null) {
         if (response.status === 401 && typeof onAuthRequired === 'function') {
             onAuthRequired();
         }
-        throw new Error(data.message || data.statusMessage || `通信エラー (HTTP ${response.status})`);
+        const err = new Error(data.message || data.statusMessage || `通信エラー (HTTP ${response.status})`);
+        err.status = response.status;
+        throw err;
     }
     return data;
 }
@@ -72,6 +74,26 @@ export function importSlotRigBundle(mascotId, { manifest, sheetBlob }, onAuthReq
     body.set('manifest', JSON.stringify(manifest));
     body.set('sheetImage', sheetBlob, 'character_sheet.png');
     return requestJson('/api/mascot-studio/init-rig', { method: 'POST', body }, onAuthRequired);
+}
+
+export function startStudioJob(payload, onAuthRequired = null) {
+    return requestJson(
+        '/api/mascot-studio/jobs',
+        {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+        },
+        onAuthRequired,
+    );
+}
+
+export function fetchStudioJob(jobId, onAuthRequired = null) {
+    return requestJson(`/api/mascot-studio/jobs/${encodeURIComponent(jobId)}`, { method: 'GET' }, onAuthRequired);
+}
+
+export function cancelStudioJob(jobId, onAuthRequired = null) {
+    return requestJson(`/api/mascot-studio/jobs/${encodeURIComponent(jobId)}`, { method: 'DELETE' }, onAuthRequired);
 }
 
 /** URL または Blob から Image をデコードして返す。 */

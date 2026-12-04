@@ -10,6 +10,7 @@ from typing import Any
 
 from .constants import EXIT_ERROR, EXIT_OK
 from .errors import InvalidInputError, StudioError
+from .slot_ai_pipeline import generate_slot_action, generate_slot_emotion, generate_slot_noface_base
 from .slot_rig_editor import (
     _load_raw_regions,
     init_empty_slot_rig,
@@ -60,6 +61,33 @@ def _build_parser() -> argparse.ArgumentParser:
     p_repack = sub.add_parser("repack", help="現在の全リージョンを再パッキングする")
     p_repack.add_argument("--rig-dir", required=True, help="slot_rig ディレクトリ")
 
+    p_gb = sub.add_parser("generate-base", help="立ち絵からのっぺらぼうベースと通常スロットを自動生成する")
+    p_gb.add_argument("--rig-dir", required=True, help="slot_rig ディレクトリ")
+    p_gb.add_argument("--base-image", default=None, help="未初期化時の立ち絵 PNG パス")
+    p_gb.add_argument("--style", default="auto", choices=["auto", "humanoid", "nonhuman_crt"], help="キャラクター種別")
+    p_gb.add_argument("--provider", default="local", choices=["local", "gemini"], help="生成プロバイダ")
+    p_gb.add_argument("--model", default=None, help="画像編集モデル名")
+    p_gb.add_argument("--env-file", default=None, help="API キー参照用 .env パス")
+
+    p_ge = sub.add_parser("generate-emotion", help="指定感情の 5 パーツを AI 生成＋抽出＋口パク再合成する")
+    p_ge.add_argument("--rig-dir", required=True, help="slot_rig ディレクトリ")
+    p_ge.add_argument("--emotion", required=True, help="対象感情 ID")
+    p_ge.add_argument("--label", default="", help="感情表示ラベル")
+    p_ge.add_argument("--prompt", default="", help="追加指示プロンプト")
+    p_ge.add_argument("--provider", default="gemini", choices=["local", "gemini"], help="生成プロバイダ")
+    p_ge.add_argument("--model", default=None, help="画像編集モデル名")
+    p_ge.add_argument("--env-file", default=None, help="API キー参照用 .env パス")
+
+    p_ga = sub.add_parser("generate-action", help="指定アクションベースを AI 生成・頭部整列・顔ロックする")
+    p_ga.add_argument("--rig-dir", required=True, help="slot_rig ディレクトリ")
+    p_ga.add_argument("--action", required=True, help="対象アクション ID")
+    p_ga.add_argument("--label", default="", help="アクション表示ラベル")
+    p_ga.add_argument("--prompt", default="", help="ポーズ指示プロンプト")
+    p_ga.add_argument("--mouth-set", default="auto", help="動作時口セット (auto または感情 ID)")
+    p_ga.add_argument("--provider", default="gemini", choices=["local", "gemini"], help="生成プロバイダ")
+    p_ga.add_argument("--model", default=None, help="画像編集モデル名")
+    p_ga.add_argument("--env-file", default=None, help="API キー参照用 .env パス")
+
     return parser
 
 
@@ -109,6 +137,39 @@ def main(argv: list[str] | None = None) -> int:
             raw_regions = _load_raw_regions(rig_dir, manifest)
             updated = repack_slot_rig(rig_dir, manifest, raw_regions)
             result = {"success": True, "command": "repack", "manifest": updated}
+        elif cmd == "generate-base":
+            res = generate_slot_noface_base(
+                rig_dir,
+                base_image_path=Path(args.base_image) if args.base_image else None,
+                style=args.style,
+                provider=args.provider,
+                model=args.model,
+                env_file=args.env_file,
+            )
+            result = {**res, "command": "generate-base"}
+        elif cmd == "generate-emotion":
+            res = generate_slot_emotion(
+                rig_dir,
+                emotion_id=args.emotion,
+                label=args.label,
+                prompt=args.prompt,
+                provider=args.provider,
+                model=args.model,
+                env_file=args.env_file,
+            )
+            result = {**res, "command": "generate-emotion"}
+        elif cmd == "generate-action":
+            res = generate_slot_action(
+                rig_dir,
+                action_id=args.action,
+                label=args.label,
+                prompt=args.prompt,
+                mouth_set=args.mouth_set,
+                provider=args.provider,
+                model=args.model,
+                env_file=args.env_file,
+            )
+            result = {**res, "command": "generate-action"}
         else:
             raise InvalidInputError(f"未定義のコマンドです: {cmd}")
 

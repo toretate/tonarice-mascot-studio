@@ -1,7 +1,11 @@
 {
     "name": "tonarice-mascot-editor",
     "private": true,
+    "type": "module",
     "scripts": {
-        "dev": "cd ../app && node --env-file-if-exists=.env.local scripts/dev-nuxt.js --mascot-editor"
+        "dev": "node --env-file-if-exists=.env.local --env-file-if-exists=.env server.mjs",
+        "start": "node --env-file-if-exists=.env.local --env-file-if-exists=.env server.mjs",
+        "dev:nuxt": "cd ../app && node --env-file-if-exists=.env.local scripts/dev-nuxt.js --mascot-editor",
+        "test": "node --test tests/standalone-server.test.mjs"
     }
 }

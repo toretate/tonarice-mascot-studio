@@ -85,8 +85,13 @@ export function createEditorState() {
         forceEyeClose: false,
         forceMouthKey: 'auto', // 'auto' | 'mouth_close' | 'mouth_open2' | 'mouth_open'
 
-        // Milestone 2 拡張下書き
+        // Milestone 2 AI 生成設定＆非同期ジョブ状態
+        aiProvider: 'gemini',
+        characterStyle: 'auto',
+        emotionPromptDraft: '',
         actionPromptDraft: '',
+        activeJob: null,
+        retryPollJobId: null,
 
         // 全体状態
         dirty: false,

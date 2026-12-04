@@ -24,6 +24,7 @@ app/mascots/
 # Local plan docs & worktrees
 docs/plans/
 .worktrees/
+mascot-editor/workspace/
 chat_history.json
 
 # Local Environment

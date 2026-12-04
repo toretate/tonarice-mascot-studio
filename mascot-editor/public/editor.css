@@ -289,6 +289,25 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
     font-size: 0.88rem;
     text-align: center;
 }
+.job-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.65rem;
+    padding: 0.45rem 0.7rem;
+    border: 1px solid var(--accent-border);
+    border-radius: 0.5rem;
+    background: var(--accent-soft);
+    color: var(--text);
+    font-size: 0.82rem;
+}
+.job-banner.is-error {
+    background: #fdecef;
+    border-color: #e4a3ae;
+    color: var(--danger);
+}
+.job-banner-text { flex: 1 1 auto; font-weight: 600; }
+
 .stage-footer {
     display: flex;
     align-items: center;

@@ -93,6 +93,7 @@ function renderStep1(leftPane, rightPane, stateManager, actions, stageRenderer) 
             el('div', { className: 'divider' }),
             el('h2', { className: 'pane-heading' }, 'ベースアンカー'),
             el('p', { className: 'sub-note' }, `canvas: ${m.canvas?.width || 1024}×${m.canvas?.height || 1280}`),
+            el('p', { className: 'sub-note' }, `characterStyle: ${m.characterStyle || '未判定'}`),
             el('p', { className: 'sub-note' }, normalizedFace ? `faceRect: (${normalizedFace.x}, ${normalizedFace.y}, ${normalizedFace.width}×${normalizedFace.height})` : 'faceRect: 未設定'),
             el('p', { className: 'sub-note' }, m.groundAnchor ? `groundAnchor: (${m.groundAnchor.x}, ${m.groundAnchor.y})` : 'groundAnchor: 未設定'),
         );
@@ -171,6 +172,46 @@ function renderStep1(leftPane, rightPane, stateManager, actions, stageRenderer) 
         }, '立ち絵として保存'),
     );
     rightPane.append(outfitSection);
+
+    const styleSelect = el('select', {
+        id: 'ai-style-select',
+        onChange: (e) => { state.characterStyle = e.target.value; },
+    },
+        el('option', { value: 'auto' }, '自動判定 (人間 / 非人間CRT)'),
+        el('option', { value: 'humanoid' }, '人間・アニメキャラ'),
+        el('option', { value: 'nonhuman_crt' }, '非人間・CRTモニター型'),
+    );
+    styleSelect.value = state.characterStyle || 'auto';
+
+    const baseProviderSelect = el('select', {
+        id: 'ai-base-provider-select',
+        onChange: (e) => { state.aiProvider = e.target.value; },
+    },
+        el('option', { value: 'local' }, 'ローカル補完（高速・CRT LED抽出対応）'),
+        el('option', { value: 'gemini' }, 'Gemini 画像編集'),
+    );
+    baseProviderSelect.value = state.aiProvider === 'gemini' ? 'gemini' : 'local';
+
+    rightPane.append(
+        el('div', { className: 'pane-section' },
+            el('div', { className: 'divider' }),
+            el('h2', { className: 'pane-heading' }, 'AI のっぺらぼうベース生成'),
+            el('p', { className: 'sub-note' }, 'Step 1 ではのっぺらぼう素体と顔範囲を作成します。口開き・閉じ目の AI 生成は「2. 表情スロット」で行います。'),
+            el('label', { className: 'field-label' }, 'キャラクター種別', styleSelect),
+            el('label', { className: 'field-label' }, 'ベース生成エンジン', baseProviderSelect),
+            el('button', {
+                id: 'ai-generate-base-btn',
+                type: 'button',
+                className: 'btn-quiet btn-block',
+                disabled: state.busy || !state.selectedMascotId,
+                onClick: () => actions.startAiJob({
+                    kind: 'generate-base',
+                    style: state.characterStyle,
+                    provider: baseProviderSelect.value,
+                }),
+            }, 'のっぺらぼうベースを自動生成'),
+        ),
+    );
 
     if (m) {
         const f = normalizeFaceRect(m.faceRect) || { x: 300, y: 120, width: 320, height: 280 };
@@ -395,6 +436,43 @@ function renderStep2(leftPane, rightPane, stateManager, actions) {
                 onClick: () => actions.resynthesizeEmotionMouth(state.selectedEmotion),
             }, 'mouthOpen から中口・閉口を再合成'),
         ),
+        (() => {
+            const emoProv = el('select', {
+                id: 'ai-emotion-provider-select',
+                onChange: (e) => { state.aiProvider = e.target.value; },
+            },
+                el('option', { value: 'gemini' }, 'Gemini 画像編集'),
+                el('option', { value: 'local' }, 'ローカル合成 (テスト用)'),
+            );
+            emoProv.value = state.aiProvider || 'gemini';
+            return el('div', { className: 'pane-section' },
+                el('div', { className: 'divider' }),
+                el('h2', { className: 'pane-heading' }, 'AI 表情5パーツ自動生成'),
+                el('p', { className: 'sub-note' }, '「通常 (normal)」を Gemini で生成すると、口開き差分に加えてキャラ画風に合った「目（閉）」も自動生成されます。'),
+                el('label', { className: 'field-label' }, '生成エンジン', emoProv),
+                el('label', { className: 'field-label' }, '追加プロンプト (任意)',
+                    el('textarea', {
+                        id: 'emotion-prompt-input',
+                        rows: '2',
+                        placeholder: '例: 星形のハイライトを目に描く、八重歯を見せる等',
+                        value: state.emotionPromptDraft || '',
+                        onInput: (e) => { state.emotionPromptDraft = e.target.value; },
+                    })),
+                el('button', {
+                    id: 'ai-generate-emotion-btn',
+                    type: 'button',
+                    className: 'btn-primary btn-block',
+                    disabled: state.busy || state.rigSource !== 'server' || !state.selectedMascotId,
+                    onClick: () => actions.startAiJob({
+                        kind: 'generate-emotion',
+                        emotionId: state.selectedEmotion,
+                        label: curEmo.label || state.selectedEmotion,
+                        prompt: state.emotionPromptDraft || '',
+                        provider: emoProv.value,
+                    }),
+                }, `「${curEmo.label || state.selectedEmotion}」の5パーツを AI 自動生成`),
+            );
+        })(),
     );
 }
 
@@ -575,15 +653,43 @@ function renderStep3(leftPane, rightPane, stateManager, actions) {
         ),
         el('div', { className: 'pane-section' },
             el('div', { className: 'divider' }),
-            el('h2', { className: 'pane-heading' }, 'ベース差し替え / 生成下書き'),
+            el('h2', { className: 'pane-heading' }, 'ベース差し替え / AI ポーズ生成'),
             el('label', { className: 'file-btn btn-block' }, uploadActionInput, 'のっぺらぼうアクション PNG を差し替え'),
-            el('label', { className: 'field-label' }, 'AI 生成プロンプト下書き (Milestone 2 連携予定)',
-                el('textarea', {
-                    rows: '2',
-                    placeholder: '例: Keep exact character design, raise left arm slightly to wave…',
-                    value: state.actionPromptDraft,
-                    onInput: (e) => { state.actionPromptDraft = e.target.value; },
-                })),
+            (() => {
+                const actProv = el('select', {
+                    id: 'ai-action-provider-select',
+                    onChange: (e) => { state.aiProvider = e.target.value; },
+                },
+                    el('option', { value: 'gemini' }, 'Gemini 画像編集'),
+                    el('option', { value: 'local' }, 'ローカル合成 (テスト用)'),
+                );
+                actProv.value = state.aiProvider || 'gemini';
+                return el('div', { className: 'pane-section' },
+                    el('label', { className: 'field-label' }, '生成エンジン', actProv),
+                    el('label', { className: 'field-label' }, 'ポーズ生成プロンプト',
+                        el('textarea', {
+                            id: 'action-prompt-input',
+                            rows: '2',
+                            placeholder: '例: raise left arm happily to wave at viewer',
+                            value: state.actionPromptDraft,
+                            onInput: (e) => { state.actionPromptDraft = e.target.value; },
+                        })),
+                    el('button', {
+                        id: 'ai-generate-action-btn',
+                        type: 'button',
+                        className: 'btn-primary btn-block',
+                        disabled: state.busy || state.rigSource !== 'server' || !state.selectedMascotId,
+                        onClick: () => actions.startAiJob({
+                            kind: 'generate-action',
+                            actionId: state.selectedAction,
+                            label: curAct.label || state.selectedAction,
+                            prompt: state.actionPromptDraft || '',
+                            mouthSet: curAct.mouthSet || 'auto',
+                            provider: actProv.value,
+                        }),
+                    }, `「${curAct.label || state.selectedAction}」を AI 自動生成（元向き維持）`),
+                );
+            })(),
         ),
     );
 }

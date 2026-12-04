@@ -220,6 +220,67 @@ def repack_slot_rig(
     return updated
 
 
+def estimate_humanoid_face_rect(canvas_bgra: np.ndarray, base_box: dict[str, int]) -> dict[str, int]:
+    """立ち絵上部の肌色連結成分から人間キャラの顔矩形を推定し、未検出時は安全割合へフォールバックする。"""
+    ch, cw = canvas_bgra.shape[:2]
+    bx, by, bw, bh = int(base_box["x"]), int(base_box["y"]), int(base_box["w"]), int(base_box["h"])
+    y1 = max(0, by)
+    y2 = min(ch, by + max(16, int(round(bh * 0.40))))
+    x1 = max(0, bx + int(round(bw * 0.15)))
+    x2 = min(cw, bx + int(round(bw * 0.85)))
+
+    if x2 > x1 + 16 and y2 > y1 + 16:
+        roi = canvas_bgra[y1:y2, x1:x2]
+        alpha = roi[:, :, 3] > 200
+        ycrcb = cv2.cvtColor(roi[:, :, :3], cv2.COLOR_BGR2YCrCb)
+        hsv = cv2.cvtColor(roi[:, :, :3], cv2.COLOR_BGR2HSV)
+        skin = (
+            alpha
+            & (ycrcb[:, :, 0] > 155)
+            & (ycrcb[:, :, 1] >= 130)
+            & (ycrcb[:, :, 1] <= 175)
+            & (ycrcb[:, :, 2] >= 90)
+            & (ycrcb[:, :, 2] <= 135)
+            & (hsv[:, :, 1] < 95)
+        )
+        num, _labels, stats, _ = cv2.connectedComponentsWithStats(skin.astype(np.uint8), connectivity=8)
+        if num > 1:
+            best = int(np.argmax(stats[1:, cv2.CC_STAT_AREA])) + 1
+            sx, sy, sw, sh, area = (int(v) for v in stats[best])
+            if area >= 1200 and 40 <= sw <= bw * 0.65 and 40 <= sh <= bh * 0.30:
+                pad_x = max(12, int(round(sw * 0.14)))
+                pad_top = max(8, int(round(sh * 0.08)))
+                pad_bot = max(4, int(round(sh * 0.05)))
+                clamped = _clamp_box_to_canvas(
+                    {
+                        "x": x1 + sx - pad_x,
+                        "y": y1 + sy - pad_top,
+                        "w": sw + pad_x * 2,
+                        "h": sh + pad_top + pad_bot,
+                    },
+                    cw,
+                    ch,
+                )
+                return {
+                    "x": int(clamped["x"]),
+                    "y": int(clamped["y"]),
+                    "width": int(clamped["w"]),
+                    "height": int(clamped["h"]),
+                }
+
+    fw = max(96, int(round(bw * 0.36)))
+    fh = max(96, int(round(bh * 0.17)))
+    fx = bx + max(0, (bw - fw) // 2)
+    fy = by + int(round(bh * 0.11))
+    clamped = _clamp_box_to_canvas({"x": fx, "y": fy, "w": fw, "h": fh}, cw, ch)
+    return {
+        "x": int(clamped["x"]),
+        "y": int(clamped["y"]),
+        "width": int(clamped["w"]),
+        "height": int(clamped["h"]),
+    }
+
+
 def init_empty_slot_rig(
     rig_dir: Path,
     *,
@@ -254,18 +315,14 @@ def init_empty_slot_rig(
             "h": int(face_rect.get("height", face_rect.get("h", 96))),
         }
         clamped = _clamp_box_to_canvas(normalized_in, CANVAS_W, CANVAS_H)
+        resolved_face = {
+            "x": int(clamped["x"]),
+            "y": int(clamped["y"]),
+            "width": int(clamped["w"]),
+            "height": int(clamped["h"]),
+        }
     else:
-        fw = max(96, int(round(base_box["w"] * 0.42)))
-        fh = max(96, int(round(base_box["h"] * 0.24)))
-        fx = base_box["x"] + max(0, (base_box["w"] - fw) // 2)
-        fy = base_box["y"] + int(round(base_box["h"] * 0.12))
-        clamped = _clamp_box_to_canvas({"x": fx, "y": fy, "w": fw, "h": fh}, CANVAS_W, CANVAS_H)
-    resolved_face = {
-        "x": int(clamped["x"]),
-        "y": int(clamped["y"]),
-        "width": int(clamped["w"]),
-        "height": int(clamped["h"]),
-    }
+        resolved_face = estimate_humanoid_face_rect(canvas, base_box)
 
     manifest: dict[str, Any] = {
         "schemaVersion": 1,
@@ -306,6 +363,7 @@ def init_empty_slot_rig(
 
     cache_file = _parts_cache_path(rig_dir, "base")
     save_png_atomic(cache_file, base_patch)
+    save_png_atomic(rig_dir / "orig_standing.png", canvas)
     return repack_slot_rig(rig_dir, manifest, {"base": (base_patch, base_box)})
 
 

@@ -43,7 +43,11 @@ def test_init_empty_slot_rig_立ち絵から最小スロットリグを生成で
 
     assert (rig_dir / "slot_rig.json").is_file()
     assert (rig_dir / "character_sheet.png").is_file()
-    assert {p.name for p in rig_dir.iterdir() if p.is_file()} == {"character_sheet.png", "slot_rig.json"}
+    assert {p.name for p in rig_dir.iterdir() if p.is_file()} == {
+        "character_sheet.png",
+        "orig_standing.png",
+        "slot_rig.json",
+    }
     assert manifest["format"] == "tonarice_slot_rig_v1"
     assert manifest["sheetImage"] == "character_sheet.png"
     assert manifest["name"] == "テスト猫ロボ"
@@ -81,7 +85,11 @@ def test_update_slot_rig_part_表情パーツ差し替えと口パク自動再�
     assert manifest["emotions"]["joy"]["mouth_open2"] == "joy/mouthOpen2"
     assert "joy/mouthOpen2" in manifest["regions"]
     assert "sheet" in manifest["regions"]["joy/mouthOpen2"]
-    assert {p.name for p in rig_dir.iterdir() if p.is_file()} == {"character_sheet.png", "slot_rig.json"}
+    assert {p.name for p in rig_dir.iterdir() if p.is_file()} == {
+        "character_sheet.png",
+        "orig_standing.png",
+        "slot_rig.json",
+    }
 
 
 def test_update_slot_rig_part_アクション追加で新規ベースリージョンが登録される(tmp_path: Path) -> None:

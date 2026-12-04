@@ -1,0 +1,403 @@
+/**
+ * ローカルワークスペース用マスコット・立ち絵・スロットリグ永続化ストレージ。
+ * ログイン不要で mascot-editor/workspace/<mascotId>/ 配下を管理する。
+ */
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+    DEFAULT_WORKSPACE_DIR,
+    HttpError,
+    MAX_UPLOAD_BYTES,
+    RIG_VERSION,
+    UUID_PATTERN,
+    atomicWriteFileSync,
+    isPngBuffer,
+    isValidMascotId,
+    isValidRegionName,
+    resolveContainedPath,
+} from './config.mjs';
+
+/**
+ * クエリ文字列・フラグメントを取り除いた純粋な URL パス部分を返す。
+ * @param {string} rawUrl
+ * @returns {string}
+ */
+function stripUrlQuery(rawUrl) {
+    return String(rawUrl || '').split(/[?#]/, 1)[0];
+}
+
+/** ローカルワークスペース用ストレージを生成する。 */
+export function createLocalMascotStorage(workspaceDir = DEFAULT_WORKSPACE_DIR) {
+    const rootDir = path.resolve(workspaceDir);
+    fs.mkdirSync(rootDir, { recursive: true });
+
+    /** マスコット配下の各種パスと公開 URL を解決する。 */
+    function resolveMascotPaths(mascotId) {
+        if (!isValidMascotId(mascotId)) {
+            throw new HttpError(400, 'マスコット ID が無効です。');
+        }
+        const mascotDir = resolveContainedPath(rootDir, mascotId);
+        if (!mascotDir) {
+            throw new HttpError(400, 'マスコット保存先パスが不正です。');
+        }
+        const publicPrefix = `/mascots/local/${mascotId}`;
+        return {
+            mascotId,
+            mascotDir,
+            mascotConfigPath: path.join(mascotDir, 'mascot_config.json'),
+            outfitsDir: path.join(mascotDir, 'outfits'),
+            rigDir: path.join(mascotDir, 'slot_rig'),
+            manifestPath: path.join(mascotDir, 'slot_rig', 'slot_rig.json'),
+            sheetImagePath: path.join(mascotDir, 'slot_rig', 'character_sheet.png'),
+            publicPrefix,
+            manifestUrl: `${publicPrefix}/slot_rig/slot_rig.json`,
+            sheetImageBaseUrl: `${publicPrefix}/slot_rig/character_sheet.png`,
+        };
+    }
+
+    /** URL /mascots/local/<mascotId>/<relPath> から安全に実ファイルパスを解決する。 */
+    function resolvePublicAssetPath(requestPathname) {
+        const cleanPath = stripUrlQuery(requestPathname);
+        const prefix = '/mascots/local/';
+        if (!cleanPath.startsWith(prefix)) {
+            return null;
+        }
+        const rest = cleanPath.slice(prefix.length);
+        const slashIdx = rest.indexOf('/');
+        if (slashIdx <= 0) {
+            return null;
+        }
+        const mascotId = rest.slice(0, slashIdx);
+        const subRel = rest.slice(slashIdx + 1);
+        if (!isValidMascotId(mascotId) || !subRel) {
+            return null;
+        }
+        let decodedSub;
+        try {
+            decodedSub = decodeURIComponent(subRel);
+        } catch {
+            return null;
+        }
+        const paths = resolveMascotPaths(mascotId);
+        return resolveContainedPath(paths.mascotDir, decodedSub);
+    }
+
+    /** ワークスペース配下のマスコット一覧を読み込む。 */
+    function listMascots() {
+        if (!fs.existsSync(rootDir)) {
+            return [];
+        }
+        const entries = fs.readdirSync(rootDir, { withFileTypes: true });
+        const result = [];
+        for (const entry of entries) {
+            if (!entry.isDirectory() || !isValidMascotId(entry.name)) {
+                continue;
+            }
+            const paths = resolveMascotPaths(entry.name);
+            if (!fs.existsSync(paths.mascotConfigPath)) {
+                continue;
+            }
+            try {
+                const raw = JSON.parse(fs.readFileSync(paths.mascotConfigPath, 'utf8'));
+                if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+                    continue;
+                }
+                result.push({
+                    id: entry.name,
+                    name: String(raw.name || entry.name),
+                    avatar: String(raw.avatar || ''),
+                    currentOutfitId: String(raw.currentOutfitId || 'default'),
+                    assets: raw.assets && typeof raw.assets === 'object' ? raw.assets : { outfits: [] },
+                    slotRig: raw.slotRig && typeof raw.slotRig === 'object' ? raw.slotRig : undefined,
+                    updatedAt: raw.updatedAt || '',
+                });
+            } catch {
+                // 破損した設定ファイルは一覧からスキップする
+            }
+        }
+        result.sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')) || a.name.localeCompare(b.name));
+        return result;
+    }
+
+    /** マスコット設定 JSON を読み込む。未存在なら 404。 */
+    function readMascotConfig(mascotId) {
+        const paths = resolveMascotPaths(mascotId);
+        if (!fs.existsSync(paths.mascotConfigPath)) {
+            throw new HttpError(404, '指定したマスコットが見つかりません。');
+        }
+        return JSON.parse(fs.readFileSync(paths.mascotConfigPath, 'utf8'));
+    }
+
+    /** 立ち絵 PNG を保存し、新規作成または既存マスコットを更新する（operationId による永続冪等・厳密楽観ロック付き）。 */
+    function saveBrowserOutfit({
+        operationId,
+        mascotId,
+        name,
+        expectedOutfitId = '',
+        expectedOutfitPath = '',
+        imageBuffer,
+    }) {
+        if (typeof operationId !== 'string' || !UUID_PATTERN.test(operationId.trim())) {
+            throw new HttpError(400, 'operationId は有効な UUID で指定してください。');
+        }
+        const cleanOpId = operationId.trim();
+        const existingId = String(mascotId ?? '').trim();
+        const cleanName = String(name ?? '').trim();
+        if (!existingId && (!cleanName || cleanName.length > 100)) {
+            throw new HttpError(400, 'マスコット名は 1〜100 文字で指定してください。');
+        }
+        if (cleanName.length > 100) {
+            throw new HttpError(400, 'マスコット名は 100 文字以内で指定してください。');
+        }
+        if (!imageBuffer || !isPngBuffer(imageBuffer)) {
+            throw new HttpError(400, '立ち絵画像は PNG 形式で指定してください。');
+        }
+        if (imageBuffer.length > MAX_UPLOAD_BYTES) {
+            throw new HttpError(413, '立ち絵画像は 25 MiB 以下にしてください。');
+        }
+
+        const targetMascotId = existingId || `mascot_${cleanOpId}`;
+        const outfitId = `outfit_${cleanOpId}`;
+        const paths = resolveMascotPaths(targetMascotId);
+
+        let existingConfig = null;
+        if (fs.existsSync(paths.mascotConfigPath)) {
+            existingConfig = JSON.parse(fs.readFileSync(paths.mascotConfigPath, 'utf8'));
+        } else if (existingId) {
+            throw new HttpError(404, '指定したマスコットが見つかりません。');
+        }
+
+        const outfits = Array.isArray(existingConfig?.assets?.outfits) ? [...existingConfig.assets.outfits] : [];
+        const alreadySaved = outfits.find((o) => o && o.id === outfitId);
+        if (alreadySaved) {
+            return {
+                success: true,
+                mascotId: targetMascotId,
+                outfitId,
+                path: String(alreadySaved.path || ''),
+            };
+        }
+
+        if (existingConfig) {
+            const activeOutfit = outfits.find((o) => o && o.id === existingConfig.currentOutfitId) ?? outfits[0];
+            if (
+                (activeOutfit?.id ?? '') !== String(expectedOutfitId ?? '')
+                || (activeOutfit?.path ?? '') !== String(expectedOutfitPath ?? '')
+            ) {
+                throw new HttpError(409, '立ち絵が変更されています。一覧を更新して保存し直してください。');
+            }
+        }
+
+        const outfitFilePath = resolveContainedPath(paths.outfitsDir, `${outfitId}.png`);
+        if (!outfitFilePath) {
+            throw new HttpError(400, '衣装パスが不正です。');
+        }
+
+        const versionedPath = `${paths.publicPrefix}/outfits/${outfitId}.png?v=${cleanOpId}`;
+        const nowIso = new Date().toISOString();
+        const nextOutfits = [
+            ...outfits,
+            {
+                id: outfitId,
+                name: '立ち絵',
+                path: versionedPath,
+            },
+        ];
+        const nextConfig = {
+            ...(existingConfig || {}),
+            id: targetMascotId,
+            name: existingConfig ? (cleanName || String(existingConfig.name || targetMascotId)) : cleanName,
+            avatar: versionedPath,
+            currentOutfitId: outfitId,
+            assets: {
+                ...(existingConfig?.assets || {}),
+                outfits: nextOutfits,
+            },
+            createdAt: existingConfig?.createdAt || nowIso,
+            updatedAt: nowIso,
+        };
+
+        fs.mkdirSync(paths.outfitsDir, { recursive: true });
+        atomicWriteFileSync(outfitFilePath, Buffer.from(imageBuffer));
+        try {
+            atomicWriteFileSync(paths.mascotConfigPath, JSON.stringify(nextConfig, null, 4));
+        } catch (error) {
+            try {
+                fs.rmSync(outfitFilePath, { force: true });
+            } catch {
+                // ロールバック時の削除失敗は無視
+            }
+            throw error;
+        }
+
+        return {
+            success: true,
+            mascotId: targetMascotId,
+            outfitId,
+            path: versionedPath,
+        };
+    }
+
+    /** slot_rig マニフェストの基本構造と全リージョン名を検証する。 */
+    function validateSlotRigManifest(raw) {
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+            throw new HttpError(400, 'slot_rig マニフェストは JSON オブジェクトで指定してください。');
+        }
+        const canvas = raw.canvas;
+        if (!canvas || typeof canvas !== 'object' || Number(canvas.width) <= 0 || Number(canvas.height) <= 0) {
+            throw new HttpError(400, 'canvas.width / canvas.height が不正です。');
+        }
+        if (!raw.regions || typeof raw.regions !== 'object' || Array.isArray(raw.regions)) {
+            throw new HttpError(400, 'regions が不正です。');
+        }
+        if (!raw.emotions || typeof raw.emotions !== 'object' || Array.isArray(raw.emotions)) {
+            throw new HttpError(400, 'emotions が不正です。');
+        }
+        if (!raw.actions || typeof raw.actions !== 'object' || Array.isArray(raw.actions)) {
+            throw new HttpError(400, 'actions が不正です。');
+        }
+        for (const regionKey of Object.keys(raw.regions)) {
+            if (!isValidRegionName(regionKey)) {
+                throw new HttpError(400, `リージョン名が不正です: ${regionKey}`);
+            }
+        }
+        return raw;
+    }
+
+    /** mascot_config.json が存在する場合に slotRig 参照情報を同期する。 */
+    function syncMascotConfigSlotRig(mascotId, manifest) {
+        const paths = resolveMascotPaths(mascotId);
+        if (!fs.existsSync(paths.mascotConfigPath)) {
+            return;
+        }
+        const existing = JSON.parse(fs.readFileSync(paths.mascotConfigPath, 'utf8'));
+        const sheetImage = path.basename(String(manifest?.sheetImage || 'character_sheet.png'));
+        const versionTag = Date.now();
+        const relativeRigRoot = `${paths.publicPrefix}/slot_rig`;
+
+        const updated = {
+            ...existing,
+            slotRig: {
+                format: String(manifest?.format || RIG_VERSION),
+                manifestPath: `${relativeRigRoot}/slot_rig.json?v=${versionTag}`,
+                sheetImagePath: `${relativeRigRoot}/${sheetImage}?v=${versionTag}`,
+                updatedAt: new Date().toISOString(),
+            },
+            updatedAt: new Date().toISOString(),
+        };
+        atomicWriteFileSync(paths.mascotConfigPath, JSON.stringify(updated, null, 4));
+    }
+
+    /** 現在の slot_rig 状態をクライアント返却用ペイロードへ整形する。 */
+    function readSlotRigPayload(mascotId) {
+        const paths = resolveMascotPaths(mascotId);
+        if (!fs.existsSync(paths.manifestPath)) {
+            return {
+                success: true,
+                exists: false,
+                mascotId,
+                manifest: null,
+                sheetImageUrl: null,
+                manifestUrl: null,
+            };
+        }
+        const manifest = JSON.parse(fs.readFileSync(paths.manifestPath, 'utf8'));
+        const version = fs.existsSync(paths.sheetImagePath)
+            ? Math.trunc(fs.statSync(paths.sheetImagePath).mtimeMs)
+            : Date.now();
+
+        return {
+            success: true,
+            exists: true,
+            mascotId,
+            manifest,
+            sheetImageUrl: `${paths.sheetImageBaseUrl}?v=${version}`,
+            manifestUrl: `${paths.manifestUrl}?v=${version}`,
+        };
+    }
+
+    /** slot_rig.json を保存し、mascot_config.json を同期する。 */
+    function saveSlotRigManifest(mascotId, rawManifest) {
+        const paths = resolveMascotPaths(mascotId);
+        if (!fs.existsSync(paths.mascotDir)) {
+            throw new HttpError(404, '指定したマスコットが見つかりません。');
+        }
+        const manifest = validateSlotRigManifest(rawManifest);
+        atomicWriteFileSync(paths.manifestPath, JSON.stringify(manifest, null, 4));
+        syncMascotConfigSlotRig(mascotId, manifest);
+        return {
+            success: true,
+            mascotId,
+            manifest,
+            savedAt: new Date().toISOString(),
+        };
+    }
+
+    /** ローカルバンドル (slot_rig.json + character_sheet.png) を保存する。 */
+    function importSlotRigBundle(mascotId, rawManifest, sheetImageBuffer) {
+        const paths = resolveMascotPaths(mascotId);
+        if (!fs.existsSync(paths.mascotConfigPath)) {
+            throw new HttpError(404, '指定したマスコットが見つかりません。');
+        }
+        const manifest = validateSlotRigManifest(rawManifest);
+        if (!sheetImageBuffer || !isPngBuffer(sheetImageBuffer)) {
+            throw new HttpError(400, 'character_sheet.png (PNG) を指定してください。');
+        }
+        if (sheetImageBuffer.length > MAX_UPLOAD_BYTES) {
+            throw new HttpError(413, 'パーツシート画像は 25 MiB 以下にしてください。');
+        }
+
+        const normalizedManifest = {
+            ...manifest,
+            format: RIG_VERSION,
+            sheetImage: 'character_sheet.png',
+        };
+        fs.mkdirSync(paths.rigDir, { recursive: true });
+        atomicWriteFileSync(paths.sheetImagePath, Buffer.from(sheetImageBuffer));
+        atomicWriteFileSync(paths.manifestPath, JSON.stringify(normalizedManifest, null, 4));
+        fs.rmSync(path.join(paths.rigDir, 'parts'), { recursive: true, force: true });
+        syncMascotConfigSlotRig(mascotId, normalizedManifest);
+
+        return readSlotRigPayload(mascotId);
+    }
+
+    /** リクエスト指定パスまたは現在衣装から立ち絵 PNG の実ファイルパスを解決する。 */
+    function resolveStandingImageForBase(mascotId, requestedSourcePath = '') {
+        const paths = resolveMascotPaths(mascotId);
+        const config = readMascotConfig(mascotId);
+        const outfits = Array.isArray(config?.assets?.outfits) ? config.assets.outfits : [];
+        const activeOutfit = outfits.find((o) => o && o.id === config.currentOutfitId) ?? outfits[0];
+        const targetRel = String(requestedSourcePath || activeOutfit?.path || config.avatar || '').trim();
+        const cleanRel = stripUrlQuery(targetRel);
+
+        if (!cleanRel) {
+            return { paths, config, standingImagePath: null };
+        }
+        const expectedPrefix = `${paths.publicPrefix}/`;
+        if (!cleanRel.startsWith(expectedPrefix)) {
+            throw new HttpError(400, '立ち絵画像パスがマスコット所有範囲外です。');
+        }
+        const relInsideMascot = cleanRel.slice(expectedPrefix.length);
+        const absImg = resolveContainedPath(paths.mascotDir, relInsideMascot);
+        if (!absImg || !fs.existsSync(absImg)) {
+            throw new HttpError(404, '元の立ち絵 PNG ファイルが見つかりません。');
+        }
+        return { paths, config, standingImagePath: absImg };
+    }
+
+    return {
+        workspaceDir: rootDir,
+        resolveMascotPaths,
+        resolvePublicAssetPath,
+        listMascots,
+        readMascotConfig,
+        saveBrowserOutfit,
+        validateSlotRigManifest,
+        syncMascotConfigSlotRig,
+        readSlotRigPayload,
+        saveSlotRigManifest,
+        importSlotRigBundle,
+        resolveStandingImageForBase,
+    };
+}
