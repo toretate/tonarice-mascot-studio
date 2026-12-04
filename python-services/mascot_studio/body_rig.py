@@ -84,20 +84,55 @@ def _layer_bbox(bgra: np.ndarray, thresh: int = 20) -> dict[str, int] | None:
 def _estimate_arm_bone_from_layer(arm_bgra: np.ndarray, is_right_arm: bool) -> dict[str, Any]:
     """腕シルエットから shoulder / elbow / wrist と bendRadius を自動推定する。"""
     ha = arm_bgra[:, :, 3] > 20
-    ys = np.where(ha)[0]
+    ys, xs_all = np.where(ha)
     if len(ys) == 0:
         return dict(ARM_BONE_DEFS["arm_r" if is_right_arm else "arm_l"])
     y0, y1 = int(ys.min()), int(ys.max())
-    span = max(20, y1 - y0)
+    x0, x1 = int(xs_all.min()), int(xs_all.max())
+    span_y = max(20, y1 - y0 + 1)
+    span_x = max(20, x1 - x0 + 1)
 
     def _row_stats(frac: float) -> tuple[float, float, float, float]:
-        ry = int(round(y0 + span * frac))
+        ry = int(round(y0 + span_y * frac))
         for dy in (0, -2, 2, -4, 4, -8, 8):
             py = max(0, min(ha.shape[0] - 1, ry + dy))
             xs = np.where(ha[py])[0]
             if len(xs) > 0:
                 return float(xs.min()), float(xs.max()), float(xs.mean()), float(py)
         return 512.0, 512.0, 512.0, float(ry)
+
+    # 横に大きく曲がったポーズ腕（ロボットの前曲げ腕等）は距離＋屈曲点ベースで肩・肘・手首を推定
+    if span_x >= span_y * 0.75:
+        top_ys = y0 + max(8, int(round(span_y * 0.22)))
+        top_mask = ha & (np.arange(ha.shape[0])[:, None] <= top_ys)
+        ty, tx = np.where(top_mask)
+        if len(tx) > 0:
+            shoulder_x = (0.30 * float(tx.mean()) + 0.70 * float(tx.max())) if is_right_arm else (0.30 * float(tx.mean()) + 0.70 * float(tx.min()))
+            s_y = float(np.median(ty))
+        else:
+            _, _, s_cx, s_y = _row_stats(0.10)
+            shoulder_x = s_cx
+
+        dists = np.hypot(xs_all.astype(np.float32) - shoulder_x, ys.astype(np.float32) - s_y)
+        max_d = max(24.0, float(dists.max()))
+        far_mask = dists >= max_d * 0.72
+        w_cx = float(np.median(xs_all[far_mask])) if np.any(far_mask) else float(x0 if is_right_arm else x1)
+        w_y = float(np.median(ys[far_mask])) if np.any(far_mask) else float(y0 + span_y * 0.50)
+
+        bend_mask = (dists >= max_d * 0.38) & (dists <= max_d * 0.76) & (ys >= y0 + int(round(span_y * 0.45)))
+        if not np.any(bend_mask):
+            bend_mask = (dists >= max_d * 0.38) & (dists <= max_d * 0.76)
+        e_cx = float(np.median(xs_all[bend_mask])) if np.any(bend_mask) else 0.5 * (shoulder_x + w_cx)
+        e_y = float(np.median(ys[bend_mask])) if np.any(bend_mask) else float(y0 + span_y * 0.65)
+        bend_radius = max(46.0, min(72.0, min(span_x, span_y) * 0.24))
+        return {
+            "shoulder": {"x": round(shoulder_x, 1), "y": round(s_y, 1)},
+            "elbow": {"x": round(e_cx, 1), "y": round(e_y, 1)},
+            "wrist": {"x": round(w_cx, 1), "y": round(w_y, 1)},
+            "bendRadius": round(bend_radius, 1),
+            "cols": 4,
+            "rows": 18,
+        }
 
     s_min, s_max, s_cx, s_y = _row_stats(0.08)
     e_min, e_max, e_cx, e_y = _row_stats(0.45)
@@ -119,6 +154,17 @@ def _estimate_arm_bone_from_layer(arm_bgra: np.ndarray, is_right_arm: bool) -> d
 
 def infer_rig_geometry_from_seethrough(full_layers: dict[str, np.ndarray]) -> dict[str, Any]:
     """全身 See-Through レイヤー群から顔枠・首・羽根境界・脚分割・関節ピボット・腕ボーンを自動推定する。"""
+    from .nonhuman_rig import (
+        extract_crt_screen_and_emissive_face,
+        has_humanoid_face_layers,
+        infer_nonhuman_rig_geometry,
+        split_monolithic_topwear_head_neck_torso,
+    )
+
+    if not has_humanoid_face_layers(full_layers) and "topwear" in full_layers:
+        split_info = split_monolithic_topwear_head_neck_torso(full_layers["topwear"])
+        crt_info = extract_crt_screen_and_emissive_face(split_info["head_raw"])
+        return infer_nonhuman_rig_geometry(full_layers, split_info, crt_info)
     el_r = _layer_bbox(full_layers.get("eyelash-r", np.zeros((CANVAS_H, CANVAS_W, 4), dtype=np.uint8)))
     el_l = _layer_bbox(full_layers.get("eyelash-l", np.zeros((CANVAS_H, CANVAS_W, 4), dtype=np.uint8)))
     ew_r = _layer_bbox(full_layers.get("eyewhite-r", np.zeros((CANVAS_H, CANVAS_W, 4), dtype=np.uint8)))
@@ -436,7 +482,9 @@ def build_body_rig_assets(
     geometry: dict[str, Any] | None = None,
     auto_geometry: bool = False,
 ) -> tuple[dict[str, np.ndarray], dict[str, dict[str, int]], np.ndarray]:
-    """全身 See-Through 23 レイヤーから体パーツ 10 種と調整済み head_noface を構築・保存する。"""
+    """全身 See-Through レイヤー群から体パーツと調整済み head_noface を構築・保存する。"""
+    from .nonhuman_rig import has_humanoid_face_layers, split_monolithic_topwear_head_neck_torso
+
     psd_w, psd_h, raw_layers = load_seethrough_layers_json(fullbody_seethrough_json)
     full_layers: dict[str, np.ndarray] = {}
     for ly in raw_layers:
@@ -444,29 +492,46 @@ def build_body_rig_assets(
         rendered[rendered[:, :, 3] == 0] = 0
         full_layers[ly.name] = rendered
 
+    empty_layer = np.zeros((CANVAS_H, CANVAS_W, 4), dtype=np.uint8)
+    is_humanoid = has_humanoid_face_layers(full_layers)
     geom = geometry or (infer_rig_geometry_from_seethrough(full_layers) if auto_geometry else None)
-    if geom is not None:
-        torso, wing_r, wing_l = _split_topwear_and_wings(full_layers["topwear"], split_cfg=geom["topwearSplit"])
-        leg_r, leg_l = _split_legs_and_shoes(
-            full_layers["legwear"],
-            full_layers["footwear"],
-            split_x=int(geom["legSplitX"]),
-        )
+
+    topwear_arr = full_layers.get("topwear", empty_layer)
+    legwear_arr = full_layers.get("legwear", empty_layer)
+    footwear_arr = full_layers.get("footwear", empty_layer)
+    back_hair_arr = full_layers.get("back hair", empty_layer)
+    bottomwear_arr = full_layers.get("bottomwear", empty_layer)
+    neck_arr = full_layers.get("neck", empty_layer)
+
+    if not is_humanoid:
+        split_info = split_monolithic_topwear_head_neck_torso(topwear_arr)
+        torso = split_info["torso"]
+        neck_arr = split_info["neck"] if np.any(split_info["neck"][:, :, 3] > 20) else neck_arr
+        wing_r = empty_layer
+        wing_l = empty_layer
+        leg_split_x = int(geom["legSplitX"]) if geom is not None else 522
+        leg_r, leg_l = _split_legs_and_shoes(legwear_arr, footwear_arr, split_x=leg_split_x)
+    elif geom is not None:
+        if geom.get("hasWings", True) and geom.get("topwearSplit") is not None:
+            torso, wing_r, wing_l = _split_topwear_and_wings(topwear_arr, split_cfg=geom["topwearSplit"])
+        else:
+            torso, wing_r, wing_l = topwear_arr.copy(), empty_layer, empty_layer
+        leg_r, leg_l = _split_legs_and_shoes(legwear_arr, footwear_arr, split_x=int(geom["legSplitX"]))
     else:
-        torso, wing_r, wing_l = _split_topwear_and_wings(full_layers["topwear"])
-        leg_r, leg_l = _split_legs_and_shoes(full_layers["legwear"], full_layers["footwear"])
+        torso, wing_r, wing_l = _split_topwear_and_wings(topwear_arr)
+        leg_r, leg_l = _split_legs_and_shoes(legwear_arr, footwear_arr)
 
     raw_parts = {
         "wing_r": wing_r,
         "wing_l": wing_l,
-        "back_hair": full_layers["back hair"],
+        "back_hair": back_hair_arr,
         "leg_r": leg_r,
         "leg_l": leg_l,
-        "arm_r": full_layers["handwear-r"],
-        "arm_l": full_layers["handwear-l"],
-        "bottomwear": full_layers["bottomwear"],
+        "arm_r": full_layers.get("handwear-r", empty_layer),
+        "arm_l": full_layers.get("handwear-l", empty_layer),
+        "bottomwear": bottomwear_arr,
         "torso": torso,
-        "neck": full_layers["neck"],
+        "neck": neck_arr,
     }
 
     body_parts_dir = out_dir / "body_parts"
@@ -494,7 +559,9 @@ def build_body_rig_assets(
                 "h": int(wave_meta["box"]["h"]),
             }
 
-    if geom is not None:
+    if not is_humanoid or "back hair" not in full_layers or not np.any(back_hair_arr[:, :, 3] > 24):
+        cleaned_head = head_noface.copy()
+    elif geom is not None:
         rx1, ry1, rx2, ry2 = [int(v) for v in geom["headNofaceProtectRect"]]
         cleaned_head = strip_back_hair_from_head_noface(
             head_noface,

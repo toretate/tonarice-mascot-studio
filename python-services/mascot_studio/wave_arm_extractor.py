@@ -18,6 +18,35 @@ CANVAS_H = 1280
 UPPER_REF_ROI = {"x": 120, "y": 40, "w": 768, "h": 768}
 
 
+def _compute_upper_ref_rect(manifest: dict[str, Any], head_noface: np.ndarray) -> dict[str, int]:
+    """キャラクターの頭部・胴体・両腕サイズに応じた上半身参照矩形を算出する。"""
+    if not manifest.get("isNonhuman"):
+        return dict(UPPER_REF_ROI)
+
+    boxes = []
+    ys, xs = np.where(head_noface[:, :, 3] > 20)
+    if len(xs) > 0:
+        boxes.append((int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1))
+    bp = manifest.get("bodyParts", {})
+    for k in ("torso", "arm_r", "arm_l", "neck"):
+        b = bp.get(k)
+        if b and int(b.get("w", 0)) > 6:
+            boxes.append((int(b["x"]), int(b["y"]), int(b["x"]) + int(b["w"]), int(b["y"]) + int(b["h"])))
+    if not boxes:
+        return {"x": 40, "y": 140, "w": 920, "h": 920}
+
+    x1 = min(b[0] for b in boxes) - 110
+    y1 = min(b[1] for b in boxes) - 36
+    x2 = max(b[2] for b in boxes) + 64
+    y2 = max(b[3] for b in boxes) + 32
+    side = max(768, x2 - x1, y2 - y1)
+    side = min(side, CANVAS_W)
+    cx = (x1 + x2) // 2 - 20
+    rx = max(0, min(CANVAS_W - side, cx - side // 2))
+    ry = max(0, min(CANVAS_H - side, y1))
+    return {"x": int(rx), "y": int(ry), "w": int(side), "h": int(side)}
+
+
 def _demo_paths(demo_dir: Path) -> dict[str, Path]:
     """作業ディレクトリ配下の参照・出力ファイルパス群を返す。"""
     v2_assets = demo_dir / "v2_assets"
@@ -163,11 +192,14 @@ def _compose_upper_layers_without_wings(demo_dir: Path, include_arm_r: bool = Tr
 
 
 def build_upper_ref_without_wings(demo_dir: Path) -> Path:
-    """羽根なし上半身参照画像 (768x768, #FFFFFF 背景) を生成して保存する。"""
+    """羽根なし上半身参照画像 (#FFFFFF 背景) を生成して保存する。"""
     paths = _demo_paths(demo_dir)
+    manifest = json.loads(paths["manifest"].read_text(encoding="utf-8"))
+    head_nf = load_validated_rgba(paths["v2_assets"] / "head_noface.png").bgra
+    ref_roi = _compute_upper_ref_rect(manifest, head_nf)
     full_bgra = _compose_upper_layers_without_wings(demo_dir, include_arm_r=True)
     white_bgr = _rgba_to_white_bgr(full_bgra)
-    rx, ry, rw, rh = UPPER_REF_ROI["x"], UPPER_REF_ROI["y"], UPPER_REF_ROI["w"], UPPER_REF_ROI["h"]
+    rx, ry, rw, rh = ref_roi["x"], ref_roi["y"], ref_roi["w"], ref_roi["h"]
     crop = white_bgr[ry : ry + rh, rx : rx + rw].copy()
     paths["presets"].mkdir(parents=True, exist_ok=True)
     ok, buf = cv2.imencode(".png", crop)
@@ -189,16 +221,26 @@ def _load_image_white_bg(path: Path) -> np.ndarray:
     return raw[:, :, :3].copy()
 
 
-def _align_raw_to_canvas(raw_bgr: np.ndarray, ref_bgr: np.ndarray, static_mask_canvas: np.ndarray) -> tuple[np.ndarray, dict[str, Any]]:
+def _align_raw_to_canvas(
+    raw_bgr: np.ndarray,
+    ref_bgr: np.ndarray,
+    static_mask_canvas: np.ndarray,
+    ref_roi: dict[str, int] | None = None,
+    arm_sx: int | None = None,
+) -> tuple[np.ndarray, dict[str, Any]]:
     """生成画像 raw_bgr を 1024x1280 キャンバス座標系へ SIFT + ECC で高精度整列する。"""
     raw_gray = cv2.cvtColor(raw_bgr, cv2.COLOR_BGR2GRAY)
     ref_gray = cv2.cvtColor(ref_bgr, cv2.COLOR_BGR2GRAY)
 
     # 左腕側（生成で新規ポーズになっている側）を特徴点検出から除外し、胴体・顔・右腕に絞って安定化
-    rx, ry, rw, rh = UPPER_REF_ROI["x"], UPPER_REF_ROI["y"], UPPER_REF_ROI["w"], UPPER_REF_ROI["h"]
+    roi = ref_roi or UPPER_REF_ROI
+    rx, ry, rw, rh = roi["x"], roi["y"], roi["w"], roi["h"]
     ref_sift_mask = np.zeros((rh, rw), dtype=np.uint8)
-    # 右腕（画面左）以外の静止側 (x >= cut_x) に特徴点を絞る
-    cut_x_in_ref = max(0, int(round(rw * 0.42)))
+    # 右腕（画面左）以外の静止側に特徴点を絞る
+    if arm_sx is not None:
+        cut_x_in_ref = max(0, min(rw - 40, arm_sx - 8 - rx))
+    else:
+        cut_x_in_ref = max(0, int(round(rw * 0.42)))
     ref_sift_mask[:, cut_x_in_ref:] = 255
 
     detector = cv2.SIFT_create() if hasattr(cv2, "SIFT_create") else cv2.AKAZE_create()
@@ -245,7 +287,7 @@ def _align_raw_to_canvas(raw_bgr: np.ndarray, ref_bgr: np.ndarray, static_mask_c
     # 静的パーツ ROI マスク（静止部位のエッジ・内部に限定）
     static_sub = (static_mask_canvas[ry : ry + rh, rx : rx + rw] > 32).astype(np.uint8) * 255
     static_sub = cv2.dilate(static_sub, np.ones((7, 7), np.uint8))
-    static_sub[:, : max(0, int(round(rw * 0.435)))] = 0
+    static_sub[:, :cut_x_in_ref] = 0
 
     warp_delta = np.eye(2, 3, dtype=np.float32)
     criteria = (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 160, 1e-6)
@@ -283,10 +325,8 @@ def _remove_white_background(bgr: np.ndarray) -> np.ndarray:
         if work[sy, sx, 0] > 235 and work[sy, sx, 1] > 235 and work[sy, sx, 2] > 235:
             cv2.floodFill(work, mask, (sx, sy), (0, 0, 0), diff, diff, flags)
 
-    # 指と指の間の閉じられた純白領域（輝度 > 246 かつ低彩度）も軽く抜く
-    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
-    pure_white_hole = (hsv[:, :, 2] > 246) & (hsv[:, :, 1] < 12)
-    bg_mask = (mask[1:-1, 1:-1] > 0) | pure_white_hole
+    # 外周からのフラッドフィル領域のみを白背景として扱う（袖口カフスやロボット装甲の白いハイライト抜けを防ぐ）
+    bg_mask = mask[1:-1, 1:-1] > 0
 
     fg_u8 = (~bg_mask).astype(np.uint8) * 255
     # 1px 侵食して外縁アンチエイリアスの白ハローを抑える
@@ -326,10 +366,17 @@ def extract_wave_arm(demo_dir: Path, raw_image_path: Path | None = None) -> dict
     raw_bgr = _load_image_white_bg(src_raw_path)
 
     # 静的パーツキャンバス（arm_r と羽根を除くすべて）を合成し、マスクとして使う
+    manifest = json.loads(paths["manifest"].read_text(encoding="utf-8"))
+    head_nf = load_validated_rgba(v2_dir / "head_noface.png").bgra
+    ref_roi = _compute_upper_ref_rect(manifest, head_nf)
+    piv_arm_r = manifest.get("pivots", {}).get("armR", {"x": 454, "y": 412})
+    arm_sx = int(round(piv_arm_r["x"]))
+    arm_sy = int(round(piv_arm_r["y"]))
+
     static_canvas = _compose_upper_layers_without_wings(demo_dir, include_arm_r=False)
     static_alpha = static_canvas[:, :, 3]
 
-    m_raw_to_canvas, align_metrics = _align_raw_to_canvas(raw_bgr, ref_bgr, static_alpha)
+    m_raw_to_canvas, align_metrics = _align_raw_to_canvas(raw_bgr, ref_bgr, static_alpha, ref_roi=ref_roi, arm_sx=arm_sx)
 
     warped_bgr = cv2.warpAffine(
         raw_bgr,
@@ -342,11 +389,8 @@ def extract_wave_arm(demo_dir: Path, raw_image_path: Path | None = None) -> dict
     warped_bgra = _remove_white_background(warped_bgr)
 
     # 静的パーツ除外マスクを構築（肩ピボット＋元 arm_r の肩付け根範囲だけ保護して torso 裏へ綺麗に差し込む）
-    static_dil = cv2.dilate((static_alpha > 20).astype(np.uint8) * 255, np.ones((7, 7), np.uint8))
-    manifest = json.loads(paths["manifest"].read_text(encoding="utf-8"))
-    piv_arm_r = manifest.get("pivots", {}).get("armR", {"x": 454, "y": 412})
-    arm_sx = int(round(piv_arm_r["x"]))
-    arm_sy = int(round(piv_arm_r["y"]))
+    dil_k = 3 if manifest.get("isNonhuman") else 7
+    static_dil = cv2.dilate((static_alpha > 20).astype(np.uint8) * 255, np.ones((dil_k, dil_k), np.uint8))
     arm_r_orig_box = manifest["bodyParts"]["arm_r"]
     arm_r_orig = load_validated_rgba(body_dir / "arm_r.png").bgra
     arm_r_orig_full = np.zeros((CANVAS_H, CANVAS_W), dtype=np.uint8)
@@ -354,27 +398,28 @@ def extract_wave_arm(demo_dir: Path, raw_image_path: Path | None = None) -> dict
         arm_r_orig_box["y"] : arm_r_orig_box["y"] + arm_r_orig_box["h"],
         arm_r_orig_box["x"] : arm_r_orig_box["x"] + arm_r_orig_box["w"],
     ] = arm_r_orig[:, :, 3]
-    # 元 arm_r の肩周辺 (肩ピボット y + 50 まで) のみをわずかに膨張して保護し、襟の白・胴体脇のはみ出しを防ぐ
+    # 元 arm_r の肩周辺のみをわずかに膨張して保護し、襟の白・胴体脇のはみ出しを防ぐ
     shoulder_seed = (arm_r_orig_full > 20).astype(np.uint8) * 255
-    shoulder_seed[min(CANVAS_H, arm_sy + 50) :, :] = 0
+    shoulder_seed[min(CANVAS_H, arm_sy + (24 if manifest.get("isNonhuman") else 38)) :, :] = 0
     protect_shoulder = cv2.dilate(shoulder_seed, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
-    protect_shoulder[:, min(CANVAS_W, arm_sx + 8) :] = 0
+    protect_shoulder[:, min(CANVAS_W, arm_sx + 2) :] = 0
     protect_shoulder[: max(0, arm_sy - 14), :] = 0
 
     remove_mask = static_dil.copy()
     remove_mask[protect_shoulder > 0] = 0
-    # 肩付け根に混入しやすい白い丸襟・肩フリル画素（高明度・低彩度の白クリーム色）を確実に除去する
-    warped_hsv = cv2.cvtColor(warped_bgr, cv2.COLOR_BGR2HSV)
-    collar_cream = (
-        (warped_hsv[:, :, 2] > 195)
-        & (warped_hsv[:, :, 1] < 80)
-        & (np.arange(CANVAS_W)[None, :] >= max(0, arm_sx - 36))
-        & (np.arange(CANVAS_H)[:, None] <= min(CANVAS_H, arm_sy + 33))
-    )
-    remove_mask[collar_cream] = 255
-    remove_mask[:, min(CANVAS_W, arm_sx + 10) :] = 255
-    remove_mask[:120, :] = 255
-    remove_mask[min(CANVAS_H, arm_r_orig_box["y"] + arm_r_orig_box["h"] + 25) :, :] = 255
+    # 人間衣装では肩付け根に混入しやすい白い丸襟・肩フリル画素を除去する（ロボット装甲の銀ハイライトは残す）
+    if not manifest.get("isNonhuman"):
+        warped_hsv = cv2.cvtColor(warped_bgr, cv2.COLOR_BGR2HSV)
+        collar_cream = (
+            (warped_hsv[:, :, 2] > 185)
+            & (warped_hsv[:, :, 1] < 75)
+            & (np.arange(CANVAS_W)[None, :] >= max(0, arm_sx - 24))
+            & (np.arange(CANVAS_H)[:, None] <= min(CANVAS_H, arm_sy + 68))
+        )
+        remove_mask[collar_cream] = 255
+    remove_mask[:, min(CANVAS_W, arm_sx + 4) :] = 255
+    remove_mask[: max(40, min(120, ref_roi["y"])), :] = 255
+    remove_mask[min(CANVAS_H, arm_r_orig_box["y"] + arm_r_orig_box["h"] + 30) :, :] = 255
 
     remove_soft = cv2.GaussianBlur(remove_mask.astype(np.float32) / 255.0, (0, 0), sigmaX=1.2)
     arm_only = warped_bgra.copy()
@@ -407,7 +452,11 @@ def extract_wave_arm(demo_dir: Path, raw_image_path: Path | None = None) -> dict
 
     # デバッグ画像作成: 左=抽出単体（肩赤点）, 右=胴体＋羽根＋頭との合成確認
     bx_al = manifest["bodyParts"]["arm_l"]
-    roi_x1, roi_y1, roi_x2, roi_y2 = 120, 140, 760, 780
+    if manifest.get("isNonhuman"):
+        roi_x1, roi_y1 = ref_roi["x"], ref_roi["y"]
+        roi_x2, roi_y2 = ref_roi["x"] + ref_roi["w"], ref_roi["y"] + ref_roi["h"]
+    else:
+        roi_x1, roi_y1, roi_x2, roi_y2 = 120, 140, 760, 780
     dw, dh = 420, 420
     panel_solo_bgra = np.zeros((CANVAS_H, CANVAS_W, 4), dtype=np.uint8)
     _paste_bgra(panel_solo_bgra, trimmed, arm_box["x"], arm_box["y"], 1.0)

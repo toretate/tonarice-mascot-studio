@@ -179,12 +179,15 @@ def build_v2_assets(
     fullbody_seethrough_json: Path,
     *,
     auto_geometry: bool = False,
+    skip_lite: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """原画固定ベース＋全 5 表情プリセット See-Through パーツセットを構築・保存する。"""
     lite_manifest_path = demo_dir / "lite_manifest.json"
     seethrough_summary_path = demo_dir / "seethrough_face_summary.json"
     seethrough_raw_dir = demo_dir / "seethrough_face_raw"
     presets_index_path = demo_dir / "presets" / "presets_index.json"
+    lite_dir = demo_dir / "lite_parts"
+    has_lite = (not skip_lite) and (lite_dir / "eyes_closed.png").is_file() and lite_manifest_path.is_file()
 
     loaded_orig = load_validated_rgba(orig_image)
     src_norm, norm_meta = _normalize_crop_and_canvas(
@@ -203,20 +206,6 @@ def build_v2_assets(
             full_layers_map[ly.name] = rendered
         geom = infer_rig_geometry_from_seethrough(full_layers_map)
 
-    face_rect = geom["faceRect"] if geom is not None else FACE_RECT
-    neck_pivot = geom["neckPivot"] if geom is not None else NECK_PIVOT
-    neck_split_y = int(geom["neckSplitY"]) if geom is not None else NECK_SPLIT_Y
-    pivots = geom["pivots"] if geom is not None else BODY_PIVOTS
-    arm_bones = geom["armBones"] if geom is not None else ARM_BONE_DEFS
-    mouth_roi = geom["mouthRoi"] if geom is not None else None
-    face_card_crop = geom["faceCardCrop"] if geom is not None else {"x1": 372, "y1": 155, "x2": 672, "y2": 455}
-
-    norm_scale = float(norm_meta["scale"])
-    m_orig_to_norm = np.array(
-        [[norm_scale, 0.0, float(norm_meta["padX"])], [0.0, norm_scale, float(norm_meta["padY"])], [0.0, 0.0, 1.0]],
-        dtype=np.float64,
-    )
-
     # presets_index.json があれば全 5 表情を読み込み、なければ neutral のみ構成
     if presets_index_path.is_file():
         presets_index = json.loads(presets_index_path.read_text(encoding="utf-8"))
@@ -233,111 +222,151 @@ def build_v2_assets(
             }
         }
 
-    neutral_layers = _warp_seethrough_layers(presets_index["neutral"], m_orig_to_norm, nw, nh)
+    is_crt_mode = presets_index.get("mode") == "crt_emissive"
+    if is_crt_mode and isinstance(presets_index.get("geometry"), dict):
+        geom = presets_index["geometry"]
 
-    # 1. 共通固定ベース: neutral See-Through の face を Lab 肌色補正＋前髪影補完
-    st_face = neutral_layers["face"].copy()
-    front_hair_raw = neutral_layers["front hair"]
-    front_hair_alpha = front_hair_raw[:, :, 3].astype(np.float32) / 255.0
+    face_rect = geom["faceRect"] if geom is not None else FACE_RECT
+    neck_pivot = geom["neckPivot"] if geom is not None else NECK_PIVOT
+    neck_split_y = int(geom["neckSplitY"]) if geom is not None else NECK_SPLIT_Y
+    pivots = geom["pivots"] if geom is not None else BODY_PIVOTS
+    arm_bones = geom["armBones"] if geom is not None else ARM_BONE_DEFS
+    mouth_roi = geom["mouthRoi"] if geom is not None else None
+    face_card_crop = geom["faceCardCrop"] if geom is not None else {"x1": 372, "y1": 155, "x2": 672, "y2": 455}
 
-    fx, fy, fw, fh = face_rect["x"], face_rect["y"], face_rect["width"], face_rect["height"]
-    src_lab = cv2.cvtColor(src_norm[:, :, :3], cv2.COLOR_BGR2LAB).astype(np.float32)
-    st_lab = cv2.cvtColor(st_face[:, :, :3], cv2.COLOR_BGR2LAB).astype(np.float32)
-    skin_sample = np.zeros((nh, nw), dtype=bool)
-    skin_sample[fy : min(nh, neck_split_y), fx : fx + fw] = True
-    skin_sample &= (src_norm[:, :, 3] > 200) & (st_face[:, :, 3] > 200) & (front_hair_alpha < 0.08)
-    skin_sample &= (src_lab[:, :, 0] > 210.0) & (st_lab[:, :, 0] > 195.0)
-    if np.any(skin_sample):
-        lab_shift = np.median(src_lab[skin_sample] - st_lab[skin_sample], axis=0).astype(np.float32)
-        shifted_lab = np.clip(st_lab + lab_shift[None, None, :], 0, 255).astype(np.uint8)
-        st_face[:, :, :3] = cv2.cvtColor(shifted_lab, cv2.COLOR_LAB2BGR)
-
-    gate = np.zeros((nh, nw), dtype=np.float32)
-    gx1, gx2 = max(0, fx + 10), min(nw, fx + fw - 10)
-    gy1, gy2 = max(0, fy - int(round(fh * 0.34))), min(nh, neck_split_y, fy + fh - 6)
-    gate[fy:gy2, gx1:gx2] = 1.0
-    if gy1 < fy:
-        gate[gy1:fy, gx1:gx2] = np.clip(front_hair_alpha[gy1:fy, gx1:gx2] * 1.45, 0.0, 1.0)
-    gate = cv2.GaussianBlur(gate, (0, 0), sigmaX=5.0)
-
-    st_alpha = (st_face[:, :, 3].astype(np.float32) / 255.0) * gate
-    blend = st_alpha[:, :, None]
-    full_noface = src_norm.copy()
-    full_noface[:, :, :3] = np.clip(
-        src_norm[:, :, :3].astype(np.float32) * (1.0 - blend) + st_face[:, :, :3].astype(np.float32) * blend,
-        0,
-        255,
-    ).astype(np.uint8)
-    full_noface[:, :, 3] = np.maximum(
-        src_norm[:, :, 3],
-        np.clip(st_face[:, :, 3].astype(np.float32) * gate, 0, 255).astype(np.uint8),
+    norm_scale = float(norm_meta["scale"])
+    m_orig_to_norm = np.array(
+        [[norm_scale, 0.0, float(norm_meta["padX"])], [0.0, norm_scale, float(norm_meta["padY"])], [0.0, 0.0, 1.0]],
+        dtype=np.float64,
     )
-    full_noface = _inpaint_under_front_hair(full_noface, front_hair_alpha, face_rect, neck_split_y)
 
-    # 頭部と体部（背中の羽根上端は 100% body に残し、首かしげで動かないようにする）
-    yy_grid, xx_grid = np.ogrid[:nh, :nw]
-    if geom is not None:
-        ts = geom["topwearSplit"]
-        hw_lx, hw_rx, hw_y = float(ts["head_wing_left_x"]), float(ts["head_wing_right_x"]), float(ts["head_wing_y"])
-        wing_zone = ((yy_grid >= hw_y) & ((xx_grid < hw_lx - 35.0) | (xx_grid > hw_rx + 35.0))) | (
-            (yy_grid >= hw_y + 45.0) & ((xx_grid < hw_lx + 15.0) | (xx_grid > hw_rx - 15.0))
-        )
+    if is_crt_mode:
+        cf = presets_index["commonFiles"]
+        head_noface = load_validated_rgba(Path(cf["head_noface"])).bgra
+        front_hair = load_validated_rgba(Path(cf["front_hair"])).bgra
+        nose_trim = load_validated_rgba(Path(cf["nose"]["path"])).bgra
+        nose_box = cf["nose"]["box"]
+        mouth_closed_trim = load_validated_rgba(Path(cf["mouth_closed"]["path"])).bgra
+        mouth_closed_box = cf["mouth_closed"]["box"]
+        ec_r_trim = load_validated_rgba(Path(cf["eyes_closed_r"]["path"])).bgra
+        ec_r_box = cf["eyes_closed_r"]["box"]
+        ec_l_trim = load_validated_rgba(Path(cf["eyes_closed_l"]["path"])).bgra
+        ec_l_box = cf["eyes_closed_l"]["box"]
+        body_bgra = np.zeros_like(src_norm)
+        split_row = max(0, min(nh, neck_split_y - 6))
+        body_bgra[split_row:, :] = src_norm[split_row:, :]
+        neutral_layers = {}
     else:
-        wing_zone = ((yy_grid >= 245) & ((xx_grid < 350) | (xx_grid > 700))) | (
-            (yy_grid >= 295) & ((xx_grid < 402) | (xx_grid > 648))
+        neutral_layers = _warp_seethrough_layers(presets_index["neutral"], m_orig_to_norm, nw, nh)
+
+        # 1. 共通固定ベース: neutral See-Through の face を Lab 肌色補正＋前髪影補完
+        st_face = neutral_layers["face"].copy()
+        front_hair_raw = neutral_layers["front hair"]
+        front_hair_alpha = front_hair_raw[:, :, 3].astype(np.float32) / 255.0
+
+        fx, fy, fw, fh = face_rect["x"], face_rect["y"], face_rect["width"], face_rect["height"]
+        src_lab = cv2.cvtColor(src_norm[:, :, :3], cv2.COLOR_BGR2LAB).astype(np.float32)
+        st_lab = cv2.cvtColor(st_face[:, :, :3], cv2.COLOR_BGR2LAB).astype(np.float32)
+        skin_sample = np.zeros((nh, nw), dtype=bool)
+        skin_sample[fy : min(nh, neck_split_y), fx : fx + fw] = True
+        skin_sample &= (src_norm[:, :, 3] > 200) & (st_face[:, :, 3] > 200) & (front_hair_alpha < 0.08)
+        skin_sample &= (src_lab[:, :, 0] > 210.0) & (st_lab[:, :, 0] > 195.0)
+        if np.any(skin_sample):
+            lab_shift = np.median(src_lab[skin_sample] - st_lab[skin_sample], axis=0).astype(np.float32)
+            shifted_lab = np.clip(st_lab + lab_shift[None, None, :], 0, 255).astype(np.uint8)
+            st_face[:, :, :3] = cv2.cvtColor(shifted_lab, cv2.COLOR_LAB2BGR)
+
+        gate = np.zeros((nh, nw), dtype=np.float32)
+        gx1, gx2 = max(0, fx + 10), min(nw, fx + fw - 10)
+        gy1, gy2 = max(0, fy - int(round(fh * 0.34))), min(nh, neck_split_y, fy + fh - 6)
+        gate[fy:gy2, gx1:gx2] = 1.0
+        if gy1 < fy:
+            gate[gy1:fy, gx1:gx2] = np.clip(front_hair_alpha[gy1:fy, gx1:gx2] * 1.45, 0.0, 1.0)
+        gate = cv2.GaussianBlur(gate, (0, 0), sigmaX=5.0)
+
+        st_alpha = (st_face[:, :, 3].astype(np.float32) / 255.0) * gate
+        blend = st_alpha[:, :, None]
+        full_noface = src_norm.copy()
+        full_noface[:, :, :3] = np.clip(
+            src_norm[:, :, :3].astype(np.float32) * (1.0 - blend) + st_face[:, :, :3].astype(np.float32) * blend,
+            0,
+            255,
+        ).astype(np.uint8)
+        full_noface[:, :, 3] = np.maximum(
+            src_norm[:, :, 3],
+            np.clip(st_face[:, :, 3].astype(np.float32) * gate, 0, 255).astype(np.uint8),
         )
-    head_keep = (yy_grid < neck_split_y + 8) & (~wing_zone)
+        full_noface = _inpaint_under_front_hair(full_noface, front_hair_alpha, face_rect, neck_split_y)
 
-    head_noface = np.zeros_like(full_noface)
-    head_noface[head_keep] = full_noface[head_keep]
-    body_bgra = np.zeros_like(src_norm)
-    body_keep = (yy_grid >= neck_split_y - 4) | wing_zone
-    body_bgra[body_keep] = src_norm[body_keep]
+        # 頭部と体部（背中の羽根上端は 100% body に残し、首かしげで動かないようにする）
+        yy_grid, xx_grid = np.ogrid[:nh, :nw]
+        if geom is not None and geom.get("topwearSplit") is not None:
+            ts = geom["topwearSplit"]
+            hw_lx, hw_rx, hw_y = float(ts["head_wing_left_x"]), float(ts["head_wing_right_x"]), float(ts["head_wing_y"])
+            wing_zone = ((yy_grid >= hw_y) & ((xx_grid < hw_lx - 35.0) | (xx_grid > hw_rx + 35.0))) | (
+                (yy_grid >= hw_y + 45.0) & ((xx_grid < hw_lx + 15.0) | (xx_grid > hw_rx - 15.0))
+            )
+        else:
+            wing_zone = ((yy_grid >= 245) & ((xx_grid < 350) | (xx_grid > 700))) | (
+                (yy_grid >= 295) & ((xx_grid < 402) | (xx_grid > 648))
+            )
+        head_keep = (yy_grid < neck_split_y + 8) & (~wing_zone)
 
-    # 前髪: 眉・まつ毛周辺以外は原画 RGB を 70% 引き戻し
-    feat_union = np.zeros((nh, nw), dtype=np.uint8)
-    for pk in ("eyebrow-l", "eyebrow-r", "eyelash-l", "eyelash-r"):
-        if pk in neutral_layers:
-            feat_union = np.maximum(feat_union, neutral_layers[pk][:, :, 3])
-    feat_soft = cv2.GaussianBlur(
-        cv2.dilate((feat_union > 20).astype(np.uint8) * 255, np.ones((7, 7), np.uint8)).astype(np.float32) / 255.0,
-        (0, 0),
-        sigmaX=1.6,
-    )
-    orig_match = np.clip((src_norm[:, :, 3].astype(np.float32) / 255.0) * (1.0 - feat_soft), 0.0, 1.0)[:, :, None]
-    front_hair = front_hair_raw.copy()
-    front_hair[:, :, :3] = np.clip(
-        front_hair_raw[:, :, :3].astype(np.float32) * (1.0 - orig_match * 0.70)
-        + src_norm[:, :, :3].astype(np.float32) * (orig_match * 0.70),
-        0,
-        255,
-    ).astype(np.uint8)
+        head_noface = np.zeros_like(full_noface)
+        head_noface[head_keep] = full_noface[head_keep]
+        body_bgra = np.zeros_like(src_norm)
+        body_keep = (yy_grid >= neck_split_y - 4) | wing_zone
+        body_bgra[body_keep] = src_norm[body_keep]
 
-    nose_trim, nose_box = _trim_layer(neutral_layers["nose"], pad=2)
-    mouth_closed_trim, mouth_closed_box = _extract_closed_mouth_line(src_norm, mouth_roi=mouth_roi)
+        # 前髪: 眉・まつ毛周辺以外は原画 RGB を 70% 引き戻し
+        feat_union = np.zeros((nh, nw), dtype=np.uint8)
+        for pk in ("eyebrow-l", "eyebrow-r", "eyelash-l", "eyelash-r"):
+            if pk in neutral_layers:
+                feat_union = np.maximum(feat_union, neutral_layers[pk][:, :, 3])
+        feat_soft = cv2.GaussianBlur(
+            cv2.dilate((feat_union > 20).astype(np.uint8) * 255, np.ones((7, 7), np.uint8)).astype(np.float32) / 255.0,
+            (0, 0),
+            sigmaX=1.6,
+        )
+        orig_match = np.clip((src_norm[:, :, 3].astype(np.float32) / 255.0) * (1.0 - feat_soft), 0.0, 1.0)[:, :, None]
+        front_hair = front_hair_raw.copy()
+        front_hair[:, :, :3] = np.clip(
+            front_hair_raw[:, :, :3].astype(np.float32) * (1.0 - orig_match * 0.70)
+            + src_norm[:, :, :3].astype(np.float32) * (orig_match * 0.70),
+            0,
+            255,
+        ).astype(np.uint8)
 
-    # 中コマ由来の自然閉じ目（左右分離）＋ Lite モード 4 枚パーツ
-    lite_dir = demo_dir / "lite_parts"
-    lite_eyes_closed_1536 = load_validated_rgba(lite_dir / "eyes_closed.png").bgra
-    lite_eyes_closed_1024 = cv2.resize(lite_eyes_closed_1536, (nw, nh), interpolation=cv2.INTER_AREA)
+        nose_trim, nose_box = _trim_layer(neutral_layers["nose"], pad=2)
+        mouth_closed_trim, mouth_closed_box = _extract_closed_mouth_line(src_norm, mouth_roi=mouth_roi)
 
-    split_x = int(neck_pivot["x"])
-    ec_r_full = lite_eyes_closed_1024.copy()
-    ec_r_full[:, split_x:] = 0
-    ec_l_full = lite_eyes_closed_1024.copy()
-    ec_l_full[:, :split_x] = 0
-    ec_r_trim, ec_r_box = _trim_layer(ec_r_full, pad=1)
-    ec_l_trim, ec_l_box = _trim_layer(ec_l_full, pad=1)
+        split_x = int(neck_pivot["x"])
+        if (lite_dir / "eyes_closed.png").is_file():
+            lite_eyes_closed_1536 = load_validated_rgba(lite_dir / "eyes_closed.png").bgra
+            lite_eyes_closed_1024 = cv2.resize(lite_eyes_closed_1536, (nw, nh), interpolation=cv2.INTER_AREA)
+            ec_r_full = lite_eyes_closed_1024.copy()
+            ec_r_full[:, split_x:] = 0
+            ec_l_full = lite_eyes_closed_1024.copy()
+            ec_l_full[:, :split_x] = 0
+            ec_r_trim, ec_r_box = _trim_layer(ec_r_full, pad=1)
+            ec_l_trim, ec_l_box = _trim_layer(ec_l_full, pad=1)
+        elif (demo_dir / "presets" / "eyes_closed_r.png").is_file() and (demo_dir / "presets" / "eyes_closed_l.png").is_file():
+            ec_r_trim, ec_r_box = _trim_layer(load_validated_rgba(demo_dir / "presets" / "eyes_closed_r.png").bgra, pad=1)
+            ec_l_trim, ec_l_box = _trim_layer(load_validated_rgba(demo_dir / "presets" / "eyes_closed_l.png").bgra, pad=1)
+        else:
+            ec_r_trim, ec_r_box = _trim_layer(neutral_layers["eyelash-r"], pad=1)
+            ec_l_trim, ec_l_box = _trim_layer(neutral_layers["eyelash-l"], pad=1)
 
     lite_assets: dict[str, np.ndarray] = {}
     lite_boxes: dict[str, dict[str, int]] = {}
-    for lkey in ("eyes_half", "eyes_closed", "mouth_small", "mouth_wide"):
-        orig_l = load_validated_rgba(lite_dir / f"{lkey}.png").bgra
-        norm_l = cv2.resize(orig_l, (nw, nh), interpolation=cv2.INTER_AREA)
-        norm_l[norm_l[:, :, 3] == 0] = 0
-        tr, bx = _trim_layer(norm_l, pad=2)
-        lite_assets[f"lite_{lkey}"] = tr
-        lite_boxes[f"lite_{lkey}"] = bx
+    if has_lite:
+        for lkey in ("eyes_half", "eyes_closed", "mouth_small", "mouth_wide"):
+            orig_l = load_validated_rgba(lite_dir / f"{lkey}.png").bgra
+            norm_l = cv2.resize(orig_l, (nw, nh), interpolation=cv2.INTER_AREA)
+            norm_l[norm_l[:, :, 3] == 0] = 0
+            tr, bx = _trim_layer(norm_l, pad=2)
+            lite_assets[f"lite_{lkey}"] = tr
+            lite_boxes[f"lite_{lkey}"] = bx
 
     common_assets: dict[str, np.ndarray] = {
         "src_norm": src_norm,
@@ -358,7 +387,7 @@ def build_v2_assets(
         **lite_boxes,
     }
 
-    # 全身 See-Through から体パーツ 10 種を分離し、head_noface から純後ろ髪を除外して二重表示を防ぐ
+    # 全身 See-Through から体パーツを分離し、head_noface から純後ろ髪を除外して二重表示を防ぐ
     v2_dir = demo_dir / "v2_assets"
     v2_dir.mkdir(parents=True, exist_ok=True)
     body_parts, body_boxes, cleaned_head = build_body_rig_assets(
@@ -369,7 +398,7 @@ def build_v2_assets(
     )
     common_assets["head_noface"] = cleaned_head
 
-    # 2. 表情プリセット毎の See-Through 9 パーツ構築
+    # 2. 表情プリセット毎の 9 パーツ構築
     preset_assets: dict[str, dict[str, np.ndarray]] = {}
     preset_boxes: dict[str, dict[str, dict[str, int]]] = {}
     preset_align_metrics: dict[str, Any] = {}
@@ -377,36 +406,48 @@ def build_v2_assets(
     for k, arr in common_assets.items():
         save_png_atomic(v2_dir / f"{k}.png", arr)
 
-    available_presets = [p for p in PRESET_NAMES if p in presets_index]
+    presets_source = presets_index["presets"] if is_crt_mode else presets_index
+    available_presets = [p for p in PRESET_NAMES if p in presets_source]
     for pname in available_presets:
-        layers_map = neutral_layers if pname == "neutral" else _warp_seethrough_layers(presets_index[pname], m_orig_to_norm, nw, nh)
         p_imgs: dict[str, np.ndarray] = {}
         p_bxs: dict[str, dict[str, int]] = {}
         p_dir = v2_dir / "presets" / pname
         p_dir.mkdir(parents=True, exist_ok=True)
 
-        for pkey in PRESET_PART_KEYS:
-            if pkey == "mouth_open":
-                raw_arr = layers_map.get("mouth")
-                if raw_arr is not None and np.any(raw_arr[:, :, 3] > 20):
-                    tr, bx = _prepare_mouth_open(raw_arr)
+        if is_crt_mode:
+            entry_p = presets_source[pname]
+            for pkey in PRESET_PART_KEYS:
+                part_meta = entry_p["parts"][pkey]
+                tr = load_validated_rgba(Path(part_meta["path"])).bgra
+                bx = part_meta["box"]
+                p_imgs[pkey] = tr
+                p_bxs[pkey] = bx
+                save_png_atomic(p_dir / f"{pkey}.png", tr)
+            preset_align_metrics[pname] = entry_p.get("alignMetrics", {})
+        else:
+            layers_map = neutral_layers if pname == "neutral" else _warp_seethrough_layers(presets_source[pname], m_orig_to_norm, nw, nh)
+            for pkey in PRESET_PART_KEYS:
+                if pkey == "mouth_open":
+                    raw_arr = layers_map.get("mouth")
+                    if raw_arr is not None and np.any(raw_arr[:, :, 3] > 20):
+                        tr, bx = _prepare_mouth_open(raw_arr)
+                    else:
+                        tr = preset_assets["neutral"]["mouth_open"]
+                        bx = preset_boxes["neutral"]["mouth_open"]
                 else:
-                    tr = preset_assets["neutral"]["mouth_open"]
-                    bx = preset_boxes["neutral"]["mouth_open"]
-            else:
-                raw_arr = layers_map.get(pkey)
-                if raw_arr is not None and np.any(raw_arr[:, :, 3] > 20):
-                    tr, bx = _trim_layer(raw_arr, pad=2)
-                else:
-                    tr = preset_assets["neutral"][pkey]
-                    bx = preset_boxes["neutral"][pkey]
-            p_imgs[pkey] = tr
-            p_bxs[pkey] = bx
-            save_png_atomic(p_dir / f"{pkey}.png", tr)
+                    raw_arr = layers_map.get(pkey)
+                    if raw_arr is not None and np.any(raw_arr[:, :, 3] > 20):
+                        tr, bx = _trim_layer(raw_arr, pad=2)
+                    else:
+                        tr = preset_assets["neutral"][pkey]
+                        bx = preset_boxes["neutral"][pkey]
+                p_imgs[pkey] = tr
+                p_bxs[pkey] = bx
+                save_png_atomic(p_dir / f"{pkey}.png", tr)
+            preset_align_metrics[pname] = presets_source[pname].get("alignMetrics", {})
 
         preset_assets[pname] = p_imgs
         preset_boxes[pname] = p_bxs
-        preset_align_metrics[pname] = presets_index[pname].get("alignMetrics", {})
 
     assets_bundle: dict[str, Any] = {
         "common": common_assets,
@@ -415,6 +456,8 @@ def build_v2_assets(
     }
     manifest: dict[str, Any] = {
         "canvas": {"width": nw, "height": nh},
+        "hasLite": has_lite,
+        "isNonhuman": bool(presets_index.get("isNonhuman") or (geom and geom.get("isNonhuman"))),
         "faceRect": face_rect,
         "faceCardCrop": face_card_crop,
         "neckPivot": neck_pivot,
@@ -452,8 +495,9 @@ def _draw_morphed_eye_v2(
 
     op = float(np.clip(eye_open, 0.0, 1.0))
     sm = float(np.clip(eye_smile, 0.0, 1.0))
+    has_lash = el_box["w"] > 6 and el_box["h"] > 6
     close_y = ew_box["y"] + ew_box["h"] * 0.72
-    nat_closed_mix = float(np.clip((0.28 - op) / 0.20, 0.0, 1.0)) * (1.0 - sm)
+    nat_closed_mix = float(np.clip((0.28 - op) / 0.20, 0.0, 1.0)) * ((1.0 - sm) if has_lash else 1.0)
 
     if op > 0.03:
         new_h = max(1, int(round(ew_box["h"] * op)))
@@ -478,7 +522,7 @@ def _draw_morphed_eye_v2(
         ir_canvas[:, :, 3] = np.clip(ir_canvas[:, :, 3].astype(np.float32) * soft_mask * (1.0 - nat_closed_mix), 0, 255).astype(np.uint8)
         _paste_bgra(head_canvas, ir_canvas, 0, 0, opacity=1.0)
 
-    lash_op = 1.0 - nat_closed_mix
+    lash_op = (1.0 - nat_closed_mix) if has_lash else 0.0
     if lash_op > 0.02:
         lw, lh = el_box["w"], el_box["h"]
         slices = max(14, lw // 2)
@@ -733,7 +777,11 @@ def build_v2_contact_sheet_and_webp(demo_dir: Path, assets: dict[str, Any], mani
             ("SURPRISED: BLINK 0.45", {"expression": "surprised", "eyeOpenL": 0.45, "eyeOpenR": 0.45, "mouthOpen": 0.82}),
             ("SURPRISED: GAZE UP", {"expression": "surprised", "gazeY": -0.9, "mouthOpen": 0.90}),
             ("RICH NO-FACE BASE", {"nofaceOnly": True}),
-            ("LITE: HALF+WIDE", {"mode": "lite", "liteEye": "half", "liteMouth": "wide"}),
+            (
+                ("LITE: HALF+WIDE", {"mode": "lite", "liteEye": "half", "liteMouth": "wide"})
+                if manifest.get("hasLite", True)
+                else ("NEUTRAL: WINK R", {"expression": "neutral", "eyeOpenL": 0.0, "eyeOpenR": 1.0, "mouthOpen": 0.45})
+            ),
         ],
     ]
 
@@ -1649,8 +1697,9 @@ function drawMorphedEyeV2(targetCtx, expr, side, eyeOpen, eyeSmile, gazeX, gazeY
 
   const op = Math.max(0, Math.min(1, eyeOpen));
   const sm = Math.max(0, Math.min(1, eyeSmile));
+  const hasLash = elBox.w > 6 && elBox.h > 6;
   const closeY = ewBox.y + ewBox.h * 0.72;
-  const natClosedMix = Math.max(0, Math.min(1, (0.28 - op) / 0.20)) * (1 - sm);
+  const natClosedMix = Math.max(0, Math.min(1, (0.28 - op) / 0.20)) * (hasLash ? (1 - sm) : 1);
 
   if (op > 0.03) {{
     const newH = Math.max(1, ewBox.h * op);
@@ -1669,7 +1718,7 @@ function drawMorphedEyeV2(targetCtx, expr, side, eyeOpen, eyeSmile, gazeX, gazeY
     targetCtx.restore();
   }}
 
-  const lashOp = 1 - natClosedMix;
+  const lashOp = hasLash ? (1 - natClosedMix) : 0;
   if (lashOp > 0.02) {{
     const slices = 16;
     const newLh = Math.max(3, elBox.h * (0.56 + 0.44 * op));
@@ -2158,6 +2207,12 @@ for (const [k, src] of Object.entries(RIG_DATA.images)) {{
   im.src = src;
   IMGS[k] = im;
 }}
+if (!M.hasLite) {{
+  const tabLite = document.getElementById("tabLite");
+  if (tabLite) tabLite.style.display = "none";
+  const tabsWrap = document.querySelector(".mode-tabs");
+  if (tabsWrap) tabsWrap.style.gridTemplateColumns = "1fr";
+}}
 updateRigBadge();
 requestAnimationFrame(tick);
 </script>
@@ -2178,6 +2233,7 @@ def main() -> None:
         help="全身 See-Through layers.json パス",
     )
     parser.add_argument("--auto-geometry", action="store_true", help="全身 See-Through レイヤーから顔枠・ピボット・ボーンを自動推定する")
+    parser.add_argument("--skip-lite", action="store_true", help="Lite モード用 4 枚差分をスキップして Rich v2 のみビルドする")
     args = parser.parse_args()
 
     assets, manifest = build_v2_assets(
@@ -2185,6 +2241,7 @@ def main() -> None:
         args.orig_image,
         args.fullbody_seethrough_json,
         auto_geometry=bool(args.auto_geometry),
+        skip_lite=bool(args.skip_lite),
     )
     build_v2_contact_sheet_and_webp(args.demo_dir, assets, manifest)
     build_fullbody_contact_sheet_and_webp(args.demo_dir, assets, manifest)
