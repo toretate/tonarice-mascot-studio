@@ -45,6 +45,48 @@ test('renderEmotionPreview 赤面を目と口の背面に描画し旧リグも�
     assert.deepEqual(draws, [0, 2, 3]);
 });
 
+test('StageRenderer プレビューのドラッグは表示位置だけを移動する', (t) => {
+    const listeners = {};
+    const canvas = {
+        width: 800, height: 600,
+        getContext: () => ({}),
+        getBoundingClientRect: () => ({ left: 0, top: 0, width: 400, height: 300 }),
+        addEventListener: (name, callback) => { listeners[name] = callback; },
+        setPointerCapture() {},
+    };
+    globalThis.document = { createElement: () => ({ getContext: () => ({}) }) };
+    t.after(() => { delete globalThis.document; });
+    const manager = createEditorState();
+    manager.state.step = 4;
+    manager.state.manifest = { regions: {} };
+    const renderer = new StageRenderer(canvas, manager, () => assert.fail('リグが変更されました'));
+    renderer.lastViewMetrics = { mode: 'rig', ox: 0, oy: 0, scale: 1 };
+    listeners.pointerdown({ pointerId: 1, button: 0, clientX: 20, clientY: 30 });
+    listeners.pointermove({ pointerId: 1, clientX: 120, clientY: 105 });
+    assert.ok(Math.abs(renderer.panX - 0.25) < 1e-9);
+    assert.ok(Math.abs(renderer.panY - 0.25) < 1e-9);
+    listeners.pointercancel({ pointerId: 1 });
+    assert.equal(renderer.dragSession, null);
+    assert.equal(manager.state.dirty, false);
+    renderer.resetPan();
+    assert.equal(renderer.panX, 0);
+    assert.equal(renderer.panY, 0);
+    renderer.lastViewMetrics = { mode: 'rig', ox: 0, oy: 0, scale: 1, lw: 800, lh: 600 };
+    let prevented = false;
+    const wheel = { clientX: 120, clientY: 105, deltaY: -120, deltaMode: 0, preventDefault: () => { prevented = true; } };
+    listeners.wheel(wheel);
+    assert.equal(manager.state.zoomPreset, 1);
+    assert.equal(prevented, false);
+    listeners.wheel({ ...wheel, ctrlKey: true });
+    assert.ok(manager.state.zoomPreset > 1);
+    assert.equal(prevented, true);
+    const { ox, oy, scale } = renderer.lastViewMetrics;
+    assert.ok(Math.abs((240 - ox) / scale - 240) < 1e-9);
+    assert.ok(Math.abs((210 - oy) / scale - 210) < 1e-9);
+    listeners.wheel({ ...wheel, ctrlKey: true, deltaY: 120 });
+    assert.ok(Math.abs(manager.state.zoomPreset - 1) < 1e-9);
+});
+
 test('EMOTION_PRESETS の28件のID・日本語ラベル・分類が仕様書と一致する', () => {
     const specUrl = new URL('../../docs/specs/マスコット表情仕様書.md', import.meta.url);
     const section = fs.readFileSync(specUrl, 'utf8').split('### 1.1')[1].split('### 1.2')[0];

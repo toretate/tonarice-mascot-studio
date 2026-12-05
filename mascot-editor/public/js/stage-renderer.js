@@ -11,6 +11,7 @@ export class StageRenderer {
         this.startTime = performance.now();
         this.dragSession = null;
         this.lastViewMetrics = null;
+        this.resetPan();
 
         this.offscreenCanvas = document.createElement('canvas');
         this.offscreenCanvas.width = 1024;
@@ -18,6 +19,11 @@ export class StageRenderer {
         this.offscreenCtx = this.offscreenCanvas.getContext('2d');
 
         this.#bindPointerEvents();
+    }
+
+    resetPan() {
+        this.panX = 0;
+        this.panY = 0;
     }
 
     start() {
@@ -230,11 +236,9 @@ export class StageRenderer {
         // 表示倍率とフォーカスの計算（220% は faceRect 中心にフォーカス）
         const baseScale = Math.min((cw * 0.9) / lw, (ch * 0.92) / lh);
         const scale = baseScale * state.zoomPreset;
-        const face = normalizeFaceRect(manifest.faceRect);
-        const focusX = state.zoomPreset >= 1.8 && face ? face.x + face.width / 2 : lw / 2;
-        const focusY = state.zoomPreset >= 1.8 && face ? face.y + face.height / 2 : lh / 2;
-        const ox = cw / 2 - focusX * scale;
-        const oy = ch / 2 - focusY * scale;
+        const { x: focusX, y: focusY } = this.#zoomFocus(manifest, state.zoomPreset, lw, lh);
+        const ox = cw / 2 - focusX * scale + this.panX * cw;
+        const oy = ch / 2 - focusY * scale + this.panY * ch;
         this.lastViewMetrics = { mode: 'rig', ox, oy, scale, lw, lh };
 
         // 2D メッシュ帯状スライス描画（呼吸＋揺れ＋ホップ）
@@ -326,7 +330,41 @@ export class StageRenderer {
         };
     }
 
+    #zoomFocus(manifest, zoom, width, height) {
+        const face = normalizeFaceRect(manifest.faceRect);
+        if (zoom >= 1.8 && face) {
+            return { x: face.x + face.width / 2, y: face.y + face.height / 2 };
+        }
+        return { x: width / 2, y: height / 2 };
+    }
+
+    #zoomWithWheel(event) {
+        const view = this.lastViewMetrics;
+        const { state } = this.stateManager;
+        if (!event.ctrlKey || view?.mode !== 'rig' || !state.manifest || this.dragSession) return;
+        event.preventDefault();
+        const previous = state.zoomPreset;
+        // 行単位やページ単位のホイール入力もピクセル相当にそろえる。
+        const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? 300 : 1;
+        const delta = Math.max(-120, Math.min(120, event.deltaY * unit));
+        const zoom = Math.max(0.35, Math.min(4, previous * Math.exp(-delta * 0.002)));
+        if (zoom === previous) return;
+
+        const { cx, cy } = this.#clientToCanvas(event);
+        const { width, height } = this.canvas;
+        const scale = view.scale * zoom / previous;
+        const focus = this.#zoomFocus(state.manifest, zoom, view.lw, view.lh);
+        const ox = cx - (cx - view.ox) * scale / view.scale;
+        const oy = cy - (cy - view.oy) * scale / view.scale;
+        this.panX = (ox - width / 2 + focus.x * scale) / width;
+        this.panY = (oy - height / 2 + focus.y * scale) / height;
+        this.lastViewMetrics = { ...view, ox, oy, scale };
+        state.zoomPreset = zoom;
+        this.stateManager.notify('zoom');
+    }
+
     #bindPointerEvents() {
+        this.canvas.addEventListener('wheel', (event) => this.#zoomWithWheel(event), { passive: false });
         this.canvas.addEventListener('pointerdown', (event) => {
             if (event.button !== 0 || !this.lastViewMetrics || this.stateManager.state.busy) return;
             const { cx, cy } = this.#clientToCanvas(event);
@@ -388,8 +426,19 @@ export class StageRenderer {
                             origY: box.y,
                         };
                         this.canvas.setPointerCapture(event.pointerId);
+                        return;
                     }
                 }
+                // 編集対象に当たらないドラッグは表示範囲だけを移動する。
+                this.dragSession = {
+                    type: 'pan',
+                    pointerId: event.pointerId,
+                    startX: cx / this.canvas.width,
+                    startY: cy / this.canvas.height,
+                    origX: this.panX,
+                    origY: this.panY,
+                };
+                this.canvas.setPointerCapture(event.pointerId);
             }
         });
 
@@ -421,6 +470,12 @@ export class StageRenderer {
             const lx = (cx - m.ox) / m.scale;
             const ly = (cy - m.oy) / m.scale;
 
+            if (this.dragSession.type === 'pan') {
+                const drag = this.dragSession;
+                this.panX = drag.origX + cx / this.canvas.width - drag.startX;
+                this.panY = drag.origY + cy / this.canvas.height - drag.startY;
+                return;
+            }
             if (this.dragSession.type === 'ground') {
                 state.manifest.groundAnchor = {
                     x: Math.max(0, Math.min(m.lw, Math.round(lx))),
@@ -462,6 +517,7 @@ export class StageRenderer {
             }
         };
         this.canvas.addEventListener('pointerup', endDrag);
+        this.canvas.addEventListener('pointercancel', endDrag);
         this.canvas.addEventListener('lostpointercapture', () => { this.dragSession = null; });
     }
 }

@@ -375,6 +375,7 @@ const actions = {
             state.rigLoaded = true;
             state.rigSource = 'local';
             state.manifest = bundle.manifest;
+            stageRenderer.resetPan();
             state.checkedEmotionIds.clear();
             state.sheetImage = bundle.sheetImage;
             state.sheetBlob = bundle.sheetBlob;
@@ -562,7 +563,10 @@ const actions = {
 };
 
 async function onSelectMascot({ keepCropMode = false } = {}) {
-    if (state.selectedMascotId !== mascotSelect.value) state.checkedEmotionIds.clear();
+    if (state.selectedMascotId !== mascotSelect.value) {
+        state.checkedEmotionIds.clear();
+        stageRenderer.resetPan();
+    }
     state.selectedMascotId = mascotSelect.value;
     state.sourceImage = null;
     state.crop = null;
@@ -647,7 +651,7 @@ function switchStep(nextStep) {
 stateManager.subscribe((_st, reason) => {
     syncToolbarAndShell();
     // 入力中・ドラッグ中・ジョブ進捗更新ではペイン DOM を再構築せずフォーカスと IME 変換を維持する
-    if (reason === 'crop' || reason === 'motion-param' || reason === 'onion-opacity' || reason === 'name-input' || reason === 'job-progress' || reason === 'batch-progress' || reason === 'stage-view') {
+    if (reason === 'crop' || reason === 'motion-param' || reason === 'onion-opacity' || reason === 'name-input' || reason === 'job-progress' || reason === 'batch-progress' || reason === 'stage-view' || reason === 'zoom') {
         return;
     }
     renderStudioPanels(stateManager, actions, stageRenderer, sheetDialog);
@@ -723,6 +727,7 @@ for (const tab of stepTabs) {
 for (const btn of document.querySelectorAll('[data-zoom]')) {
     btn.addEventListener('click', () => {
         state.zoomPreset = Number(btn.dataset.zoom);
+        stageRenderer.resetPan();
         stateManager.notify('zoom');
     });
 }
