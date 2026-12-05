@@ -13,6 +13,7 @@ import pytest
 
 from mascot_studio import slot_ai_pipeline
 from mascot_studio.errors import CloudApiError, InvalidInputError
+from mascot_studio.face_tint import _mouth_support
 from mascot_studio.image_io import load_validated_rgba, save_png_atomic
 from mascot_studio.noface_providers import (
     align_edited_square_to_reference,
@@ -682,3 +683,22 @@ def test_extract_emotion_regions_頬の色差を口パーツから分離し赤�
     mouth, mouth_box = updates["embarrassment/mouthOpen"]
     assert mouth[141 - mouth_box["y"], 112 - mouth_box["x"], 3] > 200
     assert mouth_box["x"] > 96 and mouth_box["x"] + mouth_box["w"] < 130
+
+
+def test_mouth_support_左右の口角をつなぎ離れた頬の線を除外する() -> None:
+    base_lab = np.full((171, 202, 3), (235, 133, 138), dtype=np.float32)
+    edited_lab = base_lab.copy()
+    lightness = edited_lab[:, :, 0].copy()
+    cv2.ellipse(lightness, (102, 129), (16, 9), 0, 0, 360, 176, -1)
+    cv2.ellipse(lightness, (89, 126), (4, 5), 0, 0, 360, 117, -1)
+    cv2.ellipse(lightness, (115, 128), (5, 6), 0, 0, 360, 105, -1)
+    cv2.line(lightness, (97, 122), (107, 122), 222, 2)
+    cv2.line(lightness, (69, 132), (69, 141), 160, 1)
+    edited_lab[:, :, 0] = lightness
+
+    support = _mouth_support(edited_lab, base_lab, np.ones(lightness.shape, dtype=bool), 113)
+
+    assert support is not None
+    assert support[126, 89] and support[128, 115]
+    assert support[122, 102]
+    assert not support[132:142, 69].any()

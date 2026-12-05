@@ -16,11 +16,13 @@ def _mouth_support(
     h, w = skin.shape
     lightness = edited_lab[:, :, 0]
     local_lightness = cv2.GaussianBlur(lightness, (0, 0), max(2.0, w * 0.027))
-    dark = skin & (lightness < base_lab[:, :, 0] - 26) & (lightness < local_lightness - 14)
-    dark[:start_y] = False
-    dark[round(h * 0.92):] = False
-    dark[:, :round(w * 0.29)] = False
-    dark[:, round(w * 0.71):] = False
+    candidate = skin & (lightness < base_lab[:, :, 0] - 26)
+    candidate[:start_y] = False
+    candidate[round(h * 0.92):] = False
+    candidate[:, :round(w * 0.29)] = False
+    candidate[:, round(w * 0.71):] = False
+    contrast = local_lightness - lightness
+    dark = candidate & (contrast > 14)
     count, labels, stats, centers = cv2.connectedComponentsWithStats(dark.astype(np.uint8))
     if count <= 1:
         return None
@@ -30,7 +32,15 @@ def _mouth_support(
     if stats[winner, cv2.CC_STAT_AREA] < max(6, round(w * h * 0.0004)):
         return None
     mask = np.zeros((h, w), np.uint8)
-    points = cv2.findNonZero((labels == winner).astype(np.uint8))
+    # 口内が左右で明るさの異なる場合も、暗い口角から近接する弱い輪郭へ広げる。
+    left, top, width, height = stats[winner, :4]
+    pad_x, pad_y = max(3, round(w * 0.11)), max(2, round(h * 0.045))
+    roi = np.s_[max(0, top - pad_y):top + height + pad_y, max(0, left - pad_x):left + width + pad_x]
+    _, weak_labels = cv2.connectedComponents((candidate[roi] & (contrast[roi] > 7)).astype(np.uint8))
+    leading = np.unique(weak_labels[labels[roi] == winner])
+    connected = np.zeros_like(mask)
+    connected[roi] = np.isin(weak_labels, leading[leading > 0])
+    points = cv2.findNonZero(connected)
     cv2.fillConvexPoly(mask, cv2.convexHull(points), 1)
     radius = max(1, round(w * 0.012))
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * radius + 1,) * 2)
