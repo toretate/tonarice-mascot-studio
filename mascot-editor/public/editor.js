@@ -13,6 +13,8 @@ import {
     startStudioJob,
     uploadSlotPart,
 } from './js/api.js';
+import { runEmotionGenerationBatch } from './js/emotion-batch.js';
+import { createEmotionGalleryView } from './js/emotion-gallery.js';
 import { setupSheetDialog } from './js/sheet-dialog.js';
 import { renderStudioPanels } from './js/panels.js';
 import { StageRenderer } from './js/stage-renderer.js';
@@ -31,6 +33,11 @@ const dirtyBadge = document.getElementById('dirty-badge');
 const saveRigBtn = document.getElementById('save-rig-btn');
 const stageViewport = document.getElementById('stage-viewport');
 const stageCanvas = document.getElementById('stage-canvas');
+const stageSingle = document.getElementById('stage-single');
+const emotionGallery = document.getElementById('emotion-gallery');
+const stageViewTabs = Array.from(document.querySelectorAll('[data-stage-view]'));
+const leftPane = document.getElementById('left-pane');
+const rightPane = document.getElementById('right-pane');
 const stageEmpty = document.getElementById('stage-empty');
 const jobBanner = document.getElementById('job-banner');
 const jobBannerText = document.getElementById('job-banner-text');
@@ -82,7 +89,19 @@ function syncToolbarAndShell() {
     }
 
     const showEmpty = !(state.stageMode === 'crop' && state.sourceImage) && !(state.rigLoaded && state.manifest && state.sheetImage);
+    const showGallery = state.stageView === 'gallery';
+    stageCanvas.hidden = stageSingle.hidden = showGallery;
+    emotionGallery.hidden = !showGallery;
     stageEmpty.hidden = !showEmpty;
+    if (showGallery) stageRenderer.stop();
+    else stageRenderer.start();
+    for (const tab of stageViewTabs) {
+        const selected = tab.dataset.stageView === state.stageView;
+        tab.setAttribute('aria-selected', String(selected));
+        tab.tabIndex = selected ? 0 : -1;
+    }
+    leftPane.inert = rightPane.inert = state.busy;
+    importBundleBtn.disabled = state.busy;
 
     stageViewport.classList.remove('bg-checker', 'bg-dark', 'bg-light');
     stageViewport.classList.add(`bg-${state.stageBg}`);
@@ -109,6 +128,23 @@ function syncToolbarAndShell() {
     }
 
     const job = state.activeJob;
+    const queue = state.batchQueue;
+    if (queue) {
+        jobBanner.hidden = false;
+        jobBanner.classList.remove('is-error');
+        const id = queue.currentEmotionId;
+        const label = id && (state.manifest?.emotions?.[id]?.label || id);
+        const index = queue.completed + queue.failedIds.length + 1;
+        jobBannerText.textContent = queue.cancelled
+            ? '一括生成をキャンセルしています…'
+            : id ? `一括生成 (${index}/${queue.total}): ${label} (${id}) を生成中…`
+                : `一括生成 (${index - 1}/${queue.total}): 次の感情を準備しています…`;
+        retryPollBtn.hidden = closeJobBtn.hidden = true;
+        cancelJobBtn.hidden = false;
+        cancelJobBtn.disabled = queue.cancelled;
+        return;
+    }
+    cancelJobBtn.disabled = false;
     if (!job) {
         jobBanner.hidden = true;
         retryPollBtn.hidden = true;
@@ -144,7 +180,11 @@ async function applyServerRigPayload(payload) {
     state.sheetImageUrl = payload.sheetImageUrl;
     state.sheetBlob = null;
     state.dirty = false;
-    const emoKeys = Object.keys(payload.manifest.emotions || {});
+    const emotions = payload.manifest.emotions || {};
+    for (const id of state.checkedEmotionIds) {
+        if (!Object.hasOwn(emotions, id)) state.checkedEmotionIds.delete(id);
+    }
+    const emoKeys = Object.keys(emotions);
     if (emoKeys.length > 0 && !payload.manifest.emotions[state.selectedEmotion]) {
         state.selectedEmotion = emoKeys[0];
     }
@@ -172,6 +212,7 @@ const actions = {
     },
 
     async openStandingFile(file) {
+        if (state.busy) return;
         if (!['image/png', 'image/webp', 'image/jpeg'].includes(file.type)) {
             announce('PNG・WebP・JPEG のいずれかを選択してください。', true);
             return;
@@ -180,6 +221,7 @@ const actions = {
         try {
             await actions.loadStandingUrl(url, `${file.name} を立ち絵として開きました。`);
             state.stageMode = 'crop';
+            state.stageView = 'single';
             stateManager.notify('open-standing-file');
         } catch {
             announce('立ち絵画像を開けませんでした。', true);
@@ -325,6 +367,7 @@ const actions = {
     },
 
     async loadLocalBundle(fileList) {
+        if (state.busy) return;
         state.busy = true;
         stateManager.notify('busy');
         try {
@@ -332,6 +375,7 @@ const actions = {
             state.rigLoaded = true;
             state.rigSource = 'local';
             state.manifest = bundle.manifest;
+            state.checkedEmotionIds.clear();
             state.sheetImage = bundle.sheetImage;
             state.sheetBlob = bundle.sheetBlob;
             state.sheetImageUrl = '';
@@ -354,6 +398,7 @@ const actions = {
         state.retryPollJobId = null;
         state.busy = true;
         stateManager.notify('job-started');
+        const inBatch = Boolean(state.batchQueue);
         let consecutiveErrors = 0;
         const maxRetries = 5;
 
@@ -361,59 +406,93 @@ const actions = {
             while (state.activeJob && (state.activeJob.status === 'queued' || state.activeJob.status === 'running')) {
                 const delayMs = consecutiveErrors > 0 ? Math.min(8000, Math.round(1200 * (1.5 ** (consecutiveErrors - 1)))) : 900;
                 await new Promise((r) => setTimeout(r, delayMs));
-                if (!state.activeJob) break;
+                if (state.activeJob?.id !== jobId || state.activeJob.status === 'cancelled') break;
                 try {
                     const polled = await fetchStudioJob(jobId, handleAuthRequired);
+                    if (state.activeJob?.id !== jobId || state.activeJob.status === 'cancelled') break;
                     consecutiveErrors = 0;
                     state.activeJob = polled.job;
                     stateManager.notify('job-progress');
                 } catch (pollErr) {
+                    if (state.activeJob?.id !== jobId || state.activeJob.status === 'cancelled') break;
                     const status = Number(pollErr?.status || 0);
                     if (status === 401 || status === 404) {
                         state.activeJob = { ...(state.activeJob || { id: jobId }), status: 'failed', error: pollErr.message };
                         state.retryPollJobId = null;
-                        announce(pollErr.message, true);
+                        if (inBatch && status === 401) throw pollErr;
+                        if (!inBatch) announce(pollErr.message, true);
                         break;
                     }
                     consecutiveErrors += 1;
                     if (consecutiveErrors <= maxRetries) {
-                        announce(`ジョブ状態を再確認しています (${consecutiveErrors}/${maxRetries})…`);
+                        if (!inBatch) announce(`ジョブ状態を再確認しています (${consecutiveErrors}/${maxRetries})…`);
                         continue;
                     }
                     state.activeJob = { ...(state.activeJob || { id: jobId }), status: 'failed', error: pollErr.message };
                     state.retryPollJobId = jobId;
-                    announce(pollErr.message, true);
+                    if (!inBatch) announce(pollErr.message, true);
                     break;
                 }
             }
 
-            if (state.activeJob?.status === 'succeeded') {
+            const jobStatus = state.activeJob?.status;
+            if (jobStatus === 'succeeded') {
                 if (state.activeJob.result) {
-                    await applyServerRigPayload(state.activeJob.result);
+                    const applied = await applyServerRigPayload(state.activeJob.result);
+                    if (inBatch && !applied) throw new Error('生成結果のリグを読み込めませんでした。');
                     state.stageMode = 'rig';
+                } else if (inBatch) {
+                    throw new Error('生成結果のリグがありません。');
                 }
                 const resolvedKind = jobKind || state.activeJob.kind;
                 state.retryPollJobId = null;
                 state.activeJob = null;
-                if (resolvedKind === 'generate-base' && state.manifest?.characterStyle === 'humanoid') {
+                if (!inBatch && resolvedKind === 'generate-base' && state.manifest?.characterStyle === 'humanoid') {
                     state.autoTalk = false;
                     announce('のっぺらぼうベースを生成しました。青枠（顔範囲）を確認したら「2. 表情スロット」タブで通常・各感情と閉じ目を AI 生成してください。');
-                } else if (resolvedKind === 'generate-emotion') {
+                } else if (resolvedKind === 'reextract-emotions') {
+                    announce('保存済み AI 画像からパーツを再抽出しました。');
+                } else if (!inBatch && resolvedKind === 'generate-emotion') {
                     state.autoTalk = true;
                     announce('表情 5 パーツの AI 生成が完了しました。口パク・瞬きを確認してください。');
-                } else {
+                } else if (!inBatch) {
                     announce('AI 生成が完了し、パーツシートを更新しました。');
                 }
             } else if (state.activeJob?.status === 'cancelled') {
                 state.retryPollJobId = null;
-                announce('AI 生成ジョブをキャンセルしました。');
-            } else if (state.activeJob?.status === 'failed' && !state.retryPollJobId) {
+                if (!inBatch) announce('AI 生成ジョブをキャンセルしました。');
+            } else if (!inBatch && jobStatus === 'failed' && !state.retryPollJobId) {
                 announce(state.activeJob.error || 'AI 生成に失敗しました。', true);
             }
+            return jobStatus;
         } finally {
-            state.busy = false;
+            if (!inBatch) state.busy = false;
             stateManager.notify('job-finished');
         }
+    },
+
+    startEmotionsBatch(options) {
+        return runEmotionGenerationBatch(stateManager, options, {
+            announce,
+            saveRig: () => saveSlotRig(state.selectedMascotId, state.manifest, handleAuthRequired),
+            startJob: async (request) => {
+                const started = await startStudioJob({ mascotId: state.selectedMascotId, ...request }, handleAuthRequired);
+                state.activeJob = started.job;
+            },
+            pollJob: () => actions.pollActiveJob(state.activeJob.id, 'generate-emotion'),
+            cancelJob: () => actions.cancelActiveJob(),
+        });
+    },
+
+    editGalleryEmotion(id) {
+        state.selectedEmotion = id;
+        state.stageView = 'single';
+        switchStep(2);
+        document.getElementById('stage-view-single-btn').focus();
+    },
+
+    drawGalleryEmotion(ctx, id, now) {
+        stageRenderer.renderEmotionPreview(ctx, id, now);
     },
 
     async startAiJob(jobRequest) {
@@ -429,7 +508,12 @@ const actions = {
 
         state.busy = true;
         state.retryPollJobId = null;
+        stateManager.notify('busy');
         try {
+            if (['generate-emotion', 'reextract-emotions'].includes(jobRequest.kind) && state.dirty && state.rigSource === 'server') {
+                await saveSlotRig(state.selectedMascotId, state.manifest, handleAuthRequired);
+                state.dirty = false;
+            }
             const started = await startStudioJob(
                 { mascotId: state.selectedMascotId, ...jobRequest },
                 handleAuthRequired,
@@ -441,7 +525,11 @@ const actions = {
             stateManager.notify('job-finished');
             return;
         }
-        await actions.pollActiveJob(state.activeJob.id, jobRequest.kind);
+        try {
+            await actions.pollActiveJob(state.activeJob.id, jobRequest.kind);
+        } catch (err) {
+            announce(err.message, true);
+        }
     },
 
     async resumePollingJob(jobId) {
@@ -456,10 +544,15 @@ const actions = {
     },
 
     async cancelActiveJob() {
+        if (state.batchQueue) {
+            state.batchQueue.cancelled = true;
+            stateManager.notify('batch-progress');
+        }
         const jobId = state.activeJob?.id;
-        if (!jobId) return;
+        if (!jobId || !['queued', 'running'].includes(state.activeJob.status)) return;
         try {
             const res = await cancelStudioJob(jobId, handleAuthRequired);
+            if (state.activeJob?.id !== jobId || !['queued', 'running'].includes(state.activeJob.status)) return;
             state.activeJob = res.job;
             stateManager.notify('job-cancelled');
         } catch (err) {
@@ -469,6 +562,7 @@ const actions = {
 };
 
 async function onSelectMascot({ keepCropMode = false } = {}) {
+    if (state.selectedMascotId !== mascotSelect.value) state.checkedEmotionIds.clear();
     state.selectedMascotId = mascotSelect.value;
     state.sourceImage = null;
     state.crop = null;
@@ -553,11 +647,35 @@ function switchStep(nextStep) {
 stateManager.subscribe((_st, reason) => {
     syncToolbarAndShell();
     // 入力中・ドラッグ中・ジョブ進捗更新ではペイン DOM を再構築せずフォーカスと IME 変換を維持する
-    if (reason === 'crop' || reason === 'motion-param' || reason === 'onion-opacity' || reason === 'name-input' || reason === 'job-progress') {
+    if (reason === 'crop' || reason === 'motion-param' || reason === 'onion-opacity' || reason === 'name-input' || reason === 'job-progress' || reason === 'batch-progress' || reason === 'stage-view') {
         return;
     }
     renderStudioPanels(stateManager, actions, stageRenderer, sheetDialog);
 });
+
+createEmotionGalleryView(emotionGallery, stateManager, actions);
+
+function switchStageView(view) {
+    state.stageView = view;
+    stateManager.notify('stage-view');
+}
+
+for (const [index, tab] of stageViewTabs.entries()) {
+    tab.addEventListener('click', () => switchStageView(tab.dataset.stageView));
+    tab.addEventListener('keydown', (event) => {
+        const last = stageViewTabs.length - 1;
+        const next = {
+            ArrowLeft: (index + last) % stageViewTabs.length,
+            ArrowRight: (index + 1) % stageViewTabs.length,
+            Home: 0,
+            End: last,
+        }[event.key];
+        if (next === undefined) return;
+        event.preventDefault();
+        switchStageView(stageViewTabs[next].dataset.stageView);
+        stageViewTabs[next].focus();
+    });
+}
 
 // イベント登録
 mascotSelect.addEventListener('change', () => onSelectMascot());
@@ -649,7 +767,7 @@ stageViewport.addEventListener('drop', (e) => {
     e.preventDefault();
     stageViewport.classList.remove('dragging');
     const files = Array.from(e.dataTransfer.files || []);
-    if (files.length === 0) return;
+    if (state.busy || files.length === 0) return;
     if (files.some((f) => f.name.toLowerCase().endsWith('.json'))) {
         actions.loadLocalBundle(files);
     } else {

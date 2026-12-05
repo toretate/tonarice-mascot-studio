@@ -9,7 +9,150 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import zlib from 'node:zlib';
+import { runEmotionGenerationBatch } from '../public/js/emotion-batch.js';
+import { createEditorState, getMissingEmotionIds, isEmotionMissingParts } from '../public/js/state.js';
+import { EMOTION_PRESETS } from '../public/js/emotion-presets.js';
 import { createStandaloneServer } from '../server/app.mjs';
+
+test('EMOTION_PRESETS の28件のID・日本語ラベル・分類が仕様書と一致する', () => {
+    const specUrl = new URL('../../docs/specs/マスコット表情仕様書.md', import.meta.url);
+    const section = fs.readFileSync(specUrl, 'utf8').split('### 1.1')[1].split('### 1.2')[0];
+    const expected = Array.from(
+        section.matchAll(/^\| `([a-z]+)` \| ([^|]+?) \| ([^|]+?) \|$/gm),
+        ([, id, label, category]) => ({ id, label, category }),
+    );
+
+    assert.equal(EMOTION_PRESETS.length, 28);
+    assert.equal(new Set(EMOTION_PRESETS.map(({ id }) => id)).size, 28);
+    assert.deepEqual(EMOTION_PRESETS, expected);
+});
+
+test('isEmotionMissingParts 開き目・大口・中口の未設定とリージョン欠損を検出する', () => {
+    const emotion = { eye_open: 'eye', mouth_open: 'large', mouth_open2: 'medium' };
+    const regions = { eye: {}, large: {}, medium: {} };
+    assert.equal(isEmotionMissingParts({ emotions: { joy: emotion }, regions }, 'joy'), false);
+    assert.equal(isEmotionMissingParts({ emotions: { joy: emotion } }, 'joy'), true);
+    assert.equal(isEmotionMissingParts(null, 'joy'), true);
+    for (const key of Object.keys(emotion)) {
+        assert.equal(isEmotionMissingParts({
+            emotions: { joy: { ...emotion, [key]: null } },
+            regions,
+        }, 'joy'), true);
+        assert.equal(isEmotionMissingParts({
+            emotions: { joy: emotion },
+            regions: { ...regions, [emotion[key]]: undefined },
+        }, 'joy'), true);
+    }
+});
+
+test('getMissingEmotionIds 通常系を優先し作成済みを除いて登録順を保つ', () => {
+    const manifest = {
+        emotions: {
+            joy: {},
+            neutral: {},
+            surprise: { eye_open: 'eye', mouth_open: 'large', mouth_open2: 'medium' },
+            sadness: {},
+            normal: {},
+        },
+        regions: { eye: {}, large: {}, medium: {} },
+    };
+    assert.deepEqual(getMissingEmotionIds(manifest), ['normal', 'neutral', 'joy', 'sadness']);
+    assert.deepEqual(getMissingEmotionIds(undefined), []);
+});
+
+function createBatchTestState(emotions) {
+    const manager = createEditorState();
+    Object.assign(manager.state, {
+        manifest: { emotions },
+        selectedMascotId: 'test-mascot',
+        rigSource: 'server',
+        dirty: true,
+    });
+    return manager;
+}
+
+test('runEmotionGenerationBatch 保存後に直列実行し失敗した感情を集計する', async () => {
+    const manager = createBatchTestState({ joy: {}, normal: {} });
+    const { state } = manager;
+    const calls = [];
+    let current = null;
+    await runEmotionGenerationBatch(manager, { provider: 'local' }, {
+        announce: (message) => calls.push(message),
+        saveRig: async () => { calls.push('保存'); },
+        startJob: async ({ emotionId, provider }) => {
+            assert.equal(provider, 'local');
+            assert.equal(current, null);
+            assert.equal(state.busy, true);
+            assert.equal(state.dirty, false);
+            current = emotionId;
+            calls.push(`開始 ${emotionId}`);
+        },
+        pollJob: async () => {
+            calls.push(`完了 ${current}`);
+            const status = current === 'normal' ? 'failed' : 'succeeded';
+            current = null;
+            return status;
+        },
+    });
+    assert.deepEqual(calls.filter((item) => /^(保存|開始|完了 [a-z])/.test(item)), [
+        '保存', '開始 normal', '完了 normal', '開始 joy', '完了 joy',
+    ]);
+    assert.match(calls.at(-1), /完了 1\/2 件、失敗 1 件（normal）/);
+    assert.equal(state.busy, false);
+    assert.equal(state.batchQueue, null);
+});
+
+test('runEmotionGenerationBatch チェックした感情だけを作成済みでも再生成する', async () => {
+    const manager = createBatchTestState({ joy: {}, normal: {}, surprise: {} });
+    manager.state.manifest.emotions.joy = { eye_open: 'eye', mouth_open: 'mouth', mouth_open2: 'mouth2' };
+    manager.state.manifest.regions = { eye: {}, mouth: {}, mouth2: {} };
+    const requests = [];
+    await runEmotionGenerationBatch(manager, { provider: 'local', emotionIds: ['joy'], prompt: '追加指示' }, {
+        announce: () => {},
+        saveRig: async () => {},
+        startJob: async (request) => { requests.push(request); },
+        pollJob: async () => 'succeeded',
+    });
+    assert.deepEqual(requests, [{
+        kind: 'generate-emotion', emotionId: 'joy', label: 'joy', provider: 'local', prompt: '追加指示',
+    }]);
+});
+
+test('runEmotionGenerationBatch 開始要求中にキャンセルすると現在のジョブだけを停止する', async () => {
+    const manager = createBatchTestState({ joy: {}, normal: {} });
+    const calls = [];
+    await runEmotionGenerationBatch(manager, { provider: 'local' }, {
+        announce: (message) => calls.push(message),
+        saveRig: async () => {},
+        startJob: async ({ emotionId }) => {
+            calls.push(emotionId);
+            manager.state.batchQueue.cancelled = true;
+        },
+        cancelJob: async () => { calls.push('キャンセル要求'); },
+        pollJob: async () => 'cancelled',
+    });
+    assert.equal(calls.includes('joy'), false);
+    assert.ok(calls.includes('キャンセル要求'));
+    assert.match(calls.at(-1), /キャンセルしました。 完了 0\/2 件、失敗 0 件/);
+    assert.equal(manager.state.busy, false);
+    assert.equal(manager.state.batchQueue, null);
+});
+
+test('runEmotionGenerationBatch 認証エラーで残りの感情を起動せず終了する', async () => {
+    const manager = createBatchTestState({ joy: {}, normal: {} });
+    const started = [];
+    const messages = [];
+    await runEmotionGenerationBatch(manager, { provider: 'local' }, {
+        announce: (message) => messages.push(message),
+        saveRig: async () => {},
+        startJob: async ({ emotionId }) => { started.push(emotionId); },
+        pollJob: async () => { throw Object.assign(new Error('認証エラー'), { status: 401 }); },
+    });
+    assert.deepEqual(started, ['normal']);
+    assert.match(messages.at(-1), /認証が必要なため中断しました/);
+    assert.equal(manager.state.busy, false);
+    assert.equal(manager.state.batchQueue, null);
+});
 
 /** CRC32 テーブルを生成する（外部依存なし PNG 生成用）。 */
 const CRC_TABLE = (() => {
@@ -408,4 +551,64 @@ test('jobs_キャンセル要求後も子プロセス終了までは409排他を
         body: JSON.stringify({ mascotId: saved.mascotId, kind: 'generate-base', provider: 'local' }),
     });
     assert.equal(nextRes.status, 202);
+});
+
+
+test('jobs_保存済み画像の再抽出を受け付け不正な感情IDを拒否する', async (t) => {
+    const calls = [];
+    const { baseUrl, storage } = await startTestServer(t, {
+        jobRunner: (args, callbacks) => {
+            calls.push({ args, callbacks });
+            return { cancel: () => {} };
+        },
+    });
+    const form = new FormData();
+    form.append('operationId', crypto.randomUUID());
+    form.append('name', '再抽出の確認');
+    const png = createTestCharacterPng();
+    form.append('image', new Blob([png], { type: 'image/png' }), 's.png');
+    const saveRes = await fetch(`${baseUrl}/api/mascots/browser-outfit`, { method: 'POST', body: form });
+    assert.equal(saveRes.status, 200);
+    const { mascotId } = await saveRes.json();
+    const paths = storage.resolveMascotPaths(mascotId);
+    const post = (extra) => fetch(`${baseUrl}/api/mascot-studio/jobs`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mascotId, kind: 'reextract-emotions', ...extra }),
+    });
+
+    assert.equal((await post({ emotionId: '../bad' })).status, 400);
+    assert.equal((await post({ emotionId: null })).status, 400);
+    assert.equal((await post({ emotionIds: [] })).status, 400);
+    assert.equal((await post({ emotionIds: ['normal', '../bad'] })).status, 400);
+    assert.equal((await post({ emotionId: 'normal', emotionIds: ['amusement'] })).status, 400);
+    assert.equal((await post({})).status, 404);
+    assert.equal(calls.length, 0);
+
+    const aiRaw = path.join(paths.rigDir, 'ai_raw');
+    fs.mkdirSync(aiRaw, { recursive: true });
+    fs.writeFileSync(path.join(aiRaw, 'base_noface_raw.png'), png);
+    fs.writeFileSync(paths.manifestPath, JSON.stringify({ sheetImage: 'character_sheet.png', regions: {} }));
+    fs.writeFileSync(path.join(paths.rigDir, 'character_sheet.png'), png);
+    const cacheRes = await fetch(`${baseUrl}/mascots/local/${mascotId}/slot_rig/ai_raw/base_noface_raw.png`);
+    assert.equal(cacheRes.status, 403);
+
+    for (const [body, ids] of [
+        [{}, []],
+        [{ emotionId: 'amusement' }, ['amusement']],
+        [{ emotionIds: ['normal', 'amusement', 'normal'] }, ['normal', 'amusement']],
+    ]) {
+        const response = await post(body);
+        assert.equal(response.status, 202);
+        const { job } = await response.json();
+        assert.equal(job.kind, 'reextract-emotions');
+        const { args, callbacks } = calls.at(-1);
+        const expected = ['reextract-emotions', '--rig-dir', paths.rigDir];
+        for (const id of ids) expected.push('--emotion', id);
+        assert.deepEqual(args.slice(-expected.length), expected);
+        assert.ok(!args.includes('--env-file'));
+        callbacks.onComplete(0, JSON.stringify({ success: true }), '');
+        const stateRes = await fetch(`${baseUrl}/api/mascot-studio/jobs/${job.id}`);
+        assert.equal((await stateRes.json()).job.status, 'succeeded');
+    }
 });

@@ -41,7 +41,7 @@ const MIME_TYPES = {
     '.ico': 'image/x-icon',
 };
 
-const ALLOWED_JOB_KINDS = new Set(['generate-base', 'generate-emotion', 'generate-action']);
+const ALLOWED_JOB_KINDS = new Set(['generate-base', 'generate-emotion', 'generate-action', 'reextract-emotions']);
 const ALLOWED_PROVIDERS = new Set(['gemini', 'local']);
 const ALLOWED_STYLES = new Set(['auto', 'humanoid', 'nonhuman_crt']);
 
@@ -496,6 +496,25 @@ export function createStandaloneServer(options = {}) {
                         throw new HttpError(404, '立ち絵または既存スロットリグが見つかりません。');
                     }
                     initialProgress = 'のっぺらぼうベースと初期スロットを生成しています…';
+                } else if (kind === 'reextract-emotions') {
+                    const { emotionId, emotionIds } = body || {};
+                    if (emotionIds !== undefined && (!Array.isArray(emotionIds) || emotionIds.length === 0 || emotionId !== undefined)) {
+                        throw new HttpError(400, '再抽出する感情 ID が不正です。');
+                    }
+                    const targets = emotionIds ?? (emotionId === undefined ? [] : [emotionId]);
+                    const ids = new Set();
+                    for (const id of targets) {
+                        if (typeof id !== 'string' || !isValidSlotId(id.trim())) {
+                            throw new HttpError(400, '再抽出する感情 ID が不正です。');
+                        }
+                        ids.add(id.trim());
+                    }
+                    if (!fs.existsSync(paths.manifestPath)) {
+                        throw new HttpError(404, '先に Step 1 でスロットリグを初期化してください。');
+                    }
+                    cliArgs = ['reextract-emotions', '--rig-dir', paths.rigDir];
+                    for (const id of ids) cliArgs.push('--emotion', id);
+                    initialProgress = '保存済み AI 画像からパーツを再抽出しています…';
                 } else if (kind === 'generate-emotion') {
                     if (!fs.existsSync(paths.manifestPath)) {
                         throw new HttpError(404, '先に Step 1 でスロットリグを初期化してください。');
@@ -536,8 +555,8 @@ export function createStandaloneServer(options = {}) {
                     initialProgress = `アクション '${actionId}' を生成・顔ロック整列しています…`;
                 }
 
-                if (model) cliArgs.push('--model', model);
-                if (provider === 'gemini' && envFilePath) {
+                if (kind !== 'reextract-emotions' && model) cliArgs.push('--model', model);
+                if (kind !== 'reextract-emotions' && provider === 'gemini' && envFilePath) {
                     cliArgs.push('--env-file', envFilePath);
                 }
 

@@ -17,7 +17,7 @@ import numpy as np
 from .body_rig import CANVAS_H, CANVAS_W, _trim_bgra
 from .constants import DEFAULT_CLOUD_IMAGE_TIMEOUT_SEC, DEFAULT_GEMINI_IMAGE_MODEL
 from .errors import CloudApiError, InvalidInputError
-from .http_client import JsonTransportFn, post_json_with_logging, resolve_api_key
+from .http_client import JsonTransportFn, post_json_with_logging, resolve_api_key, sanitize_secret
 from .image_io import load_validated_rgba, save_png_atomic
 from .noface_providers import (
     composite_pixel_locked_face,
@@ -39,6 +39,16 @@ from .slot_atlas_rig import (
     synthesize_mouth_close,
     synthesize_mouth_open2,
 )
+from .slot_ai_cache import (
+    BASE_NOFACE,
+    COMMON_EYE_CLOSE,
+    cache_path,
+    emotion_cache_id,
+    list_cached_emotion_ids,
+    load_raw_edit,
+    save_raw_edit,
+    source_digest,
+)
 from .slot_rig_editor import (
     _load_raw_regions,
     _parts_cache_path,
@@ -50,14 +60,60 @@ from .slot_rig_editor import (
 )
 
 EMOTION_PROMPTS: dict[str, tuple[str, str]] = {
-    "normal": ("通常", "natural neutral open eyes and open expressive smiling mouth"),
-    "joy": ("喜び", "happy sparkling curved eyes and wide cheerful open smiling mouth"),
+    "neutral": ("通常", "relaxed open eyes, resting brows, and a naturally open mouth"),
+    "amusement": ("面白がり", "crinkled eyes, playful raised brows, and an open laughing mouth"),
+    "excitement": ("興奮", "wide sparkling eyes, high brows, and a broad open grin"),
+    "love": ("愛情", "soft affectionate eyes, gently arched brows, and a warm open smile"),
+    "admiration": ("賞賛", "attentive shining eyes, raised brows, and an appreciative open smile"),
+    "approval": ("賛同", "steady friendly eyes, relaxed brows, and a confident open smile"),
+    "gratitude": ("感謝", "warm slightly narrowed eyes, lifted inner brows, and a thankful open smile"),
+    "optimism": ("楽観", "bright expectant eyes, lightly raised brows, and an upbeat open smile"),
+    "pride": ("誇り", "confident half-lidded eyes, lifted brows, and a proud open smile"),
+    "relief": ("安堵", "softened eyes, relaxed brows, and a gently open exhaling mouth"),
+    "caring": ("気遣い", "gentle concerned eyes, soft raised inner brows, and a reassuring open mouth"),
+    "desire": ("欲求", "intent gazing eyes, slightly lifted brows, and an eager open mouth"),
+    "curiosity": ("好奇心", "alert searching eyes, one raised brow, and a slightly open questioning mouth"),
+    "realization": ("気づき", "suddenly widened eyes, lifted brows, and a small rounded open mouth"),
+    "surprise": ("驚き", "wide startled eyes, high arched brows, and a round open mouth"),
+    "annoyance": ("苛立ち", "narrowed sideways eyes, one lowered brow, and a tight asymmetric open mouth"),
+    "sadness": ("悲しみ", "downcast eyes, raised inner brows, and a small downturned open mouth"),
+    "grief": ("深い悲しみ", "tearful squinting eyes, pinched raised inner brows, and a wide open sobbing mouth"),
+    "disappointment": ("失望", "lowered eyes, sloping brows, and a softly open downturned mouth"),
+    "disapproval": ("不賛成", "stern narrowed eyes, lowered brows, and a firm open frowning mouth"),
+    "disgust": ("嫌悪", "squinting eyes, knitted brows, and a curled asymmetric open mouth"),
+    "embarrassment": ("当惑", "averted eyes, uneven raised brows, flushed cheeks, and a small awkward open mouth"),
+    "fear": ("恐れ", "wide tense eyes, raised knitted brows, and a stretched open mouth"),
+    "nervousness": ("緊張", "darting eyes, tense uneven brows, and a hesitant open mouth"),
+    "confusion": ("混乱", "unevenly widened eyes, one raised brow, and a crooked questioning open mouth"),
+    "remorse": ("後悔", "lowered apologetic eyes, knitted inner brows, and a subdued open mouth"),
+    "normal": ("通常", "natural neutral open eyes, relaxed brows, and an open expressive smiling mouth"),
+    "joy": ("喜び", "happy sparkling curved eyes, lifted brows, and a wide cheerful open smiling mouth"),
     "anger": ("怒り", "sharp fierce narrowed eyes, furrowed brows, and shouting angry open mouth"),
     "sad": ("悲しみ", "worried drooping eyes, sad tilted brows, and hesitant slightly open mouth"),
-    "surprised": ("驚き", "wide startled open eyes, raised eyebrows, and round surprised O-shaped mouth"),
-    "shy": ("照れ", "bashful blinking upward-glancing eyes, blushing cheeks, and small shy open mouth"),
-    "sleepy": ("眠い", "sleepy half-closed relaxed eyes and yawning open mouth"),
+    "surprised": ("驚き", "wide startled open eyes, raised eyebrows, and round surprised open O-shaped mouth"),
+    "shy": ("照れ", "bashful upward-glancing eyes, raised inner brows, blushing cheeks, and small shy open mouth"),
+    "sleepy": ("眠い", "sleepy half-closed eyes, relaxed brows, and a yawning open mouth"),
 }
+
+POSITIVE_COMMON_MOUTH_CLOSE_EMOTIONS = frozenset({
+    "normal", "neutral", "joy", "amusement", "excitement", "love", "admiration",
+    "approval", "gratitude", "optimism", "pride", "relief", "caring",
+})
+
+LOCAL_EMOTION_GROUPS = {
+    **dict.fromkeys((
+        "joy", "amusement", "excitement", "love", "admiration", "approval",
+        "gratitude", "optimism", "pride", "relief", "caring",
+    ), "positive"),
+    **dict.fromkeys(("anger", "annoyance", "disapproval", "disgust"), "anger"),
+    **dict.fromkeys(("sadness", "sad", "grief", "disappointment", "remorse"), "sadness"),
+    **dict.fromkeys((
+        "desire", "curiosity", "realization", "surprise", "surprised",
+        "embarrassment", "fear", "nervousness", "confusion",
+    ), "surprise"),
+    **dict.fromkeys(("neutral", "normal", "shy", "sleepy"), "neutral"),
+}
+
 
 ACTION_PROMPTS: dict[str, tuple[str, str]] = {
     "wave": ("手を振る", "raise one hand happily to wave at the viewer with a friendly expression"),
@@ -304,6 +360,15 @@ def _fit_standing_to_canvas(base_image_path: Path) -> np.ndarray:
     return canvas
 
 
+def _resolve_gemini_key(env_file: str | Path | None) -> str:
+    return resolve_api_key(
+        ("GEMINI_API_KEY", "GOOGLE_GENERATIVE_AI_API_KEY", "GOOGLE_API_KEY"),
+        env_file=env_file,
+        required=True,
+        provider_label="Gemini",
+    )
+
+
 def _call_gemini_image_edit(
     *,
     image_png_bytes: bytes,
@@ -311,14 +376,10 @@ def _call_gemini_image_edit(
     model: str | None = None,
     env_file: str | Path | None = None,
     transport: JsonTransportFn | None = None,
+    api_key: str | None = None,
 ) -> bytes:
     """Gemini 画像編集 API を呼び出して編集後の画像バイト列 (PNG/JPEG) を返す。"""
-    api_key = resolve_api_key(
-        ("GEMINI_API_KEY", "GOOGLE_GENERATIVE_AI_API_KEY", "GOOGLE_API_KEY"),
-        env_file=env_file,
-        required=True,
-        provider_label="Gemini",
-    )
+    api_key = api_key or _resolve_gemini_key(env_file)
     resolved_model = model or DEFAULT_GEMINI_IMAGE_MODEL
     img_b64 = base64.b64encode(image_png_bytes).decode("ascii")
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{resolved_model}:generateContent"
@@ -357,10 +418,41 @@ def _call_gemini_image_edit(
     raise CloudApiError("gemini", "Gemini 応答に画像データが含まれていませんでした。")
 
 
+def _remove_isolated_mouth_components(mouth_alpha: np.ndarray, band_x1: int, band_x2: int) -> bool:
+    """口の中央にある主成分と、そこから 10 px 以内の成分だけを残す。"""
+    count, labels, stats, centroids = cv2.connectedComponentsWithStats(
+        (mouth_alpha > 0.12).astype(np.uint8), connectivity=8
+    )
+    if count <= 1:
+        return False
+
+    band_width = band_x2 - band_x1
+    center_x = (band_x1 + band_x2) / 2
+    components = np.arange(1, count)
+    central = components[np.abs(centroids[1:, 0] - center_x) <= 0.35 * band_width]
+    candidates = central if len(central) else components
+    primary = candidates[np.argmax(stats[candidates, cv2.CC_STAT_AREA])]
+
+    x, y, w, h = stats[primary, :4]
+    boxes = stats[:, :4]
+    dx = np.maximum(0, np.maximum(x - (boxes[:, 0] + boxes[:, 2]), boxes[:, 0] - (x + w)))
+    dy = np.maximum(0, np.maximum(y - (boxes[:, 1] + boxes[:, 3]), boxes[:, 1] - (y + h)))
+    keep = np.hypot(dx, dy) <= 10
+    keep[0] = False
+    foreground = keep[labels]
+
+    # 残した成分に接する半透明の縁も維持する。
+    fringe = cv2.dilate(foreground.astype(np.uint8), np.ones((3, 3), dtype=np.uint8)) > 0
+    mouth_alpha[~(foreground | ((labels == 0) & fringe))] = 0.0
+    return True
+
+
 def _extract_humanoid_face_patches(
     edited_1024: np.ndarray,
     noface_1024: np.ndarray,
     face_rect: dict[str, int],
+    anchor_eye_box: dict[str, int] | None = None,
+    anchor_mouth_box: dict[str, int] | None = None,
 ) -> tuple[np.ndarray, dict[str, int], np.ndarray, dict[str, int]]:
     """編集後立ち絵と noface ベースの顔枠内差分から目パッチと口パッチを精密に切り出す。"""
     ch, cw = edited_1024.shape[:2]
@@ -374,11 +466,23 @@ def _extract_humanoid_face_patches(
 
     alpha_gate = (edit_roi[:, :, 3] > 24).astype(np.float32)
     mid_x = fw / 2.0
+    eye_min_y, eye_max_y = 0, fh
+    if anchor_mouth_box is not None:
+        mouth_top = anchor_mouth_box["y"] - fy
+        if 3 < mouth_top <= fh:
+            eye_max_y = mouth_top - 3
+    if anchor_eye_box is not None:
+        eye_top = anchor_eye_box["y"] - fy
+        if 0 <= eye_top < eye_max_y:
+            upper_padding = max(18, int(anchor_eye_box["h"] * 0.45))
+            eye_min_y = max(0, eye_top - upper_padding)
     left_eye = None
     right_eye = None
 
     for thr, use_open, min_area in ((38.0, True, 30), (26.0, True, 24), (18.0, False, 16)):
         bw = ((diff > thr) & (alpha_gate > 0)).astype(np.uint8)
+        bw[:eye_min_y] = 0
+        bw[eye_max_y:] = 0
         if use_open:
             bw = cv2.morphologyEx(bw, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))
         num, _labels, stats, centroids = cv2.connectedComponentsWithStats(bw, connectivity=8)
@@ -402,15 +506,15 @@ def _extract_humanoid_face_patches(
 
     eye_alpha = np.zeros((fh, fw), dtype=np.float32)
     mouth_alpha = np.zeros((fh, fw), dtype=np.float32)
-    split_y = max(8, min(fh - 8, int(round(fh * 0.62))))
+    split_y = min(eye_max_y, max(8, min(fh - 8, int(round(fh * 0.62)))))
 
     if left_eye is not None and right_eye is not None:
         _, lx, ly, lw_i, lh_i, lcx, _lcy = left_eye
         _, rx, ry, rw_i, rh_i, rcx, _rcy = right_eye
         eye_x1 = max(0, min(lx, rx) - 6)
         eye_x2 = min(fw, max(lx + lw_i, rx + rw_i) + 6)
-        eye_y1 = max(0, min(ly, ry) - 6)
-        eye_y2 = min(fh, max(ly + lh_i, ry + rh_i) + 5)
+        eye_y1 = max(eye_min_y, min(ly, ry) - 6)
+        eye_y2 = min(eye_max_y, max(ly + lh_i, ry + rh_i) + 5)
 
         eye_alpha[eye_y1:eye_y2, eye_x1:eye_x2] = (
             np.clip((diff[eye_y1:eye_y2, eye_x1:eye_x2] - 12.0) / 24.0, 0.0, 1.0)
@@ -421,7 +525,7 @@ def _extract_humanoid_face_patches(
         eye_dist = max(24.0, rcx - lcx)
         mx1 = max(0, int(round(eye_cx - max(20.0, eye_dist * 0.38))))
         mx2 = min(fw, int(round(eye_cx + max(20.0, eye_dist * 0.38))))
-        my1 = min(fh - 10, eye_y2 + 3)
+        my1 = max(eye_y2, min(fh - 10, eye_y2 + 3))
         my2 = min(fh - 4, int(round(fh * 0.90)))
         if my2 > my1 and mx2 > mx1:
             m_sub = diff[my1:my2, mx1:mx2] * alpha_gate[my1:my2, mx1:mx2]
@@ -437,10 +541,10 @@ def _extract_humanoid_face_patches(
                     np.clip((diff[by1:by2, bx1:bx2] - 10.0) / 24.0, 0.0, 1.0)
                     * alpha_gate[by1:by2, bx1:bx2]
                 )
-        split_y = min(fh - 8, max(8, eye_y2 + 2))
+        split_y = min(eye_max_y, min(fh - 8, max(8, eye_y2 + 2)))
     else:
         ex1, ex2 = max(0, int(round(fw * 0.10))), min(fw, int(round(fw * 0.90)))
-        ey1, ey2 = max(0, int(round(fh * 0.18))), split_y
+        ey1, ey2 = max(eye_min_y, int(round(fh * 0.18))), split_y
         eye_alpha[ey1:ey2, ex1:ex2] = (
             np.clip((diff[ey1:ey2, ex1:ex2] - 10.0) / 26.0, 0.0, 1.0) * alpha_gate[ey1:ey2, ex1:ex2]
         )
@@ -449,6 +553,8 @@ def _extract_humanoid_face_patches(
         mouth_alpha[my1:my2, mx1:mx2] = (
             np.clip((diff[my1:my2, mx1:mx2] - 10.0) / 26.0, 0.0, 1.0) * alpha_gate[my1:my2, mx1:mx2]
         )
+
+    mouth_found = _remove_isolated_mouth_components(mouth_alpha, mx1, mx2)
 
     eye_canvas = np.zeros((ch, cw, 4), dtype=np.uint8)
     mouth_canvas = np.zeros((ch, cw, 4), dtype=np.uint8)
@@ -465,13 +571,20 @@ def _extract_humanoid_face_patches(
 
     # 差分が極端に少ない場合（同一表情等）のフォールバック
     if int(np.sum(eye_canvas[:, :, 3] > 16)) < 16:
-        ey1, ey2 = fy + int(round(fh * 0.18)), fy + split_y
+        ey1, ey2 = fy + max(eye_min_y, int(round(fh * 0.18))), fy + split_y
         ex1, ex2 = fx + int(round(fw * 0.14)), fx + int(round(fw * 0.86))
         eye_canvas[ey1:ey2, ex1:ex2] = edited_1024[ey1:ey2, ex1:ex2]
-    if int(np.sum(mouth_canvas[:, :, 3] > 16)) < 16:
+    if not mouth_found and int(np.sum(mouth_canvas[:, :, 3] > 16)) < 16:
         my1, my2 = fy + split_y, fy + int(round(fh * 0.88))
         mx1, mx2 = fx + int(round(fw * 0.30)), fx + int(round(fw * 0.70))
-        mouth_canvas[my1:my2, mx1:mx2] = edited_1024[my1:my2, mx1:mx2]
+        if anchor_mouth_box is not None:
+            # 差分がないときの原画フォールバックも基準口の矩形内に収める。
+            mx1 = max(fx, anchor_mouth_box["x"])
+            mx2 = min(fx + fw, anchor_mouth_box["x"] + anchor_mouth_box["w"])
+            my1 = max(fy + split_y, anchor_mouth_box["y"])
+            my2 = min(fy + fh, anchor_mouth_box["y"] + anchor_mouth_box["h"])
+        if mx2 > mx1 and my2 > my1:
+            mouth_canvas[my1:my2, mx1:mx2] = edited_1024[my1:my2, mx1:mx2]
 
     eye_patch, eye_box = _trim_bgra(eye_canvas, pad=2)
     mouth_patch, mouth_box = _trim_bgra(mouth_canvas, pad=2)
@@ -553,23 +666,24 @@ def _synthesize_local_emotion_preview(
     ew = max(8, fw // 10)
     eh = max(10, fh // 9)
 
-    if emotion_id == "joy":
+    group = LOCAL_EMOTION_GROUPS.get(emotion_id, "neutral")
+    if group == "positive":
         cv2.ellipse(out, (lx, ey), (ew, max(4, eh // 2)), 0, 180, 360, eye_color, 4, cv2.LINE_AA)
         cv2.ellipse(out, (rx, ey), (ew, max(4, eh // 2)), 0, 180, 360, eye_color, 4, cv2.LINE_AA)
         cv2.ellipse(out, (mx, my), (max(14, fw // 7), max(10, fh // 8)), 0, 0, 180, mouth_color, -1, cv2.LINE_AA)
-    elif emotion_id == "anger":
+    elif group == "anger":
         cv2.line(out, (lx - ew, ey - 8), (lx + ew, ey + 2), eye_color, 4, cv2.LINE_AA)
         cv2.line(out, (rx - ew, ey + 2), (rx + ew, ey - 8), eye_color, 4, cv2.LINE_AA)
         cv2.ellipse(out, (lx, ey + 4), (ew, eh), 0, 0, 360, eye_color, -1, cv2.LINE_AA)
         cv2.ellipse(out, (rx, ey + 4), (ew, eh), 0, 0, 360, eye_color, -1, cv2.LINE_AA)
         cv2.rectangle(out, (mx - max(12, fw // 8), my - 8), (mx + max(12, fw // 8), my + 12), mouth_color, -1)
-    elif emotion_id == "sad":
+    elif group == "sadness":
         cv2.line(out, (lx - ew, ey + 2), (lx + ew, ey - 8), eye_color, 3, cv2.LINE_AA)
         cv2.line(out, (rx - ew, ey - 8), (rx + ew, ey + 2), eye_color, 3, cv2.LINE_AA)
         cv2.ellipse(out, (lx, ey + 6), (ew, eh), 0, 0, 360, eye_color, -1, cv2.LINE_AA)
         cv2.ellipse(out, (rx, ey + 6), (ew, eh), 0, 0, 360, eye_color, -1, cv2.LINE_AA)
         cv2.ellipse(out, (mx, my + 6), (max(10, fw // 9), max(6, fh // 12)), 0, 180, 360, mouth_color, 4, cv2.LINE_AA)
-    elif emotion_id == "surprised":
+    elif group == "surprise":
         cv2.circle(out, (lx, ey), max(10, ew + 2), eye_color, -1, cv2.LINE_AA)
         cv2.circle(out, (rx, ey), max(10, ew + 2), eye_color, -1, cv2.LINE_AA)
         cv2.circle(out, (mx, my), max(12, fh // 8), mouth_color, -1, cv2.LINE_AA)
@@ -634,6 +748,7 @@ def generate_slot_noface_base(
     crt_detected, crt_info = _detect_crt_capability(orig_1024)
     resolved_style = ("nonhuman_crt" if crt_detected else "humanoid") if style == "auto" else style
 
+    noface_result = None
     if resolved_style == "nonhuman_crt":
         _emit_progress("CRT 画面のっぺらぼうと発光 LED パーツを抽出しています…")
         extracted = crt_info.get("extracted") or extract_crt_screen_and_emissive_face(orig_1024)
@@ -676,7 +791,8 @@ def generate_slot_noface_base(
             env_file=env_file,
             transport=transport,
         )
-        noface_1024 = gen.generate(orig_1024, face_rect).full_noface_bgra
+        noface_result = gen.generate(orig_1024, face_rect)
+        noface_1024 = noface_result.full_noface_bgra
         eye_open_arr, eye_open_box, mo_arr, mo_box = _extract_humanoid_face_patches(
             orig_1024, noface_1024, face_rect
         )
@@ -714,12 +830,31 @@ def generate_slot_noface_base(
     rig_dir.parent.mkdir(parents=True, exist_ok=True)
     staging_dir = Path(tempfile.mkdtemp(prefix=".slot-rig-stage-", dir=rig_dir.parent))
     try:
+        target_cache = cache_path(rig_dir)
+        if noface_result is not None and noface_result.raw_image_bytes is not None:
+            save_raw_edit(
+                staging_dir,
+                BASE_NOFACE,
+                noface_result.raw_image_bytes,
+                geom=noface_result.metadata["cropGeom"],
+                face_rect=face_rect,
+                model=sanitize_secret(noface_result.model or "", getattr(gen, "api_key", None)),
+                source_sha=source_digest(orig_1024),
+                base=True,
+            )
         save_png_atomic(staging_dir / "orig_standing.png", orig_1024)
         save_png_atomic(staging_dir / "base_noface.png", noface_1024)
         for rname, (arr, _box) in raw_regions.items():
             save_png_atomic(_parts_cache_path(staging_dir, rname), arr)
         updated = repack_slot_rig(staging_dir, manifest, raw_regions)
         _promote_staged_rig(staging_dir, rig_dir, clean_stale_parts=need_clean_reset)
+        if need_clean_reset and target_cache.is_dir():
+            _replace_file_with_retry(target_cache, staging_dir / "old-ai-raw")
+        staged_cache = cache_path(staging_dir)
+        if staged_cache.is_dir():
+            target_cache.mkdir(exist_ok=True)
+            for cached_file in staged_cache.iterdir():
+                _replace_file_with_retry(cached_file, cache_path(rig_dir, cached_file.name))
     finally:
         shutil.rmtree(staging_dir, ignore_errors=True)
 
@@ -730,6 +865,88 @@ def generate_slot_noface_base(
         "characterStyle": resolved_style,
         "updatedRegions": sorted(updates.keys()),
     }
+
+
+def _extract_emotion_regions(
+    edited_1024: np.ndarray,
+    noface_1024: np.ndarray,
+    face_rect: dict[str, int],
+    raw_regions: dict[str, tuple[np.ndarray, dict[str, int]]],
+    clean_emo: str,
+    is_crt: bool,
+) -> tuple[dict[str, tuple[np.ndarray, dict[str, int]]], str]:
+    if is_crt:
+        s_mask = np.zeros(edited_1024.shape[:2], dtype=np.uint8)
+        fx, fy, fw, fh = face_rect["x"], face_rect["y"], face_rect["width"], face_rect["height"]
+        s_mask[fy : fy + fh, fx : fx + fw] = 255
+        screen_inner = cv2.erode(s_mask, np.ones((5, 5), np.uint8)) > 0
+        led_bgra, clean_bin = _extract_glowing_leds_against_noface(edited_1024, noface_1024, screen_inner)
+        classified = _classify_crt_face_components(led_bgra, clean_bin, {"x": fx, "y": fy, "w": fw, "h": fh})
+        eye_open_arr, eye_open_box = compose_emotion_eye_patch(
+            [
+                _trim_bgra(classified["irides-r"], pad=2),
+                _trim_bgra(classified["irides-l"], pad=2),
+                _trim_bgra(classified["eyebrow-r"], pad=2),
+                _trim_bgra(classified["eyebrow-l"], pad=2),
+            ],
+            CANVAS_W,
+            CANVAS_H,
+        )
+        mo_arr, mo_box = _trim_bgra(classified["mouth"], pad=2)
+    else:
+        # 読み込み済みリージョンの canvasPos は整数に正規化されている。
+        eye_anchor = raw_regions.get("normal/eyeOpen") or raw_regions.get("neutral/eyeOpen")
+        mouth_anchor = raw_regions.get("normal/mouthOpen") or raw_regions.get("neutral/mouthOpen")
+        eye_open_arr, eye_open_box, mo_arr, mo_box = _extract_humanoid_face_patches(
+            edited_1024,
+            noface_1024,
+            face_rect,
+            anchor_eye_box=eye_anchor[1] if eye_anchor is not None else None,
+            anchor_mouth_box=mouth_anchor[1] if mouth_anchor is not None else None,
+        )
+
+    mo2_arr, mo2_box = synthesize_mouth_open2(mo_arr, mo_box)
+    r_eye = f"{clean_emo}/eyeOpen"
+    r_mo = f"{clean_emo}/mouthOpen"
+    r_mo2 = f"{clean_emo}/mouthOpen2"
+
+    updates: dict[str, tuple[np.ndarray, dict[str, int]]] = {
+        r_eye: (eye_open_arr, eye_open_box),
+        r_mo: (mo_arr, mo_box),
+        r_mo2: (mo2_arr, mo2_box),
+    }
+
+    has_common_mc = "common/mouthClose" in raw_regions
+    if clean_emo in POSITIVE_COMMON_MOUTH_CLOSE_EMOTIONS and has_common_mc:
+        mouth_close_key = "common/mouthClose"
+    else:
+        mc_arr, mc_box = synthesize_mouth_close(mo_arr, mo_box)
+        mouth_close_key = f"{clean_emo}/mouthClose"
+        updates[mouth_close_key] = (mc_arr, mc_box)
+
+    return updates, mouth_close_key
+
+
+def _register_extracted_emotion(
+    manifest: dict[str, Any], emotion_id: str, label: str, mouth_close_key: str
+) -> None:
+    manifest.setdefault("emotions", {})[emotion_id] = {
+        "label": label,
+        "eye_open": f"{emotion_id}/eyeOpen",
+        "eye_close": "common/eyeClose",
+        "mouth_close": mouth_close_key,
+        "mouth_open2": f"{emotion_id}/mouthOpen2",
+        "mouth_open": f"{emotion_id}/mouthOpen",
+    }
+
+
+def _extract_cached_closed_eye(
+    closed: np.ndarray,
+    noface: np.ndarray,
+    eye_open_box: dict[str, int],
+) -> tuple[np.ndarray, dict[str, int]] | None:
+    patch, box = _extract_humanoid_eye_patch_in_box(closed, noface, eye_open_box)
+    return (patch, box) if int(np.sum(patch[:, :, 3] > 16)) >= 16 else None
 
 
 def generate_slot_emotion(
@@ -761,20 +978,41 @@ def generate_slot_emotion(
     extra = f"\nAdditional style notes: {prompt.strip()}" if prompt.strip() else ""
 
     if provider == "gemini":
+        clean_emo = emotion_cache_id(clean_emo)
+        api_key = _resolve_gemini_key(env_file)
+        if sanitize_secret(clean_emo, api_key) != clean_emo:
+            raise InvalidInputError("感情 ID に認証情報は使えません。")
+        resolved_model = model or DEFAULT_GEMINI_IMAGE_MODEL
+        cached_model = sanitize_secret(resolved_model, api_key)
+        resolved_label = sanitize_secret(resolved_label, api_key)
+        source_sha = source_digest(orig_1024)
         _emit_progress(f"Gemini へ表情 '{clean_emo}' の画像生成をリクエストしています…")
         crop_png, geom = prepare_square_face_crop(orig_1024, face_rect, target_square_size=1024)
         edit_prompt = (
             f"Edit this character face to express '{clean_emo}' ({default_desc}).\n"
+            + "Draw a natural, clearly open expressive mouth suitable for lip-sync.\n"
             + ("This character displays cyan/blue glowing LED eyes and mouth on a dark CRT glass screen. Keep the dark CRT screen clean and redraw ONLY the glowing eyes/eyebrows/mouth LEDs.\n" if is_crt else "")
             + "CRITICAL: Keep the head contour, hair, helmet/bezel, ears, art style, exact scale, and exact position 100% unchanged."
-            + extra
         )
         edited_bytes = _call_gemini_image_edit(
             image_png_bytes=crop_png,
-            prompt_text=edit_prompt,
-            model=model,
-            env_file=env_file,
+            prompt_text=edit_prompt + extra,
+            model=resolved_model,
             transport=transport,
+            api_key=api_key,
+        )
+        # 追加指示は自由入力のため、キャッシュには定型プロンプトだけを残す。
+        save_raw_edit(
+            rig_dir,
+            clean_emo,
+            edited_bytes,
+            geom=geom,
+            face_rect=face_rect,
+            model=cached_model,
+            source_sha=source_sha,
+            emotion_id=clean_emo,
+            label=resolved_label,
+            prompt=sanitize_secret(edit_prompt, api_key),
         )
         edited_1024 = composite_pixel_locked_face(orig_1024, edited_bytes, geom, face_rect)
     else:
@@ -782,47 +1020,10 @@ def generate_slot_emotion(
         edited_1024 = _synthesize_local_emotion_preview(orig_1024, noface_1024, face_rect, clean_emo, is_crt)
 
     _emit_progress("目・口 5 パーツを抽出しています…")
-    if is_crt:
-        s_mask = np.zeros((orig_1024.shape[0], orig_1024.shape[1]), dtype=np.uint8)
-        fx, fy, fw, fh = face_rect["x"], face_rect["y"], face_rect["width"], face_rect["height"]
-        s_mask[fy : fy + fh, fx : fx + fw] = 255
-        screen_inner = cv2.erode(s_mask, np.ones((5, 5), np.uint8)) > 0
-        led_bgra, clean_bin = _extract_glowing_leds_against_noface(edited_1024, noface_1024, screen_inner)
-        classified = _classify_crt_face_components(led_bgra, clean_bin, {"x": fx, "y": fy, "w": fw, "h": fh})
-        eye_open_arr, eye_open_box = compose_emotion_eye_patch(
-            [
-                _trim_bgra(classified["irides-r"], pad=2),
-                _trim_bgra(classified["irides-l"], pad=2),
-                _trim_bgra(classified["eyebrow-r"], pad=2),
-                _trim_bgra(classified["eyebrow-l"], pad=2),
-            ],
-            CANVAS_W,
-            CANVAS_H,
-        )
-        mo_arr, mo_box = _trim_bgra(classified["mouth"], pad=2)
-    else:
-        eye_open_arr, eye_open_box, mo_arr, mo_box = _extract_humanoid_face_patches(
-            edited_1024, noface_1024, face_rect
-        )
-
-    mo2_arr, mo2_box = synthesize_mouth_open2(mo_arr, mo_box)
-    r_eye = f"{clean_emo}/eyeOpen"
-    r_mo = f"{clean_emo}/mouthOpen"
-    r_mo2 = f"{clean_emo}/mouthOpen2"
-
-    updates: dict[str, tuple[np.ndarray, dict[str, int]]] = {
-        r_eye: (eye_open_arr, eye_open_box),
-        r_mo: (mo_arr, mo_box),
-        r_mo2: (mo2_arr, mo2_box),
-    }
-
-    has_common_mc = "common/mouthClose" in raw_regions
-    if clean_emo in ("normal", "joy") and has_common_mc:
-        mouth_close_key = "common/mouthClose"
-    else:
-        mc_arr, mc_box = synthesize_mouth_close(mo_arr, mo_box)
-        mouth_close_key = f"{clean_emo}/mouthClose"
-        updates[mouth_close_key] = (mc_arr, mc_box)
+    updates, mouth_close_key = _extract_emotion_regions(
+        edited_1024, noface_1024, face_rect, raw_regions, clean_emo, is_crt
+    )
+    eye_open_arr, eye_open_box = updates[f"{clean_emo}/eyeOpen"]
 
     if not is_crt and provider == "gemini" and (clean_emo == "normal" or "common/eyeClose" not in raw_regions):
         _emit_progress("キャラ画風に合わせて閉じ目パーツを生成しています…")
@@ -835,14 +1036,23 @@ def generate_slot_emotion(
         closed_bytes = _call_gemini_image_edit(
             image_png_bytes=close_crop_png,
             prompt_text=close_prompt,
-            model=model,
-            env_file=env_file,
+            model=resolved_model,
             transport=transport,
+            api_key=api_key,
+        )
+        save_raw_edit(
+            rig_dir,
+            COMMON_EYE_CLOSE,
+            closed_bytes,
+            geom=close_geom,
+            face_rect=face_rect,
+            model=cached_model,
+            source_sha=source_sha,
         )
         closed_1024 = composite_pixel_locked_face(orig_1024, closed_bytes, close_geom, face_rect)
-        ai_ec_arr, ai_ec_box = _extract_humanoid_eye_patch_in_box(closed_1024, noface_1024, eye_open_box)
-        if int(np.sum(ai_ec_arr[:, :, 3] > 16)) >= 16:
-            updates["common/eyeClose"] = (ai_ec_arr, ai_ec_box)
+        closed_eye = _extract_cached_closed_eye(closed_1024, noface_1024, eye_open_box)
+        if closed_eye is not None:
+            updates["common/eyeClose"] = closed_eye
             manifest["eyeCloseSource"] = "ai"
         elif "common/eyeClose" not in raw_regions:
             ec_arr, ec_box = _synthesize_local_humanoid_close_eye(eye_open_arr, eye_open_box)
@@ -855,14 +1065,7 @@ def generate_slot_emotion(
         raw_regions[rname] = (arr, box)
         save_png_atomic(_parts_cache_path(rig_dir, rname), arr)
 
-    manifest.setdefault("emotions", {})[clean_emo] = {
-        "label": resolved_label,
-        "eye_open": r_eye,
-        "eye_close": "common/eyeClose",
-        "mouth_close": mouth_close_key,
-        "mouth_open2": r_mo2,
-        "mouth_open": r_mo,
-    }
+    _register_extracted_emotion(manifest, clean_emo, resolved_label, mouth_close_key)
 
     _emit_progress("パーツシートを再パッキングしています…")
     updated = repack_slot_rig(rig_dir, manifest, raw_regions)
@@ -871,6 +1074,93 @@ def generate_slot_emotion(
         "success": True,
         "manifest": updated,
         "updatedRegions": sorted(updates.keys()),
+    }
+
+
+def reextract_slot_emotions(
+    rig_dir: Path, *, emotion_id: str | None = None, emotion_ids: list[str] | None = None
+) -> dict[str, Any]:
+    """Gemini の保存画像からローカルで再抽出し、完成したリグを一度だけ公開する。"""
+    if emotion_ids is not None and (emotion_id is not None or not emotion_ids):
+        raise InvalidInputError("再抽出する感情 ID を指定してください。")
+    requested = emotion_ids if emotion_ids is not None else ([emotion_id] if emotion_id is not None else None)
+    selected = None
+    if requested is not None:
+        priority = {"normal": 0, "neutral": 1}
+        unique_ids = dict.fromkeys(emotion_cache_id(eid) for eid in requested)
+        selected = sorted(unique_ids, key=lambda eid: priority.get(eid, 2))
+    manifest = load_rig_manifest(rig_dir)
+    raw_regions = _load_raw_regions(rig_dir, manifest)
+    original = _restore_canvas_from_base_region(rig_dir, manifest, raw_regions)
+    face_rect = _norm_face_rect(manifest.get("faceRect"), original.shape[1], original.shape[0])
+    is_crt = manifest.get("characterStyle") == "nonhuman_crt"
+    options = {"source_sha": source_digest(original), "source_size": original.shape[:2]}
+
+    candidates = selected if selected is not None else list_cached_emotion_ids(rig_dir)
+    regenerated_base = None
+    updates: dict[str, tuple[np.ndarray, dict[str, int]]] = {}
+    if selected is None and not is_crt:
+        base_cache = load_raw_edit(rig_dir, BASE_NOFACE, base=True, **options)
+        if base_cache is not None:
+            image, meta = base_cache
+            _emit_progress("保存済みのっぺらぼう画像を整列しています…")
+            regenerated_base = composite_pixel_locked_face(original, image, meta["geom"], meta["faceRect"])
+            updates["base"] = _trim_bgra(regenerated_base, pad=2)
+    noface = regenerated_base if regenerated_base is not None else _load_or_build_base_noface(rig_dir, original, manifest)
+
+    reextracted = []
+    eye_reference = None
+    for eid in candidates:
+        cached = load_raw_edit(rig_dir, eid, expected_emotion=eid, **options)
+        if cached is None:
+            continue
+        image, meta = cached
+        _emit_progress(f"保存済み画像から感情 '{eid}' のパーツを再抽出しています…")
+        edited = composite_pixel_locked_face(original, image, meta["geom"], meta["faceRect"])
+        regions, mouth_close_key = _extract_emotion_regions(edited, noface, face_rect, raw_regions, eid, is_crt)
+        raw_regions.update(regions)
+        updates.update(regions)
+        label = manifest.get("emotions", {}).get(eid, {}).get("label") or meta.get("label") or eid
+        _register_extracted_emotion(manifest, eid, label, mouth_close_key)
+        reextracted.append(eid)
+        if eye_reference is None:
+            eye_reference = regions[f"{eid}/eyeOpen"]
+
+    if not reextracted and regenerated_base is None:
+        target = "選択した感情の" if selected is not None else ""
+        raise InvalidInputError(f"現在の立ち絵に対応する{target}保存済み AI 画像がありません。先に Gemini で生成してください。")
+
+    if eye_reference is None:
+        eye_reference = raw_regions.get("normal/eyeOpen") or raw_regions.get("neutral/eyeOpen")
+    if eye_reference is not None:
+        eye_arr, eye_box = eye_reference
+        if not is_crt:
+            closed_cache = load_raw_edit(rig_dir, COMMON_EYE_CLOSE, **options)
+            if closed_cache is not None:
+                image, meta = closed_cache
+                closed = composite_pixel_locked_face(original, image, meta["geom"], meta["faceRect"])
+                closed_eye = _extract_cached_closed_eye(closed, noface, eye_box)
+                if closed_eye is not None:
+                    updates["common/eyeClose"] = closed_eye
+                    manifest["eyeCloseSource"] = "ai"
+        if "common/eyeClose" not in updates and "common/eyeClose" not in raw_regions:
+            updates["common/eyeClose"] = _synthesize_local_humanoid_close_eye(eye_arr, eye_box)
+
+    raw_regions.update(updates)
+    _emit_progress("再抽出したパーツをパーツシートへまとめています…")
+    staging_dir = Path(tempfile.mkdtemp(prefix=".slot-rig-stage-", dir=rig_dir.parent))
+    try:
+        if regenerated_base is not None:
+            save_png_atomic(staging_dir / "base_noface.png", regenerated_base)
+        updated = repack_slot_rig(staging_dir, manifest, raw_regions)
+        _promote_staged_rig(staging_dir, rig_dir, clean_stale_parts=False)
+    finally:
+        shutil.rmtree(staging_dir, ignore_errors=True)
+    return {
+        "success": True,
+        "manifest": updated,
+        "reextractedEmotions": reextracted,
+        "updatedRegions": sorted(updates),
     }
 
 

@@ -10,7 +10,12 @@ from typing import Any
 
 from .constants import EXIT_ERROR, EXIT_OK
 from .errors import InvalidInputError, StudioError
-from .slot_ai_pipeline import generate_slot_action, generate_slot_emotion, generate_slot_noface_base
+from .slot_ai_pipeline import (
+    generate_slot_action,
+    generate_slot_emotion,
+    generate_slot_noface_base,
+    reextract_slot_emotions,
+)
 from .slot_rig_editor import (
     _load_raw_regions,
     init_empty_slot_rig,
@@ -77,6 +82,10 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ge.add_argument("--provider", default="gemini", choices=["local", "gemini"], help="生成プロバイダ")
     p_ge.add_argument("--model", default=None, help="画像編集モデル名")
     p_ge.add_argument("--env-file", default=None, help="API キー参照用 .env パス")
+
+    p_reextract = sub.add_parser("reextract-emotions", help="保存済み AI 画像から表情パーツを再抽出する")
+    p_reextract.add_argument("--rig-dir", required=True, help="slot_rig ディレクトリ")
+    p_reextract.add_argument("--emotion", action="append", help="対象感情 ID（複数指定可。省略時はすべて）")
 
     p_ga = sub.add_parser("generate-action", help="指定アクションベースを AI 生成・頭部整列・顔ロックする")
     p_ga.add_argument("--rig-dir", required=True, help="slot_rig ディレクトリ")
@@ -158,6 +167,9 @@ def main(argv: list[str] | None = None) -> int:
                 env_file=args.env_file,
             )
             result = {**res, "command": "generate-emotion"}
+        elif cmd == "reextract-emotions":
+            res = reextract_slot_emotions(rig_dir, emotion_ids=args.emotion)
+            result = {**res, "command": cmd}
         elif cmd == "generate-action":
             res = generate_slot_action(
                 rig_dir,

@@ -80,7 +80,11 @@ export function createLocalMascotStorage(workspaceDir = DEFAULT_WORKSPACE_DIR) {
             return null;
         }
         const paths = resolveMascotPaths(mascotId);
-        return resolveContainedPath(paths.mascotDir, decodedSub);
+        const target = resolveContainedPath(paths.mascotDir, decodedSub);
+        if (!target) return null;
+        const segments = path.relative(paths.mascotDir, target).toLowerCase().split(path.sep);
+        if (segments.includes('ai_raw')) return null;
+        return target;
     }
 
     /** ワークスペース配下のマスコット一覧を読み込む。 */

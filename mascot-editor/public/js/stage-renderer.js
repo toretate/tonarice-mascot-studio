@@ -144,6 +144,10 @@ export class StageRenderer {
         if (!manifest.emotions?.[emoId]) emoId = emotionIds[0] || 'normal';
         if (!manifest.actions?.[actId]) actId = actionIds[0] || 'idle';
 
+        return { emoId, actId, ...this.#resolveFaceFrame(state, sec) };
+    }
+
+    #resolveFaceFrame(state, sec) {
         // 瞬き判定
         let eyeClosed = state.forceEyeClose;
         if (!eyeClosed && state.autoBlink) {
@@ -152,17 +156,48 @@ export class StageRenderer {
         }
 
         // 口パク判定
-        const mouthEmo = resolveActionMouthEmotion(manifest, actId, emoId);
         let mouthKey = 'mouth_close';
         if (state.forceMouthKey && state.forceMouthKey !== 'auto') {
             mouthKey = state.forceMouthKey;
         } else if (state.autoTalk) {
-            const frames = getLipSyncFrames(manifest);
+            const frames = getLipSyncFrames(state.manifest);
             const idx = Math.floor(sec * 6.5) % frames.length;
             mouthKey = frames[idx];
         }
 
-        return { emoId, actId, mouthEmo, eyeClosed, mouthKey };
+        return { eyeClosed, mouthKey };
+    }
+
+    #drawFace(ctx, state, emotion, mouthEmotion, eyeClosed, mouthKey) {
+        const eyeReg = eyeClosed ? emotion.eye_close : emotion.eye_open;
+        this.#drawRegionToLogical(ctx, state.sheetImage, state.manifest, eyeReg || emotion.eye_open, 1.0);
+        const mouthReg = mouthEmotion[mouthKey] || mouthEmotion.mouth_open || mouthEmotion.mouth_close;
+        this.#drawRegionToLogical(ctx, state.sheetImage, state.manifest, mouthReg, 1.0);
+    }
+
+    renderEmotionPreview(ctx, emotionId, now) {
+        const { state } = this.stateManager;
+        const { manifest, sheetImage } = state;
+        const width = ctx.canvas.width;
+        const height = ctx.canvas.height;
+        ctx.clearRect(0, 0, width, height);
+        if (!manifest || !sheetImage) return;
+
+        const lw = manifest.canvas?.width || 1024;
+        const lh = manifest.canvas?.height || 1280;
+        const face = normalizeFaceRect(manifest.faceRect);
+        const size = face ? Math.max(face.width, face.height) * 1.6 : Math.min(lw, lh) * 0.5;
+        const cx = face ? face.x + face.width / 2 : lw / 2;
+        const cy = face ? face.y + face.height / 2 : size / 2;
+        const scale = width / size;
+        const emotion = manifest.emotions?.[emotionId] || {};
+        const { eyeClosed, mouthKey } = this.#resolveFaceFrame(state, (now - this.startTime) / 1000);
+
+        ctx.save();
+        ctx.setTransform(scale, 0, 0, scale, width / 2 - cx * scale, height / 2 - cy * scale);
+        this.#drawRegionToLogical(ctx, sheetImage, manifest, 'base');
+        this.#drawFace(ctx, state, emotion, emotion, eyeClosed, mouthKey);
+        ctx.restore();
     }
 
     #renderRigMode(ctx, cw, ch, state, sec) {
@@ -174,7 +209,8 @@ export class StageRenderer {
             this.offscreenCanvas.height = lh;
         }
 
-        const { emoId, actId, mouthEmo, eyeClosed, mouthKey } = this.#resolvePoseFrame(state, sec);
+        const { emoId, actId, eyeClosed, mouthKey } = this.#resolvePoseFrame(state, sec);
+        const mouthEmo = resolveActionMouthEmotion(manifest, actId, emoId);
         const octx = this.offscreenCtx;
         octx.clearRect(0, 0, lw, lh);
 
@@ -188,10 +224,7 @@ export class StageRenderer {
         }
 
         this.#drawRegionToLogical(octx, state.sheetImage, manifest, actionDef.baseRegion || 'base', 1.0);
-        const eyeReg = eyeClosed ? emoDef.eye_close : emoDef.eye_open;
-        this.#drawRegionToLogical(octx, state.sheetImage, manifest, eyeReg || emoDef.eye_open, 1.0);
-        const mouthReg = mouthEmoDef[mouthKey] || mouthEmoDef.mouth_open || mouthEmoDef.mouth_close;
-        this.#drawRegionToLogical(octx, state.sheetImage, manifest, mouthReg, 1.0);
+        this.#drawFace(octx, state, emoDef, mouthEmoDef, eyeClosed, mouthKey);
 
         // 表示倍率とフォーカスの計算（220% は faceRect 中心にフォーカス）
         const baseScale = Math.min((cw * 0.9) / lw, (ch * 0.92) / lh);
@@ -294,7 +327,7 @@ export class StageRenderer {
 
     #bindPointerEvents() {
         this.canvas.addEventListener('pointerdown', (event) => {
-            if (event.button !== 0 || !this.lastViewMetrics) return;
+            if (event.button !== 0 || !this.lastViewMetrics || this.stateManager.state.busy) return;
             const { cx, cy } = this.#clientToCanvas(event);
             const m = this.lastViewMetrics;
             const { state } = this.stateManager;
@@ -360,7 +393,7 @@ export class StageRenderer {
         });
 
         this.canvas.addEventListener('pointermove', (event) => {
-            if (!this.dragSession || this.dragSession.pointerId !== event.pointerId || !this.lastViewMetrics) return;
+            if (!this.dragSession || this.dragSession.pointerId !== event.pointerId || !this.lastViewMetrics || this.stateManager.state.busy) return;
             const { cx, cy } = this.#clientToCanvas(event);
             const m = this.lastViewMetrics;
             const { state } = this.stateManager;

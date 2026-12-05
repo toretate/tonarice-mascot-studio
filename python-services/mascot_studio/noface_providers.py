@@ -39,6 +39,7 @@ class NofaceGenerationResult:
     provider_id: str
     model: str | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
+    raw_image_bytes: bytes | None = field(default=None, repr=False)
 
 
 @runtime_checkable
@@ -102,6 +103,28 @@ def generate_noface_local_array(src_bgra: np.ndarray, face_rect: dict[str, int])
     return result
 
 
+def _resize_square(image: np.ndarray, side: int) -> np.ndarray:
+    if image.shape[:2] == (side, side):
+        return image
+    interpolation = cv2.INTER_AREA if max(image.shape[:2]) > side else cv2.INTER_CUBIC
+    return cv2.resize(image, (side, side), interpolation=interpolation)
+
+
+def _square_face_reference(src_bgra: np.ndarray, geom: dict[str, int]) -> tuple[np.ndarray, np.ndarray]:
+    crop = src_bgra[geom["y1"]:geom["y2"], geom["x1"]:geom["x2"]]
+    alpha = crop[:, :, 3:4].astype(np.float32) / 255.0
+    white_composite = (crop[:, :, :3] * alpha + 255.0 * (1.0 - alpha)).astype(np.uint8)
+
+    side = geom["sqSide"]
+    square = np.full((side, side, 3), 255, dtype=np.uint8)
+    opaque = np.zeros((side, side), dtype=np.uint8)
+    x, y = geom["offX"], geom["offY"]
+    w, h = geom["cropW"], geom["cropH"]
+    square[y:y + h, x:x + w] = white_composite
+    opaque[y:y + h, x:x + w] = (crop[:, :, 3] > 24).astype(np.uint8) * 255
+    return square, opaque
+
+
 def prepare_square_face_crop(
     src_bgra: np.ndarray,
     face_rect: dict[str, int],
@@ -129,31 +152,7 @@ def prepare_square_face_crop(
 
     cw = max(1, x2 - x1)
     ch = max(1, y2 - y1)
-    crop_bgra = src_bgra[y1:y2, x1:x2]
-
-    # 白背景へ合成
-    alpha = crop_bgra[:, :, 3:4].astype(np.float32) / 255.0
-    fg = crop_bgra[:, :, :3].astype(np.float32)
-    white_bg = np.full_like(fg, 255.0)
-    crop_bgr = (fg * alpha + white_bg * (1.0 - alpha)).clip(0, 255).astype(np.uint8)
-
-    # アスペクト歪みゼロのため 1:1 正方形キャンバスへパディング配置
     sq_side = max(cw, ch)
-    square = np.full((sq_side, sq_side, 3), 255, dtype=np.uint8)
-    off_x = (sq_side - cw) // 2
-    off_y = (sq_side - ch) // 2
-    square[off_y : off_y + ch, off_x : off_x + cw] = crop_bgr
-
-    if sq_side != target_square_size:
-        interp = cv2.INTER_AREA if sq_side > target_square_size else cv2.INTER_CUBIC
-        square_send = cv2.resize(square, (target_square_size, target_square_size), interpolation=interp)
-    else:
-        square_send = square
-
-    ok, encoded = cv2.imencode(".png", square_send)
-    if not ok:
-        raise InvalidInputError("顔クロップ画像の PNG エンコードに失敗しました。")
-
     geom = {
         "x1": x1,
         "y1": y1,
@@ -162,10 +161,133 @@ def prepare_square_face_crop(
         "cropW": cw,
         "cropH": ch,
         "sqSide": sq_side,
-        "offX": off_x,
-        "offY": off_y,
+        "offX": (sq_side - cw) // 2,
+        "offY": (sq_side - ch) // 2,
     }
+    square, _ = _square_face_reference(src_bgra, geom)
+    ok, encoded = cv2.imencode(".png", _resize_square(square, target_square_size))
+    if not ok:
+        raise InvalidInputError("顔クロップ画像の PNG エンコードに失敗しました。")
     return encoded.tobytes(), geom
+
+
+def _outer_context_mask(
+    reference: np.ndarray,
+    opaque: np.ndarray,
+    geom: dict[str, int],
+    face_rect: dict[str, int],
+) -> np.ndarray:
+    # 補間で編集箇所が外周へ混ざらないよう顔枠の周りにも余白を設ける。
+    side = reference.shape[0]
+    ratio = side / geom["sqSide"]
+    x = face_rect["x"] - geom["x1"] + geom["offX"]
+    y = face_rect["y"] - geom["y1"] + geom["offY"]
+    w, h = face_rect["width"], face_rect["height"]
+    margin = max(2, int(np.ceil(max(w, h) * 0.04 * ratio)))
+    x1 = max(0, int(np.floor(x * ratio)) - margin)
+    y1 = max(0, int(np.floor(y * ratio)) - margin)
+    x2 = min(side, int(np.ceil((x + w) * ratio)) + margin)
+    y2 = min(side, int(np.ceil((y + h) * ratio)) + margin)
+
+    edges = cv2.Canny(reference, 35, 100)
+    edge_context = cv2.dilate(edges, np.ones((13, 13), dtype=np.uint8))
+    mask = cv2.bitwise_or(opaque, edge_context)
+    mask[y1:y2, x1:x2] = 0
+    return mask
+
+
+def _masked_correlation(reference: np.ndarray, edited: np.ndarray, mask: np.ndarray) -> float:
+    a, b = reference[mask].astype(np.float32), edited[mask].astype(np.float32)
+    a -= a.mean()
+    b -= b.mean()
+    norm = float(np.linalg.norm(a) * np.linalg.norm(b))
+    return float(np.dot(a, b) / norm) if norm > 1e-6 else -1.0
+
+
+def _estimate_outer_transform(reference: np.ndarray, edited: np.ndarray, outer_mask: np.ndarray) -> np.ndarray | None:
+    # ECC と位相相関はどちらも基準座標から編集画像への変換を返す。
+    mask = outer_mask > 0
+    if np.count_nonzero(mask) < 128 or np.std(reference[mask]) < 1.0 or np.std(edited[mask]) < 1.0:
+        return None
+    before = _masked_correlation(reference, edited, mask)
+    if before >= 0.99995:
+        return None
+
+    side = reference.shape[0]
+
+    def improves(warp: np.ndarray) -> bool:
+        aligned = cv2.warpAffine(
+            edited, warp, (side, side), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderMode=cv2.BORDER_REPLICATE
+        )
+        return _masked_correlation(reference, aligned, mask) > before + 1e-5
+
+    try:
+        _, affine = cv2.findTransformECC(
+            reference,
+            edited,
+            np.eye(2, 3, dtype=np.float32),
+            cv2.MOTION_AFFINE,
+            (cv2.TERM_CRITERIA_COUNT | cv2.TERM_CRITERIA_EPS, 60, 1e-4),
+            outer_mask,
+            5,
+        )
+    except cv2.error:
+        affine = None
+
+    if affine is not None and np.isfinite(affine).all() and np.linalg.norm(affine[:, 2]) <= side * 0.12:
+        linear = affine[:, :2]
+        scales = np.linalg.svd(linear, compute_uv=False)
+        if np.linalg.det(linear) > 0 and np.all((0.88 <= scales) & (scales <= 1.12)) and improves(affine):
+            return affine
+
+    # 外周の高周波成分を比較し、マスク境界そのものの相関を滑らかな窓で抑える。
+    window = cv2.createHanningWindow((side, side), cv2.CV_32F)
+    distance = cv2.distanceTransform(outer_mask, cv2.DIST_L2, 3)
+    window *= np.clip(distance / 6.0, 0.0, 1.0)
+    ref_signal = reference.astype(np.float32)
+    edit_signal = edited.astype(np.float32)
+    ref_signal -= cv2.GaussianBlur(ref_signal, (0, 0), sigmaX=3)
+    edit_signal -= cv2.GaussianBlur(edit_signal, (0, 0), sigmaX=3)
+    try:
+        shift, _ = cv2.phaseCorrelate(ref_signal, edit_signal, window)
+    except cv2.error:
+        return None
+    if np.isfinite(shift).all() and np.linalg.norm(shift) <= side * 0.08:
+        translation = np.eye(2, 3, dtype=np.float32)
+        translation[:, 2] = shift
+        if improves(translation):
+            return translation
+    return None
+
+
+def align_edited_square_to_reference(
+    src_bgra: np.ndarray,
+    edited_bgr: np.ndarray,
+    geom: dict[str, int],
+    face_rect: dict[str, int],
+) -> np.ndarray:
+    """外周だけを評価して編集画像の微小な移動・回転・拡大を補正する。"""
+    size = 1024
+    small = 384
+    reference, opaque = _square_face_reference(src_bgra, geom)
+    reference = _resize_square(reference, size)
+    edited = _resize_square(edited_bgr, size)
+    ref_gray = cv2.cvtColor(_resize_square(reference, small), cv2.COLOR_BGR2GRAY)
+    edit_gray = cv2.cvtColor(_resize_square(edited, small), cv2.COLOR_BGR2GRAY)
+    opaque_small = cv2.resize(opaque, (small, small), interpolation=cv2.INTER_NEAREST)
+    outer_mask = _outer_context_mask(ref_gray, opaque_small, geom, face_rect)
+    transform = _estimate_outer_transform(ref_gray, edit_gray, outer_mask)
+    if transform is None:
+        return edited_bgr
+
+    transform[:, 2] *= size / small
+    return cv2.warpAffine(
+        edited,
+        transform,
+        (size, size),
+        flags=cv2.INTER_LANCZOS4 | cv2.WARP_INVERSE_MAP,
+        borderMode=cv2.BORDER_REPLICATE,
+    )
 
 
 def composite_pixel_locked_face(
@@ -180,10 +302,8 @@ def composite_pixel_locked_face(
     if decoded is None:
         raise InvalidInputError("返却された編集画像をデコードできませんでした。")
 
-    sq_side = geom["sqSide"]
-    if decoded.shape[0] != sq_side or decoded.shape[1] != sq_side:
-        interp = cv2.INTER_AREA if decoded.shape[0] > sq_side else cv2.INTER_CUBIC
-        decoded = cv2.resize(decoded, (sq_side, sq_side), interpolation=interp)
+    aligned = align_edited_square_to_reference(src_bgra, decoded, geom, face_rect)
+    decoded = _resize_square(aligned, geom["sqSide"])
 
     off_x, off_y = geom["offX"], geom["offY"]
     cw, ch = geom["cropW"], geom["cropH"]
@@ -322,6 +442,7 @@ class GeminiNofaceGenerator:
             provider_id="gemini",
             model=self.model,
             metadata={"cropGeom": geom, "pixelLocked": True},
+            raw_image_bytes=edited_bytes,
         )
 
 

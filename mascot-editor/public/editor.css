@@ -170,6 +170,14 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 .divider { height: 1px; background: var(--border); margin: 0.15rem 0; }
 
 /* リストアイテム */
+.emotion-slot-heading, .emotion-slot-row {
+    display: flex;
+    align-items: center;
+    gap: 0.45rem;
+}
+.emotion-slot-heading { justify-content: space-between; }
+.emotion-slot-row input { flex: none; accent-color: var(--accent); }
+.emotion-slot-row .slot-item { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .slot-list { display: flex; flex-direction: column; gap: 0.4rem; }
 .slot-item {
     display: flex;
@@ -238,7 +246,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 .toolbar-cluster { display: flex; align-items: center; gap: 0.25rem; flex-wrap: wrap; }
 .toolbar-label { font-size: 0.76rem; font-weight: 700; color: var(--muted); margin-right: 0.15rem; }
 .chip-btn { padding: 0.28rem 0.52rem; font-size: 0.76rem; border-radius: 0.4rem; }
-.chip-btn.active, .chip-btn[aria-pressed="true"] {
+.chip-btn.active, .chip-btn[aria-pressed="true"], .chip-btn[aria-selected="true"] {
     background: var(--accent-soft);
     border-color: var(--accent-border);
     color: var(--accent);
@@ -262,6 +270,68 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 .stage-viewport.bg-dark { background: #161822; }
 .stage-viewport.bg-light { background: #ffffff; }
 .stage-viewport.dragging { outline: 2px dashed var(--accent); outline-offset: -3px; }
+#stage-single, .emotion-gallery {
+    width: 100%;
+    height: 100%;
+    min-height: 0;
+}
+.stage-viewport:has(.emotion-gallery:not([hidden])) { grid-template-rows: minmax(0, 1fr); }
+.emotion-gallery { overflow: auto; padding: 0.75rem; }
+.emotion-gallery-header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    margin-bottom: 0.75rem;
+    padding: 0.6rem;
+    background: var(--panel);
+    border-radius: 0.4rem;
+}
+.emotion-gallery-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 11rem), 1fr));
+    gap: 0.75rem;
+}
+.emotion-gallery-card {
+    display: grid;
+    align-content: start;
+    gap: 0.4rem;
+    padding: 0.45rem;
+    border: 1px solid var(--border-strong);
+    border-radius: 0.5rem;
+}
+.emotion-gallery-card.selected {
+    outline: 2px solid var(--accent-border);
+    outline-offset: -2px;
+}
+.emotion-gallery-preview {
+    display: grid;
+    justify-items: center;
+    gap: 0.25rem;
+    width: 100%;
+    overflow-wrap: anywhere;
+    background: var(--panel);
+}
+.emotion-gallery-preview canvas { display: block; max-width: 100%; height: auto; }
+.bg-dark .emotion-gallery-preview canvas { background: #161822; }
+.bg-light .emotion-gallery-preview canvas { background: #fff; }
+.bg-checker .emotion-gallery-preview canvas {
+    background-color: #f4f2f9;
+    background-image: repeating-conic-gradient(#e7e3f2 0% 25%, transparent 0% 50%);
+    background-size: 24px 24px;
+}
+.emotion-gallery-badge {
+    font-size: 0.76rem;
+    padding: 0.15rem 0.4rem;
+    border-radius: 0.3rem;
+    background: var(--accent-soft);
+}
+.emotion-gallery-badge[data-status="missing"] {
+    background: var(--warn-bg);
+    color: var(--warn-text);
+}
+
 #stage-canvas {
     display: block;
     max-width: 100%;

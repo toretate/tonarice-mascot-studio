@@ -20,7 +20,7 @@
    - 感情（`normal` / `joy` / `anger` / `sad` / `surprised` 等）ごとに以下の統一スロットへ格納する:
      - `eyeOpen` / `eyeClose`（目・眉の開／閉パッチ）
      - `mouthClose` / `mouthOpen2`（中開） / `mouthOpen`（大開）
-   - `normal` / `joy` は原画由来のデフォルト閉口（`common/mouthClose`）を共有し、`anger` / `sad` / `surprised` 等は `synthesize_mouth_close` によりそれぞれの感情雰囲気に合った専用 `<emotion>/mouthClose` を生成して、怒りや悲しみ表現中にデフォルト口へ戻る違和感をなくす。
+   - `normal`・`neutral` と表情仕様書 §1.1 のポジティブ11感情は、原画由来の閉口（`common/mouthClose`）があれば共有し、`anger` / `sad` / `surprised` 等は `synthesize_mouth_close` によりそれぞれの感情雰囲気に合った専用 `<emotion>/mouthClose` を生成して、怒りや悲しみ表現中にデフォルト口へ戻る違和感をなくす。
    - **自動口パクの既定コマ構成**: `lipSyncDefault` として **`open2 ↔ open`（中開 ↔ 大開）の 2 コマ往復を既定** とし、会話アニメーション中に 1 コマだけ閉口へ戻る現象を防止する（任意で感情別閉口を含む `close ↔ open2 ↔ open` も選択可能）。
    - 人間キャラクター（See-Through 分解）でも CRT ロボット（`nonhuman_rig` 発光 LED 抽出）でも、**実行時の描画形式は完全に同一**のパッチ差し替えフォーマットに統一される。
 3. **元ポーズ向き維持のまま随時生成・差し替えるアクションスロット (`actions`)**
@@ -69,6 +69,18 @@
 - **Step 3（アクション）**: アクション一覧・新規枠追加、アクション別 `mouthSet` 指定（`auto` または特定感情）、口パクフレーム切替（2 コマ標準 `open2 ↔ open` ／ 3 コマ任意）、オニオンスキン比較、2D メッシュ揺れ・ホップ・呼吸・周期パラメータ調整、アクションベース PNG 差し替え。
 - **Step 4（テスト＆出力）**: 感情×アクション切替テスト、ズーム／背景／瞬き／口パク／自動巡回、ネイティブ `<dialog>` によるパーツシート画像・JSON 確認、サーバーへの Publish（`mascots/users/<userId>/<mascotId>/slot_rig/`）および個別ファイルダウンロード（`slot_rig.json` / `character_sheet.png`）。
 
+Step 2 の表情スロットでは、[マスコット表情仕様書](../../../docs/specs/マスコット表情仕様書.md) §1.1・§4.2 に準拠した28種類のプリセットを、個別・基本5種・全28種で追加できる。登録済みスロットは保持し、任意のIDとラベルも入力できる。
+
+表情生成は28種類と既存の互換ID（`normal`、`sad`、`surprised`、`shy`、`sleepy`）に対応する。Gemini には口パク用に自然で明確な開き口を指示する。`local` では感情グループごとに顔を描き分ける。Gemini の画像を顔枠外の輪郭や髪を基準に整列し、顔枠内へ合成する。人型では通常表情の目・口位置を基準に抽出範囲を制限し、口の本体から離れた成分を除去する。
+
+開き目・中口・大口の参照または対応リージョンが欠けた感情は、Step 2 と「感情一覧」から一括生成できる。未保存のリグを保存した後、選択中の生成エンジンで通常系（`normal`、`neutral`）から1件ずつ生成する。生成に成功した感情は順次反映する。キャンセル時は残りを停止し、反映済みの感情を保持する。
+
+ステージの「感情一覧」は全感情の顔アップと作成状況を表示する。瞬きと口パクは単体ステージと同じ設定に従う。カードから個別生成でき、「編集」またはダブルクリックで対象感情の Step 2 に移動する。
+
+Gemini の生成画像は、表情と共通の閉じ目を `slot_rig/ai_raw/emotions/`、のっぺらぼうを `slot_rig/ai_raw/` に、整列前の PNG として保存する。メタデータには復元用の顔枠と座標、モデル、生成日時、入力立ち絵と保存画像の照合用ハッシュを記録する。表情には ID・ラベル・定型プロンプトを追加する。自由入力の追加プロンプトや API 認証情報は保存しない。立ち絵の差し替えが成功したら、旧立ち絵のキャッシュを取り除く。
+
+Step 2 と感情一覧の「保存済み AI 画像から再抽出（API 不要）」では、現在の立ち絵に対応する保存画像を使い、通常系から順に再抽出してパーツシートを一度だけ更新する。保存済みののっぺらぼうと閉じ目も対象になる。Step 2 の一覧では、チェックを付けた感情だけを直列生成、または保存済み画像から再抽出できる。見出し横の「全選択」で一覧全体を選べる。チェックがない場合は、編集中の感情を単体生成するか、全保存画像を再抽出する。
+
 ### 5.2 Nuxt Server API（`/api/mascot-studio/*`）
 
 すべてのエンドポイントは `event.context.user?.id` による認証と ID・PNG マジックバイト・パス境界の厳格検証を行う。
@@ -86,6 +98,7 @@
 - `resynthesize-mouth --rig-dir <dir> --emotion <id> [--no-include-close]`
 - `repack --rig-dir <dir>`
 - `generate-base --rig-dir <dir> [--base-image <png>] [--style auto|humanoid|nonhuman_crt] [--provider local|gemini] [--model <str>] [--env-file <path>]`
+- `reextract-emotions --rig-dir <dir> [--emotion <id> ...]`（Gemini への接続なしで保存画像から再抽出）
 - `generate-emotion --rig-dir <dir> --emotion <id> [--label <str>] [--prompt <str>] [--provider gemini|local] [--model <str>] [--env-file <path>]`
 - `generate-action --rig-dir <dir> --action <id> [--label <str>] [--prompt <str>] [--mouth-set <str>] [--provider gemini|local] [--model <str>] [--env-file <path>]`
 
@@ -95,7 +108,7 @@
 
 ブラウザエディタの Step 1（ベース生成）・Step 2（感情 5 パーツ自動生成）・Step 3（元向き維持アクション生成）から、Nuxt サーバー内インメモリジョブマネージャ（[mascot-studio-jobs.ts](../../../app/src/server/utils/mascot-studio-jobs.ts)）経由で `mascot_studio.slot_cli` を非同期実行する。
 
-- `POST /api/mascot-studio/jobs`: `kind`（`generate-base` | `generate-emotion` | `generate-action`）を受け付け、同一マスコット排他ロック（409）付きでジョブを起動し `202 Accepted` で返却。
+- `POST /api/mascot-studio/jobs`: `kind`（`generate-base` | `generate-emotion` | `generate-action` | `reextract-emotions`）を受け付け、同一マスコット排他ロック（409）付きでジョブを起動し `202 Accepted` で返却。
 - `GET /api/mascot-studio/jobs/:jobId`: 進捗状況（stderr `[progress] ...` 行）・完了後 `slot_rig` ペイロード・失敗時メッセージ（秘密情報マスク済み）をポーリング取得。
 - `DELETE /api/mascot-studio/jobs/:jobId`: 所有者検証のうえ実行中サブプロセスを停止・キャンセル。
 

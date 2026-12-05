@@ -8,6 +8,24 @@ export const DEFAULT_EMOTION_SLOTS = [
     { key: 'mouth_open', label: '口 (大)' },
 ];
 
+const REQUIRED_EMOTION_PARTS = ['eye_open', 'mouth_open', 'mouth_open2'];
+
+export function isEmotionMissingParts(manifest, emotionId) {
+    const emotion = manifest?.emotions?.[emotionId];
+    const regions = manifest?.regions;
+    return REQUIRED_EMOTION_PARTS.some((part) => {
+        const regionKey = emotion?.[part];
+        return !regionKey || !regions || !Object.hasOwn(regions, regionKey) || !regions[regionKey];
+    });
+}
+
+export function getMissingEmotionIds(manifest) {
+    const missing = new Set(Object.keys(manifest?.emotions || {})
+        .filter((id) => isEmotionMissingParts(manifest, id)));
+    const first = ['normal', 'neutral'].filter((id) => missing.delete(id));
+    return [...first, ...missing];
+}
+
 /** 選択中アクションと感情設定から、実際に使用する口画像セットの感情 ID を解決する。 */
 export function resolveActionMouthEmotion(manifest, actionId, currentEmotion) {
     const actions = manifest?.actions || {};
@@ -57,6 +75,7 @@ export function createEditorState() {
         sourceImageUrl: '',
         crop: null,
         operationId: undefined,
+        stageView: 'single',
         stageMode: 'crop', // 'crop' | 'rig'
 
         // スロットリグ状態
@@ -69,6 +88,7 @@ export function createEditorState() {
 
         // 選択中スロット
         selectedEmotion: 'normal',
+        checkedEmotionIds: new Set(),
         selectedPartKind: 'eye_open',
         selectedAction: 'idle',
 
@@ -91,6 +111,7 @@ export function createEditorState() {
         emotionPromptDraft: '',
         actionPromptDraft: '',
         activeJob: null,
+        batchQueue: null,
         retryPollJobId: null,
 
         // 全体状態

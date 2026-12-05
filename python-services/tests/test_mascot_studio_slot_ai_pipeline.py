@@ -11,16 +11,26 @@ import cv2
 import numpy as np
 import pytest
 
-from mascot_studio.errors import CloudApiError
+from mascot_studio import slot_ai_pipeline
+from mascot_studio.errors import CloudApiError, InvalidInputError
 from mascot_studio.image_io import load_validated_rgba, save_png_atomic
+from mascot_studio.noface_providers import (
+    align_edited_square_to_reference,
+    composite_pixel_locked_face,
+    prepare_square_face_crop,
+)
 from mascot_studio.slot_ai_pipeline import (
+    EMOTION_PROMPTS,
+    LOCAL_EMOTION_GROUPS,
     _extract_humanoid_face_patches,
     _synthesize_local_humanoid_close_eye,
     generate_slot_action,
     generate_slot_emotion,
     generate_slot_noface_base,
+    reextract_slot_emotions,
 )
 from mascot_studio.slot_cli import main as slot_cli_main
+from mascot_studio.slot_rig_editor import update_slot_rig_part
 
 
 def _make_humanoid_standing_png(path: Path) -> None:
@@ -342,3 +352,310 @@ def test_generate_slot_emotion_人間キャラのnormalをGemini生成すると�
     assert "common/eyeClose" in res["updatedRegions"]
     close_cache = load_validated_rgba(rig_dir / "parts" / "common__eyeClose.png").bgra
     assert int(np.sum(close_cache[:, :, 3] > 16)) >= 16
+
+
+def test_EMOTION_PROMPTS_仕様の28感情と互換IDに日本語ラベルと英語記述がある() -> None:
+    expected = {
+        "neutral", "joy", "amusement", "excitement", "love", "admiration", "approval",
+        "gratitude", "optimism", "pride", "relief", "caring", "desire", "curiosity",
+        "realization", "surprise", "anger", "annoyance", "sadness", "grief",
+        "disappointment", "disapproval", "disgust", "embarrassment", "fear",
+        "nervousness", "confusion", "remorse",
+    }
+    aliases = {"normal", "sad", "surprised", "shy", "sleepy"}
+    assert set(EMOTION_PROMPTS) == expected | aliases
+    assert set(LOCAL_EMOTION_GROUPS) == expected | aliases
+    for label, description in EMOTION_PROMPTS.values():
+        assert any("\u3040" <= char <= "\u9fff" for char in label)
+        assert description.isascii()
+        assert all(feature in description for feature in ("eyes", "brow", "open"))
+        assert any(shape in description for shape in ("mouth", "smile", "grin"))
+
+
+@pytest.mark.parametrize("emotion_id", ["neutral", "sadness", "surprise", "embarrassment", "curiosity"])
+def test_generate_slot_emotion_新規感情をローカル生成して通常の閉じ口を共有できる(
+    tmp_path: Path, emotion_id: str
+) -> None:
+    standing = tmp_path / "human.png"
+    _make_humanoid_standing_png(standing)
+    rig_dir = tmp_path / "slot_rig"
+    generate_slot_noface_base(rig_dir, base_image_path=standing, style="humanoid", provider="local")
+
+    result = generate_slot_emotion(rig_dir, emotion_id=emotion_id, provider="local")
+
+    assert result["success"] is True
+    manifest = result["manifest"]
+    emotion = manifest["emotions"][emotion_id]
+    assert emotion["label"] == EMOTION_PROMPTS[emotion_id][0]
+    expected_mouth_close = "common/mouthClose" if emotion_id == "neutral" else f"{emotion_id}/mouthClose"
+    assert emotion["mouth_close"] == expected_mouth_close
+    for key in ("eye_open", "eye_close", "mouth_close", "mouth_open2", "mouth_open"):
+        assert emotion[key] in manifest["regions"]
+
+
+@pytest.mark.parametrize("mode", ["ecc", "phase", "affine"])
+def test_composite_pixel_locked_face_Gemini出力の並進ズレを外周コンテキスト基準で自動整列補正できる(
+    mode: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original = np.zeros((490, 460, 4), dtype=np.uint8)
+    face = {"x": 145, "y": 130, "width": 170, "height": 170}
+    # 髪・耳・襟の輪郭は編集範囲外まで続き、前髪・頬の境界は顔枠内にもかかる。
+    cv2.ellipse(original, (227, 193), (112, 121), 0, 0, 360, (29, 47, 60, 255), -1)
+    cv2.ellipse(original, (232, 201), (80, 102), -4, 0, 360, (183, 218, 247, 255), -1)
+    cv2.fillPoly(original, [np.array([[130, 132], [213, 84], [301, 123], [253, 160], [194, 147]])],
+                 (42, 65, 84, 255))
+    cv2.ellipse(original, (335, 199), (12, 23), -11, 0, 360, (153, 181, 221, 255), -1)
+    cv2.fillPoly(original, [np.array([[136, 365], [213, 304], [275, 310], [332, 386]])],
+                 (101, 122, 174, 255))
+    edited = original.copy()
+    eye_centers = [(186, 194), (264, 199)]
+    for center in eye_centers:
+        cv2.circle(edited, center, 8, (247, 43, 22, 255), -1)
+    mouth_center = (230, 248)
+    cv2.ellipse(edited, mouth_center, (17, 8), 0, 0, 360, (15, 18, 226, 255), -1)
+
+    png, geom = prepare_square_face_crop(edited, face)
+    square = cv2.imdecode(np.frombuffer(png, dtype=np.uint8), cv2.IMREAD_COLOR)
+    warp = cv2.getRotationMatrix2D((512, 512), 1.8 if mode == "affine" else 0, 1.025 if mode == "affine" else 1)
+    warp[:, 2] += (10, -8)
+    shifted = cv2.warpAffine(square, warp, (1024, 1024), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    ok, shifted_png = cv2.imencode(".png", shifted)
+    assert ok
+
+    # 同じ入力の無補正結果と比較し、位相相関の経路も独立に確認する。
+    with monkeypatch.context() as patch:
+        patch.setattr("mascot_studio.noface_providers._estimate_outer_transform", lambda *_args: None)
+        unaligned = composite_pixel_locked_face(original, shifted_png.tobytes(), geom, face)
+    if mode == "phase":
+        def fail_ecc(*_args):
+            raise cv2.error("収束しない場合を再現")
+
+        monkeypatch.setattr(cv2, "findTransformECC", fail_ecc)
+
+    result = composite_pixel_locked_face(original, shifted_png.tobytes(), geom, face)
+
+    def feature_offset(image: np.ndarray, center: tuple[int, int], is_eye: bool) -> float:
+        x, y = center
+        roi = image[y - 15:y + 16, x - 24:x + 25, :3]
+        b, g, r = roi.transpose(2, 0, 1)
+        mask = ((b > 210) & (r < 65)) if is_eye else ((r > 185) & (g < 65))
+        ys, xs = np.nonzero(mask)
+        assert len(xs) > 10
+        return float(np.hypot(xs.mean() - 24, ys.mean() - 15))
+
+    for center, is_eye in [(center, True) for center in eye_centers] + [(mouth_center, False)]:
+        assert feature_offset(unaligned, center, is_eye) > 2.0
+        assert feature_offset(result, center, is_eye) <= 2.0
+
+    context = np.zeros(original.shape[:2], dtype=bool)
+    context[138:177, 152:303] = True
+    context[174:284, 150:162] = True
+    context[174:284, 302:312] = True
+    before = np.abs(unaligned[context].astype(np.int16) - original[context]).mean()
+    after = np.abs(result[context].astype(np.int16) - original[context]).mean()
+    assert after < before * 0.35
+    outside = np.ones(original.shape[:2], dtype=bool)
+    outside[130:300, 145:315] = False
+    np.testing.assert_array_equal(result[outside], original[outside])
+    np.testing.assert_array_equal(result[:, :, 3], original[:, :, 3])
+
+
+def test_align_edited_square_to_reference_異常な変換候補を採用しない(monkeypatch: pytest.MonkeyPatch) -> None:
+    original = np.full((256, 256, 4), (235, 228, 211, 255), dtype=np.uint8)
+    cv2.rectangle(original, (0, 25), (255, 75), (21, 38, 61, 255), -1)
+    face = {"x": 79, "y": 82, "width": 97, "height": 102}
+    png, geom = prepare_square_face_crop(original, face)
+    edited = cv2.imdecode(np.frombuffer(png, dtype=np.uint8), cv2.IMREAD_COLOR)
+    edited = np.roll(edited, 20, axis=0)
+    monkeypatch.setattr(cv2, "findTransformECC", lambda *_args: (0.99, np.array(
+        [[1.4, 0.0, 0.0], [0.0, 1.4, 0.0]], dtype=np.float32
+    )))
+    monkeypatch.setattr(cv2, "phaseCorrelate", lambda *_args: ((90.0, 0.0), 1.0))
+
+    actual = align_edited_square_to_reference(original, edited, geom, face)
+
+    np.testing.assert_array_equal(actual, edited)
+
+
+@pytest.mark.parametrize("right_eye_end", [208, 200])
+def test_extract_humanoid_face_patches_基準アンカーで二重口混入と頬の孤立ゴミ線を除外できる(
+    right_eye_end: int,
+) -> None:
+    face = {"x": 40, "y": 40, "width": 220, "height": 195}
+    noface = np.full((270, 300, 4), (211, 223, 246, 255), dtype=np.uint8)
+    edited = noface.copy()
+    cv2.line(edited, (79, 81), (121, 81), (28, 34, 45, 255), 2)
+    cv2.line(edited, (92, 108), (116, 108), (40, 38, 42, 255), 1)
+    cv2.line(edited, (190, 107), (right_eye_end, 107), (40, 38, 42, 255), 1)
+    cv2.rectangle(edited, (130, 149), (170, 174), (45, 44, 196, 255), -1)
+    cv2.line(edited, (144, 143), (157, 143), (32, 32, 136, 255), 1)
+    cv2.line(edited, (120, 183), (120, 200), (54, 60, 70, 255), 1)
+
+    eye, eye_box, mouth, mouth_box = _extract_humanoid_face_patches(
+        edited, noface, face,
+        anchor_eye_box={"x": 89, "y": 102, "w": 124, "h": 20},
+        anchor_mouth_box={"x": 130, "y": 146, "w": 41, "h": 27},
+    )
+
+    def restore_alpha(patch: np.ndarray, box: dict[str, int]) -> np.ndarray:
+        canvas = np.zeros(noface.shape[:2], dtype=np.uint8)
+        x, y, w, h = box["x"], box["y"], box["w"], box["h"]
+        canvas[y:y + h, x:x + w] = patch[:, :, 3]
+        return canvas
+
+    eye_alpha = restore_alpha(eye, eye_box)
+    mouth_alpha = restore_alpha(mouth, mouth_box)
+    assert eye_alpha[108, 104] > 200
+    assert eye_alpha[107, 196] > 200
+    assert not eye_alpha[:84].any()
+    assert not eye_alpha[143:].any()
+    assert mouth_alpha[160, 150] > 200
+    assert mouth_alpha[143, 150] > 200
+    assert not mouth_alpha[181:202, 119:122].any()
+
+
+def test_generate_slot_emotion_ポジティブ系amusementでcommon_mouthCloseを共有する(tmp_path: Path) -> None:
+    standing = tmp_path / "human.png"
+    _make_humanoid_standing_png(standing)
+    rig_dir = tmp_path / "slot_rig"
+    generate_slot_noface_base(rig_dir, base_image_path=standing, style="humanoid", provider="local")
+
+    result = generate_slot_emotion(rig_dir, emotion_id="amusement", provider="local")
+
+    assert result["success"] is True
+    manifest = result["manifest"]
+    assert manifest["emotions"]["amusement"]["mouth_close"] == "common/mouthClose"
+    assert "common/mouthClose" in manifest["regions"]
+    assert "amusement/mouthClose" not in manifest["regions"]
+
+
+def test_generate_slot_emotion_Gemini生成時の生画像とメタがai_rawへ保存されAPIなしで再抽出できる(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    test_credential = "mock-gemini-credential"
+    monkeypatch.setenv("GEMINI_API_KEY", test_credential)
+    standing = tmp_path / "human.png"
+    _make_humanoid_standing_png(standing)
+    rig_dir = tmp_path / "slot_rig"
+
+    def fake_transport(_url: str, _headers: dict[str, str], payload: dict[str, Any], _timeout: float):
+        instruction, image = payload["contents"][0]["parts"]
+        pixels = np.frombuffer(base64.b64decode(image["inline_data"]["data"]), dtype=np.uint8)
+        square = cv2.imdecode(pixels, cv2.IMREAD_COLOR)
+        assert square is not None
+        if "blank 'noface' base" in instruction["text"]:
+            cv2.rectangle(square, (310, 320), (710, 680), (215, 228, 250), -1)
+        elif "gently and naturally closed" in instruction["text"]:
+            cv2.rectangle(square, (310, 320), (710, 520), (215, 228, 250), -1)
+            cv2.ellipse(square, (425, 425), (44, 14), 0, 10, 170, (45, 32, 42), 8)
+            cv2.ellipse(square, (599, 425), (44, 14), 0, 10, 170, (45, 32, 42), 8)
+        else:
+            cv2.ellipse(square, (512, 620), (54, 34), 0, 0, 360, (65, 80, 225), -1)
+        return _mock_gemini_response_from_bgr(square)
+
+    generate_slot_noface_base(
+        rig_dir, base_image_path=standing, style="humanoid", provider="gemini", transport=fake_transport
+    )
+    generate_slot_emotion(rig_dir, emotion_id="normal", provider="gemini", transport=fake_transport)
+    generate_slot_emotion(
+        rig_dir, emotion_id="amusement", provider="gemini", transport=fake_transport,
+        label=f"面白がり {test_credential}", prompt=f"保存対象外の追加プロンプト {test_credential}",
+    )
+    raw_dir = rig_dir / "ai_raw"
+    for stem in ("base_noface", "emotions/normal", "emotions/amusement", "emotions/common_eyeClose"):
+        meta_text = (raw_dir / f"{stem}_meta.json").read_text(encoding="utf-8")
+        assert test_credential not in meta_text
+        assert "保存対象外の追加プロンプト" not in meta_text
+        meta = json.loads(meta_text)
+        assert {"geom", "faceRect", "createdAt", "model"} <= meta.keys()
+        assert (raw_dir / f"{stem}_raw.png").read_bytes().startswith(bytes.fromhex("89504e470d0a1a0a"))
+    assert json.loads((raw_dir / "emotions/normal_meta.json").read_text(encoding="utf-8"))["emotionId"] == "normal"
+
+    # 元の目パーツを書き換え、再抽出でシート自体が更新されることを確認する。
+    manual = tmp_path / "manual.png"
+    save_png_atomic(manual, np.full((24, 24, 4), (40, 20, 130, 255), dtype=np.uint8))
+    update_slot_rig_part(rig_dir, region_name="normal/eyeOpen", image_path=manual)
+    sheet_path = rig_dir / "character_sheet.png"
+    modified_sheet = sheet_path.read_bytes()
+    repack = slot_ai_pipeline.repack_slot_rig
+    repack_calls = 0
+
+    def count_repack(*args, **kwargs):
+        nonlocal repack_calls
+        repack_calls += 1
+        return repack(*args, **kwargs)
+
+    def unexpected_api(*_args, **_kwargs):
+        pytest.fail("再抽出で Gemini が呼ばれました。")
+
+    monkeypatch.delenv("GEMINI_API_KEY")
+    monkeypatch.setattr(slot_ai_pipeline, "_call_gemini_image_edit", unexpected_api)
+    monkeypatch.setattr(slot_ai_pipeline, "create_noface_generator", unexpected_api)
+    monkeypatch.setattr(slot_ai_pipeline, "repack_slot_rig", count_repack)
+
+    result = reextract_slot_emotions(rig_dir)
+    assert result["success"] is True
+    assert result["reextractedEmotions"] == ["normal", "amusement"]
+    assert {"base", "common/eyeClose", "normal/eyeOpen", "amusement/mouthOpen2"} <= set(result["updatedRegions"])
+    assert result["manifest"]["emotions"]["amusement"]["mouth_close"] == "common/mouthClose"
+    assert repack_calls == 1
+    assert sheet_path.read_bytes() != modified_sheet
+
+    capsys.readouterr()
+    assert slot_cli_main(["reextract-emotions", "--rig-dir", str(rig_dir), "--emotion", "amusement"]) == 0
+    cli_result = json.loads(capsys.readouterr().out)
+    assert cli_result["reextractedEmotions"] == ["amusement"]
+    assert "base" not in cli_result["updatedRegions"]
+    assert repack_calls == 2
+
+    assert slot_cli_main([
+        "reextract-emotions", "--rig-dir", str(rig_dir),
+        "--emotion", "amusement", "--emotion", "joy", "--emotion", "normal",
+    ]) == 0
+    selected_result = json.loads(capsys.readouterr().out)
+    assert selected_result["reextractedEmotions"] == ["normal", "amusement"]
+    assert "base" not in selected_result["updatedRegions"]
+    assert repack_calls == 3
+
+    with pytest.raises(InvalidInputError, match="保存済み AI 画像がありません"):
+        reextract_slot_emotions(rig_dir, emotion_id="joy")
+    with pytest.raises(InvalidInputError, match="感情 ID|emotionId"):
+        reextract_slot_emotions(rig_dir, emotion_id="../amusement")
+
+    previous_sheet = sheet_path.read_bytes()
+    previous_manifest = (rig_dir / "slot_rig.json").read_bytes()
+    (raw_dir / "emotions/amusement_raw.png").write_bytes(b"mismatched image")
+    with pytest.raises(InvalidInputError, match="保存済み AI 画像とメタデータが読み込めません"):
+        reextract_slot_emotions(rig_dir)
+    assert repack_calls == 3
+    assert sheet_path.read_bytes() == previous_sheet
+    assert (rig_dir / "slot_rig.json").read_bytes() == previous_manifest
+
+
+def test_generate_slot_noface_base_立ち絵変更成功後に旧生画像を除去する(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    standing = tmp_path / "human.png"
+    _make_humanoid_standing_png(standing)
+    rig_dir = tmp_path / "slot_rig"
+    generate_slot_noface_base(rig_dir, base_image_path=standing, style="humanoid", provider="local")
+    old_cache = rig_dir / "ai_raw" / "emotions" / "normal_raw.png"
+    old_cache.parent.mkdir(parents=True)
+    old_cache.write_bytes(b"previous")
+
+    replacement = tmp_path / "human2.png"
+    changed = load_validated_rgba(standing).bgra
+    changed[520:900, 380:640] = (90, 210, 140, 255)
+    save_png_atomic(replacement, changed)
+
+    def fail_repack(*_args, **_kwargs):
+        raise InvalidInputError("ステージング失敗")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(slot_ai_pipeline, "repack_slot_rig", fail_repack)
+        with pytest.raises(InvalidInputError, match="ステージング失敗"):
+            generate_slot_noface_base(rig_dir, base_image_path=replacement, style="humanoid", provider="local")
+    assert old_cache.read_bytes() == b"previous"
+
+    generate_slot_noface_base(rig_dir, base_image_path=replacement, style="humanoid", provider="local")
+    assert not old_cache.exists()

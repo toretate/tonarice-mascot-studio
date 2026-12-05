@@ -1,5 +1,8 @@
+import { EMOTION_PRESETS } from './emotion-presets.js';
 import { DEFAULT_EMOTION_SLOTS, getLipSyncFrames, normalizeFaceRect } from './state.js';
 import { drawRegionThumbnail } from './stage-renderer.js';
+
+const BASIC_EMOTION_IDS = new Set(['joy', 'anger', 'sadness', 'surprise', 'embarrassment']);
 
 function el(tag, attrs = {}, ...children) {
     const node = document.createElement(tag);
@@ -263,35 +266,136 @@ function renderStep2(leftPane, rightPane, stateManager, actions) {
         return;
     }
 
-    const emotions = m.emotions || {};
+    const emotions = (m.emotions ??= {});
     const emoKeys = Object.keys(emotions);
+    const checkedIds = emoKeys.filter((id) => state.checkedEmotionIds.has(id));
+    const allChecked = emoKeys.length > 0 && checkedIds.length === emoKeys.length;
+    const refreshChecks = (focusId) => {
+        stateManager.notify('check-emotions');
+        document.getElementById(focusId)?.focus({ preventScroll: true });
+    };
     if (!emotions[state.selectedEmotion] && emoKeys.length > 0) {
         state.selectedEmotion = emoKeys[0];
     }
+
+    const hasEmotion = (id) => Object.hasOwn(emotions, id);
+    const addEmotions = (presets) => {
+        const missing = presets.filter(({ id }) => !hasEmotion(id));
+        if (missing.length === 0) {
+            if (presets.length === 1) {
+                state.selectedEmotion = presets[0].id;
+                stateManager.notify('select-emotion');
+            }
+            return;
+        }
+
+        const eyeClose = emotions.normal?.eye_close || emotions.neutral?.eye_close || 'common/eyeClose';
+        for (const { id, label } of missing) {
+            Object.defineProperty(emotions, id, {
+                value: {
+                    label,
+                    eye_open: null,
+                    eye_close: eyeClose,
+                    mouth_close: null,
+                    mouth_open2: null,
+                    mouth_open: null,
+                },
+                configurable: true,
+                enumerable: true,
+                writable: true,
+            });
+        }
+        state.selectedEmotion = missing[0].id;
+        state.dirty = true;
+        stateManager.notify('add-emotion');
+        actions.announce(`感情スロットを ${missing.length} 件追加しました。`);
+    };
+
+    const presetSelect = el('select', { id: 'emotion-preset-select' });
+    const groups = new Map();
+    for (const { id, label, category } of EMOTION_PRESETS) {
+        if (!groups.has(category)) {
+            const group = el('optgroup', { label: category });
+            groups.set(category, group);
+            presetSelect.append(group);
+        }
+        const registered = hasEmotion(id) ? '（登録済み）' : '';
+        groups.get(category).append(el('option', { value: id }, `${label} (${id})${registered}`));
+    }
+    presetSelect.value = EMOTION_PRESETS.find(({ id }) => !hasEmotion(id))?.id ?? EMOTION_PRESETS[0].id;
 
     const newEmoId = el('input', { type: 'text', placeholder: '例: shy (半角英数)', maxlength: '32' });
     const newEmoLabel = el('input', { type: 'text', placeholder: '例: 照れ', maxlength: '40' });
 
     leftPane.append(
         el('div', { className: 'pane-section' },
-            el('h2', { className: 'pane-heading' }, '感情スロット一覧'),
-            el('div', { className: 'slot-list' },
-                ...emoKeys.map((eid) => {
-                    const emo = emotions[eid];
-                    const readyCount = DEFAULT_EMOTION_SLOTS.filter((s) => emo?.[s.key]).length;
-                    return el('button', {
-                        type: 'button',
-                        className: `slot-item ${state.selectedEmotion === eid ? 'active' : ''}`,
-                        onClick: () => {
-                            state.selectedEmotion = eid;
-                            stateManager.notify('select-emotion');
-                        },
+            el('div', { className: 'emotion-slot-heading' },
+                el('h2', { className: 'pane-heading' }, '感情スロット一覧'),
+                el('button', {
+                    id: 'emotion-select-all',
+                    type: 'button',
+                    className: 'btn-quiet',
+                    disabled: emoKeys.length === 0,
+                    onClick: () => {
+                        state.checkedEmotionIds = new Set(allChecked ? [] : emoKeys);
+                        refreshChecks('emotion-select-all');
                     },
-                        el('span', {}, `${emo?.label || eid} (${eid})`),
-                        el('span', { className: 'slot-item-meta' }, `${readyCount}/5`),
+                }, allChecked ? '全解除' : '全選択'),
+            ),
+            el('div', { className: 'slot-list' },
+                ...emoKeys.map((eid, index) => {
+                    const emo = emotions[eid];
+                    const slotLabel = `${emo?.label || eid} (${eid})`;
+                    const readyCount = DEFAULT_EMOTION_SLOTS.filter((s) => emo?.[s.key]).length;
+                    const checkId = `emotion-check-${index}`;
+                    return el('div', { className: 'emotion-slot-row' },
+                        el('input', {
+                            id: checkId,
+                            type: 'checkbox',
+                            'aria-label': `${slotLabel} を一括処理の対象にする`,
+                            checked: state.checkedEmotionIds.has(eid),
+                            onChange: (event) => {
+                                if (event.target.checked) state.checkedEmotionIds.add(eid);
+                                else state.checkedEmotionIds.delete(eid);
+                                refreshChecks(checkId);
+                            },
+                        }),
+                        el('button', {
+                            type: 'button',
+                            className: `slot-item ${state.selectedEmotion === eid ? 'active' : ''}`,
+                            onClick: () => {
+                                state.selectedEmotion = eid;
+                                stateManager.notify('select-emotion');
+                            },
+                        },
+                            el('span', {}, slotLabel),
+                            el('span', { className: 'slot-item-meta' }, `${readyCount}/5`),
+                        ),
                     );
                 }),
             ),
+        ),
+        el('div', { className: 'pane-section' },
+            el('div', { className: 'divider' }),
+            el('label', { className: 'pane-heading', for: 'emotion-preset-select' }, 'プリセットから追加'),
+            presetSelect,
+            el('button', {
+                type: 'button',
+                className: 'btn-quiet',
+                onClick: () => addEmotions(EMOTION_PRESETS.filter(({ id }) => id === presetSelect.value)),
+            }, 'プリセットを追加'),
+            el('button', {
+                type: 'button',
+                className: 'btn-quiet',
+                disabled: [...BASIC_EMOTION_IDS].every(hasEmotion),
+                onClick: () => addEmotions(EMOTION_PRESETS.filter(({ id }) => BASIC_EMOTION_IDS.has(id))),
+            }, '基本 5 種を追加'),
+            el('button', {
+                type: 'button',
+                className: 'btn-quiet',
+                disabled: EMOTION_PRESETS.every(({ id }) => hasEmotion(id)),
+                onClick: () => addEmotions(EMOTION_PRESETS),
+            }, '28 種すべて追加'),
         ),
         el('div', { className: 'pane-section' },
             el('div', { className: 'divider' }),
@@ -307,17 +411,7 @@ function renderStep2(leftPane, rightPane, stateManager, actions) {
                         actions.announce('感情 ID は半角英数字・ハイフン・アンダースコアで入力してください。', true);
                         return;
                     }
-                    m.emotions[id] = {
-                        label: newEmoLabel.value.trim() || id,
-                        eye_open: null,
-                        eye_close: m.emotions?.normal?.eye_close || 'common/eyeClose',
-                        mouth_close: null,
-                        mouth_open2: null,
-                        mouth_open: null,
-                    };
-                    state.selectedEmotion = id;
-                    state.dirty = true;
-                    stateManager.notify('add-emotion');
+                    addEmotions([{ id, label: newEmoLabel.value.trim() || id }]);
                 },
             }, '感情スロットを追加'),
         ),
@@ -445,6 +539,9 @@ function renderStep2(leftPane, rightPane, stateManager, actions) {
                 el('option', { value: 'local' }, 'ローカル合成 (テスト用)'),
             );
             emoProv.value = state.aiProvider || 'gemini';
+            const batchCount = checkedIds.length;
+            const canGenerateSingle = Object.hasOwn(emotions, state.selectedEmotion);
+            const canGenerate = !state.busy && state.rigSource === 'server' && Boolean(state.selectedMascotId);
             return el('div', { className: 'pane-section' },
                 el('div', { className: 'divider' }),
                 el('h2', { className: 'pane-heading' }, 'AI 表情5パーツ自動生成'),
@@ -462,15 +559,35 @@ function renderStep2(leftPane, rightPane, stateManager, actions) {
                     id: 'ai-generate-emotion-btn',
                     type: 'button',
                     className: 'btn-primary btn-block',
-                    disabled: state.busy || state.rigSource !== 'server' || !state.selectedMascotId,
+                    disabled: !canGenerate || (batchCount === 0 && !canGenerateSingle),
+                    onClick: () => {
+                        const provider = emoProv.value;
+                        const prompt = state.emotionPromptDraft || '';
+                        if (batchCount) {
+                            actions.startEmotionsBatch({ provider, prompt, emotionIds: checkedIds });
+                            return;
+                        }
+                        actions.startAiJob({
+                            kind: 'generate-emotion',
+                            emotionId: state.selectedEmotion,
+                            label: curEmo.label || state.selectedEmotion,
+                            prompt,
+                            provider,
+                        });
+                    },
+                }, batchCount
+                    ? `選択中の感情（${batchCount}件）を自動生成`
+                    : `「${curEmo.label || state.selectedEmotion}」を自動生成`),
+                el('button', {
+                    id: 'ai-reextract-emotions-btn',
+                    type: 'button',
+                    className: 'btn-quiet btn-block',
+                    disabled: !canGenerate,
                     onClick: () => actions.startAiJob({
-                        kind: 'generate-emotion',
-                        emotionId: state.selectedEmotion,
-                        label: curEmo.label || state.selectedEmotion,
-                        prompt: state.emotionPromptDraft || '',
-                        provider: emoProv.value,
+                        kind: 'reextract-emotions',
+                        ...(batchCount ? { emotionIds: checkedIds } : {}),
                     }),
-                }, `「${curEmo.label || state.selectedEmotion}」の5パーツを AI 自動生成`),
+                }, batchCount ? `保存済み画像から再抽出（${batchCount}件）` : '保存済み画像から再抽出'),
             );
         })(),
     );

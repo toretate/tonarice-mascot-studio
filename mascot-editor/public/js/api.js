@@ -89,7 +89,11 @@ export function startStudioJob(payload, onAuthRequired = null) {
 }
 
 export function fetchStudioJob(jobId, onAuthRequired = null) {
-    return requestJson(`/api/mascot-studio/jobs/${encodeURIComponent(jobId)}`, { method: 'GET' }, onAuthRequired);
+    return requestJson(
+        `/api/mascot-studio/jobs/${encodeURIComponent(jobId)}`,
+        { method: 'GET', signal: AbortSignal.timeout(15_000) },
+        onAuthRequired,
+    );
 }
 
 export function cancelStudioJob(jobId, onAuthRequired = null) {

@@ -42,6 +42,10 @@
 
         <section class="pane pane-stage" aria-label="ライブプレビューステージ">
             <div class="stage-toolbar">
+                <div class="stage-view-tabs toolbar-cluster" role="tablist" aria-label="ステージ表示モード">
+                    <button id="stage-view-single-btn" type="button" class="chip-btn" role="tab" data-stage-view="single" aria-selected="true" aria-controls="stage-single">単体ステージ</button>
+                    <button id="stage-view-gallery-btn" type="button" class="chip-btn" role="tab" data-stage-view="gallery" aria-selected="false" aria-controls="emotion-gallery" tabindex="-1">感情一覧</button>
+                </div>
                 <div class="toolbar-cluster" role="group" aria-label="表示倍率">
                     <span class="toolbar-label">拡大</span>
                     <button type="button" class="chip-btn" data-zoom="2.2">220%</button>
@@ -67,10 +71,13 @@
             </div>
 
             <div id="stage-viewport" class="stage-viewport bg-checker">
-                <canvas id="stage-canvas" width="900" height="760" aria-label="マスコット表示キャンバス"></canvas>
-                <div id="stage-empty" class="stage-empty" hidden>
-                    <p>立ち絵画像、または <code>slot_rig.json</code> + <code>character_sheet.png</code> をここへドロップするか、右のパネルから開いてください。</p>
+                <div id="stage-single" role="tabpanel" tabindex="0" aria-labelledby="stage-view-single-btn">
+                    <canvas id="stage-canvas" width="900" height="760" aria-label="マスコット表示キャンバス"></canvas>
+                    <div id="stage-empty" class="stage-empty" hidden>
+                        <p>立ち絵画像、または <code>slot_rig.json</code> + <code>character_sheet.png</code> をここへドロップするか、右のパネルから開いてください。</p>
+                    </div>
                 </div>
+                <div id="emotion-gallery" class="emotion-gallery" role="tabpanel" tabindex="0" aria-labelledby="stage-view-gallery-btn" hidden></div>
             </div>
 
             <div id="job-banner" class="job-banner" hidden>
