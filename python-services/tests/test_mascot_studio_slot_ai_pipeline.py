@@ -22,6 +22,7 @@ from mascot_studio.noface_providers import (
 from mascot_studio.slot_ai_pipeline import (
     EMOTION_PROMPTS,
     LOCAL_EMOTION_GROUPS,
+    _extract_emotion_regions,
     _extract_humanoid_face_patches,
     _synthesize_local_humanoid_close_eye,
     generate_slot_action,
@@ -659,3 +660,25 @@ def test_generate_slot_noface_base_立ち絵変更成功後に旧生画像を除
 
     generate_slot_noface_base(rig_dir, base_image_path=replacement, style="humanoid", provider="local")
     assert not old_cache.exists()
+
+
+def test_extract_emotion_regions_頬の色差を口パーツから分離し赤面がない表情は既存方式を使う() -> None:
+    face = {"x": 20, "y": 20, "width": 180, "height": 160}
+    base = np.full((200, 220, 4), (213, 229, 246, 255), dtype=np.uint8)
+    plain = base.copy()
+    cv2.circle(plain, (65, 85), 13, (80, 105, 55, 255), -1)
+    cv2.circle(plain, (150, 88), 13, (80, 105, 55, 255), -1)
+    cv2.ellipse(plain, (112, 141), (9, 10), 0, 0, 360, (61, 62, 155, 255), -1)
+    red = plain.copy()
+    for cx in (68, 153):
+        cv2.ellipse(red, (cx, 117), (32, 15), 0, 0, 360, (184, 179, 249, 255), -1)
+    cv2.line(red, (61, 121), (65, 112), (175, 168, 241, 255), 1)
+
+    normal, _ = _extract_emotion_regions(plain, base, face, {}, "normal", False, split_tint=True)
+    assert "normal/faceTint" not in normal
+    updates, _ = _extract_emotion_regions(red, base, face, {}, "embarrassment", False, split_tint=True)
+    tint, tint_box = updates["embarrassment/faceTint"]
+    assert tint[117 - tint_box["y"], 70 - tint_box["x"], 3] > 0
+    mouth, mouth_box = updates["embarrassment/mouthOpen"]
+    assert mouth[141 - mouth_box["y"], 112 - mouth_box["x"], 3] > 200
+    assert mouth_box["x"] > 96 and mouth_box["x"] + mouth_box["w"] < 130

@@ -17,6 +17,7 @@ import numpy as np
 from .body_rig import CANVAS_H, CANVAS_W, _trim_bgra
 from .constants import DEFAULT_CLOUD_IMAGE_TIMEOUT_SEC, DEFAULT_GEMINI_IMAGE_MODEL
 from .errors import CloudApiError, InvalidInputError
+from .face_tint import separate_face_tint
 from .http_client import JsonTransportFn, post_json_with_logging, resolve_api_key, sanitize_secret
 from .image_io import load_validated_rgba, save_png_atomic
 from .noface_providers import (
@@ -453,6 +454,7 @@ def _extract_humanoid_face_patches(
     face_rect: dict[str, int],
     anchor_eye_box: dict[str, int] | None = None,
     anchor_mouth_box: dict[str, int] | None = None,
+    mouth_support: np.ndarray | None = None,
 ) -> tuple[np.ndarray, dict[str, int], np.ndarray, dict[str, int]]:
     """編集後立ち絵と noface ベースの顔枠内差分から目パッチと口パッチを精密に切り出す。"""
     ch, cw = edited_1024.shape[:2]
@@ -511,9 +513,11 @@ def _extract_humanoid_face_patches(
     if left_eye is not None and right_eye is not None:
         _, lx, ly, lw_i, lh_i, lcx, _lcy = left_eye
         _, rx, ry, rw_i, rh_i, rcx, _rcy = right_eye
-        eye_x1 = max(0, min(lx, rx) - 6)
-        eye_x2 = min(fw, max(lx + lw_i, rx + rw_i) + 6)
-        eye_y1 = max(eye_min_y, min(ly, ry) - 6)
+        # 赤面を差し引いた画像では、目の端や上まつ毛まで探索を広げる。
+        eye_padding = max(6, round(fw * 0.07)) if mouth_support is not None else 6
+        eye_x1 = max(0, min(lx, rx) - eye_padding)
+        eye_x2 = min(fw, max(lx + lw_i, rx + rw_i) + eye_padding)
+        eye_y1 = max(eye_min_y, min(ly, ry) - eye_padding)
         eye_y2 = min(eye_max_y, max(ly + lh_i, ry + rh_i) + 5)
 
         eye_alpha[eye_y1:eye_y2, eye_x1:eye_x2] = (
@@ -554,7 +558,11 @@ def _extract_humanoid_face_patches(
             np.clip((diff[my1:my2, mx1:mx2] - 10.0) / 26.0, 0.0, 1.0) * alpha_gate[my1:my2, mx1:mx2]
         )
 
-    mouth_found = _remove_isolated_mouth_components(mouth_alpha, mx1, mx2)
+    if mouth_support is not None:
+        mouth_alpha = np.clip((diff - 8.0) / 22.0, 0.0, 1.0) * alpha_gate * mouth_support
+        mouth_found = bool(np.any(mouth_alpha > 0.12))
+    else:
+        mouth_found = _remove_isolated_mouth_components(mouth_alpha, mx1, mx2)
 
     eye_canvas = np.zeros((ch, cw, 4), dtype=np.uint8)
     mouth_canvas = np.zeros((ch, cw, 4), dtype=np.uint8)
@@ -574,7 +582,7 @@ def _extract_humanoid_face_patches(
         ey1, ey2 = fy + max(eye_min_y, int(round(fh * 0.18))), fy + split_y
         ex1, ex2 = fx + int(round(fw * 0.14)), fx + int(round(fw * 0.86))
         eye_canvas[ey1:ey2, ex1:ex2] = edited_1024[ey1:ey2, ex1:ex2]
-    if not mouth_found and int(np.sum(mouth_canvas[:, :, 3] > 16)) < 16:
+    if mouth_support is None and not mouth_found and int(np.sum(mouth_canvas[:, :, 3] > 16)) < 16:
         my1, my2 = fy + split_y, fy + int(round(fh * 0.88))
         mx1, mx2 = fx + int(round(fw * 0.30)), fx + int(round(fw * 0.70))
         if anchor_mouth_box is not None:
@@ -818,6 +826,7 @@ def generate_slot_noface_base(
     manifest["characterStyle"] = resolved_style
     manifest["faceRect"] = face_rect
     manifest["neckSplitY"] = neck_y
+    raw_regions.pop("normal/faceTint", None)
     manifest.setdefault("emotions", {})["normal"] = {
         "label": "通常",
         "eye_open": "normal/eyeOpen",
@@ -874,7 +883,10 @@ def _extract_emotion_regions(
     raw_regions: dict[str, tuple[np.ndarray, dict[str, int]]],
     clean_emo: str,
     is_crt: bool,
+    *,
+    split_tint: bool = False,
 ) -> tuple[dict[str, tuple[np.ndarray, dict[str, int]]], str]:
+    updates: dict[str, tuple[np.ndarray, dict[str, int]]] = {}
     if is_crt:
         s_mask = np.zeros(edited_1024.shape[:2], dtype=np.uint8)
         fx, fy, fw, fh = face_rect["x"], face_rect["y"], face_rect["width"], face_rect["height"]
@@ -897,12 +909,23 @@ def _extract_emotion_regions(
         # 読み込み済みリージョンの canvasPos は整数に正規化されている。
         eye_anchor = raw_regions.get("normal/eyeOpen") or raw_regions.get("neutral/eyeOpen")
         mouth_anchor = raw_regions.get("normal/mouthOpen") or raw_regions.get("neutral/mouthOpen")
+        mouth_box = mouth_anchor[1] if mouth_anchor is not None else None
+        mouth_support = None
+        if split_tint:
+            tint = separate_face_tint(edited_1024, noface_1024, face_rect, mouth_box)
+            if tint is not None:
+                noface_1024, overlay, mouth_support = tint
+                patch, box = _trim_bgra(overlay, pad=2)
+                box["x"] += face_rect["x"]
+                box["y"] += face_rect["y"]
+                updates[f"{clean_emo}/faceTint"] = (patch, box)
         eye_open_arr, eye_open_box, mo_arr, mo_box = _extract_humanoid_face_patches(
             edited_1024,
             noface_1024,
             face_rect,
             anchor_eye_box=eye_anchor[1] if eye_anchor is not None else None,
-            anchor_mouth_box=mouth_anchor[1] if mouth_anchor is not None else None,
+            anchor_mouth_box=mouth_box,
+            mouth_support=mouth_support,
         )
 
     mo2_arr, mo2_box = synthesize_mouth_open2(mo_arr, mo_box)
@@ -910,11 +933,11 @@ def _extract_emotion_regions(
     r_mo = f"{clean_emo}/mouthOpen"
     r_mo2 = f"{clean_emo}/mouthOpen2"
 
-    updates: dict[str, tuple[np.ndarray, dict[str, int]]] = {
+    updates.update({
         r_eye: (eye_open_arr, eye_open_box),
         r_mo: (mo_arr, mo_box),
         r_mo2: (mo2_arr, mo2_box),
-    }
+    })
 
     has_common_mc = "common/mouthClose" in raw_regions
     if clean_emo in POSITIVE_COMMON_MOUTH_CLOSE_EMOTIONS and has_common_mc:
@@ -928,9 +951,15 @@ def _extract_emotion_regions(
 
 
 def _register_extracted_emotion(
-    manifest: dict[str, Any], emotion_id: str, label: str, mouth_close_key: str
+    manifest: dict[str, Any],
+    emotion_id: str,
+    label: str,
+    mouth_close_key: str,
+    raw_regions: dict[str, tuple[np.ndarray, dict[str, int]]],
+    updates: dict[str, tuple[np.ndarray, dict[str, int]]],
 ) -> None:
-    manifest.setdefault("emotions", {})[emotion_id] = {
+    tint_key = f"{emotion_id}/faceTint"
+    emotion = {
         "label": label,
         "eye_open": f"{emotion_id}/eyeOpen",
         "eye_close": "common/eyeClose",
@@ -938,6 +967,11 @@ def _register_extracted_emotion(
         "mouth_open2": f"{emotion_id}/mouthOpen2",
         "mouth_open": f"{emotion_id}/mouthOpen",
     }
+    if tint_key in updates:
+        emotion["face_tint"] = tint_key
+    else:
+        raw_regions.pop(tint_key, None)
+    manifest.setdefault("emotions", {})[emotion_id] = emotion
 
 
 def _extract_cached_closed_eye(
@@ -1021,7 +1055,7 @@ def generate_slot_emotion(
 
     _emit_progress("目・口 5 パーツを抽出しています…")
     updates, mouth_close_key = _extract_emotion_regions(
-        edited_1024, noface_1024, face_rect, raw_regions, clean_emo, is_crt
+        edited_1024, noface_1024, face_rect, raw_regions, clean_emo, is_crt, split_tint=provider == "gemini"
     )
     eye_open_arr, eye_open_box = updates[f"{clean_emo}/eyeOpen"]
 
@@ -1065,7 +1099,7 @@ def generate_slot_emotion(
         raw_regions[rname] = (arr, box)
         save_png_atomic(_parts_cache_path(rig_dir, rname), arr)
 
-    _register_extracted_emotion(manifest, clean_emo, resolved_label, mouth_close_key)
+    _register_extracted_emotion(manifest, clean_emo, resolved_label, mouth_close_key, raw_regions, updates)
 
     _emit_progress("パーツシートを再パッキングしています…")
     updated = repack_slot_rig(rig_dir, manifest, raw_regions)
@@ -1117,11 +1151,13 @@ def reextract_slot_emotions(
         image, meta = cached
         _emit_progress(f"保存済み画像から感情 '{eid}' のパーツを再抽出しています…")
         edited = composite_pixel_locked_face(original, image, meta["geom"], meta["faceRect"])
-        regions, mouth_close_key = _extract_emotion_regions(edited, noface, face_rect, raw_regions, eid, is_crt)
+        regions, mouth_close_key = _extract_emotion_regions(
+            edited, noface, face_rect, raw_regions, eid, is_crt, split_tint=True
+        )
         raw_regions.update(regions)
         updates.update(regions)
         label = manifest.get("emotions", {}).get(eid, {}).get("label") or meta.get("label") or eid
-        _register_extracted_emotion(manifest, eid, label, mouth_close_key)
+        _register_extracted_emotion(manifest, eid, label, mouth_close_key, raw_regions, regions)
         reextracted.append(eid)
         if eye_reference is None:
             eye_reference = regions[f"{eid}/eyeOpen"]

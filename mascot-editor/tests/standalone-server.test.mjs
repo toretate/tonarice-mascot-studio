@@ -12,7 +12,38 @@ import zlib from 'node:zlib';
 import { runEmotionGenerationBatch } from '../public/js/emotion-batch.js';
 import { createEditorState, getMissingEmotionIds, isEmotionMissingParts } from '../public/js/state.js';
 import { EMOTION_PRESETS } from '../public/js/emotion-presets.js';
+import { StageRenderer } from '../public/js/stage-renderer.js';
 import { createStandaloneServer } from '../server/app.mjs';
+
+test('renderEmotionPreview 赤面を目と口の背面に描画し旧リグも表示する', (t) => {
+    const canvas = { getContext: () => ({}), addEventListener: () => {} };
+    globalThis.document = { createElement: () => canvas };
+    t.after(() => { delete globalThis.document; });
+    const manager = createEditorState();
+    const { state } = manager;
+    state.sheetImage = {};
+    state.forceEyeClose = true;
+    state.forceMouthKey = 'mouth_open';
+    const emotion = { face_tint: 'tint', eye_close: 'eye', mouth_open: 'mouth' };
+    state.manifest = {
+        emotions: { embarrassment: emotion },
+        regions: Object.fromEntries(['base', 'tint', 'eye', 'mouth'].map((id, x) => [
+            id, { sheet: { x, y: 0, w: 1, h: 1 }, canvasPos: { x, y: 0, w: 1, h: 1 } },
+        ])),
+    };
+    const draws = [];
+    const ctx = {
+        canvas: { width: 180, height: 180 },
+        clearRect() {}, save() {}, restore() {}, setTransform() {},
+        drawImage(_sheet, x) { draws.push(x); },
+    };
+    const renderer = new StageRenderer(canvas, manager, () => {});
+    renderer.renderEmotionPreview(ctx, 'embarrassment', performance.now());
+    assert.deepEqual(draws.splice(0), [0, 1, 2, 3]);
+    delete emotion.face_tint;
+    renderer.renderEmotionPreview(ctx, 'embarrassment', performance.now());
+    assert.deepEqual(draws, [0, 2, 3]);
+});
 
 test('EMOTION_PRESETS の28件のID・日本語ラベル・分類が仕様書と一致する', () => {
     const specUrl = new URL('../../docs/specs/マスコット表情仕様書.md', import.meta.url);

@@ -169,6 +169,7 @@ export class StageRenderer {
     }
 
     #drawFace(ctx, state, emotion, mouthEmotion, eyeClosed, mouthKey) {
+        this.#drawRegionToLogical(ctx, state.sheetImage, state.manifest, emotion.face_tint);
         const eyeReg = eyeClosed ? emotion.eye_close : emotion.eye_open;
         this.#drawRegionToLogical(ctx, state.sheetImage, state.manifest, eyeReg || emotion.eye_open, 1.0);
         const mouthReg = mouthEmotion[mouthKey] || mouthEmotion.mouth_open || mouthEmotion.mouth_close;
