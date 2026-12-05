@@ -14,6 +14,7 @@ from .slot_ai_pipeline import (
     generate_slot_action,
     generate_slot_emotion,
     generate_slot_noface_base,
+    reextract_slot_actions,
     reextract_slot_emotions,
 )
 from .slot_rig_editor import (
@@ -97,6 +98,10 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ga.add_argument("--model", default=None, help="画像編集モデル名")
     p_ga.add_argument("--env-file", default=None, help="API キー参照用 .env パス")
 
+    p_reextract_act = sub.add_parser("reextract-actions", help="保存済みアクション生画像からポーズを再整列・再登録する")
+    p_reextract_act.add_argument("--rig-dir", required=True, help="slot_rig ディレクトリ")
+    p_reextract_act.add_argument("--action", action="append", help="対象アクション ID（複数指定可。省略時は idle 以外のすべて）")
+
     return parser
 
 
@@ -169,6 +174,9 @@ def main(argv: list[str] | None = None) -> int:
             result = {**res, "command": "generate-emotion"}
         elif cmd == "reextract-emotions":
             res = reextract_slot_emotions(rig_dir, emotion_ids=args.emotion)
+            result = {**res, "command": cmd}
+        elif cmd == "reextract-actions":
+            res = reextract_slot_actions(rig_dir, action_ids=args.action)
             result = {**res, "command": cmd}
         elif cmd == "generate-action":
             res = generate_slot_action(

@@ -9,7 +9,8 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import zlib from 'node:zlib';
-import { runEmotionGenerationBatch } from '../public/js/emotion-batch.js';
+import { ACTION_PRESET_GROUPS, createActionSlot } from '../public/js/action-presets.js';
+import { runActionGenerationBatch, runEmotionGenerationBatch } from '../public/js/generation-batch.js';
 import { createEditorState, getMissingEmotionIds, isEmotionMissingParts } from '../public/js/state.js';
 import { EMOTION_PRESETS } from '../public/js/emotion-presets.js';
 import { StageRenderer } from '../public/js/stage-renderer.js';
@@ -43,6 +44,58 @@ test('renderEmotionPreview 赤面を目と口の背面に描画し旧リグも�
     delete emotion.face_tint;
     renderer.renderEmotionPreview(ctx, 'embarrassment', performance.now());
     assert.deepEqual(draws, [0, 2, 3]);
+});
+
+test('StageRenderer アクションの旧口セット指定よりプレビュー感情の目と口を使う', (t) => {
+    const drawn = [];
+    const canvas = {
+        width: 800, height: 600,
+        getContext: () => ({ clearRect() {}, drawImage() {} }),
+        getBoundingClientRect: () => ({ width: 0, height: 0 }),
+        addEventListener() {},
+    };
+    const offscreen = {
+        getContext: () => ({
+            clearRect() {}, save() {}, restore() {},
+            drawImage(_sheet, x) { drawn.push(x); },
+            transform(...matrix) { drawn.push(matrix); },
+        }),
+    };
+    globalThis.document = { createElement: () => offscreen };
+    t.after(() => { delete globalThis.document; });
+    const manager = createEditorState();
+    const { state } = manager;
+    Object.assign(state, {
+        rigLoaded: true,
+        stageMode: 'rig',
+        sheetImage: {},
+        showGuides: false,
+        selectedAction: 'wave',
+        selectedEmotion: 'joy',
+        forceMouthKey: 'mouth_open',
+    });
+    state.manifest = {
+        actions: { wave: { baseRegion: 'wave', mouthSet: 'normal' } },
+        emotions: {
+            normal: { eye_open: 'normalEye', mouth_open: 'normalMouth' },
+            joy: { eye_open: 'joyEye', mouth_open: 'joyMouth' },
+        },
+        regions: Object.fromEntries(['wave', 'normalEye', 'normalMouth', 'joyEye', 'joyMouth'].map((id, x) => [
+            id, { sheet: { x, y: 0, w: 1, h: 1 }, canvasPos: { x, y: 0, w: 1, h: 1 } },
+        ])),
+    };
+    const renderer = new StageRenderer(canvas, manager, () => {});
+    renderer.render(renderer.startTime);
+    assert.deepEqual(drawn.splice(0), [0, 3, 4]);
+    state.selectedEmotion = 'normal';
+    renderer.render(renderer.startTime);
+    assert.deepEqual(drawn.splice(0), [0, 1, 2]);
+
+    // 基準の顔中心を起点に、顔レイヤーだけを移動・拡縮する。
+    state.manifest.faceRect = { x: 300, y: 160, width: 200, height: 180 };
+    state.manifest.actions.wave.faceTransform = { x: 12, y: -5, scale: 1.25 };
+    renderer.render(renderer.startTime);
+    assert.deepEqual(drawn, [0, [1.25, 0, 0, 1.25, -88, -67.5], 1, 2]);
 });
 
 test('StageRenderer プレビューのドラッグは表示位置だけを移動する', (t) => {
@@ -85,6 +138,24 @@ test('StageRenderer プレビューのドラッグは表示位置だけを移動
     assert.ok(Math.abs((210 - oy) / scale - 210) < 1e-9);
     listeners.wheel({ ...wheel, ctrlKey: true, deltaY: 120 });
     assert.ok(Math.abs(manager.state.zoomPreset - 1) < 1e-9);
+});
+
+test('ACTION_PRESET_GROUPS 会話用の12ポーズを口セット自動の独立した枠にする', () => {
+    const presets = ACTION_PRESET_GROUPS.flatMap(({ presets: group }) => group);
+    const ids = presets.map(({ id }) => id);
+    assert.deepEqual(ids, [
+        'wave', 'welcome', 'listen', 'acknowledge', 'think', 'wait',
+        'explain', 'point', 'thank', 'apologize', 'encourage', 'cheer',
+    ]);
+    for (const preset of presets) {
+        const slot = createActionSlot(preset.label, preset.motion);
+        assert.equal(slot.label, preset.label);
+        assert.equal(slot.mouthSet, 'auto');
+        assert.equal(slot.baseRegion, 'base');
+        assert.deepEqual(slot.motion, { breathAmp: 1, ...preset.motion });
+        slot.motion.hopAmp = 99;
+        assert.notEqual(preset.motion.hopAmp, 99);
+    }
 });
 
 test('EMOTION_PRESETS の28件のID・日本語ラベル・分類が仕様書と一致する', () => {
@@ -133,6 +204,42 @@ test('getMissingEmotionIds 通常系を優先し作成済みを除いて登録�
     assert.deepEqual(getMissingEmotionIds(undefined), []);
 });
 
+test('runActionGenerationBatch 選んだポーズを順に生成し各ポーズのプロンプトと口セット自動を使う', async () => {
+    const manager = createEditorState();
+    const { state } = manager;
+    state.selectedMascotId = 'fixture';
+    state.rigSource = 'server';
+    state.manifest = { actions: { idle: {}, wave: { label: '手を振る', mouthSet: 'joy' }, think: {} } };
+    state.dirty = true;
+    state.actionPromptDrafts.set('think', '顔を隠さず考える');
+    const calls = [];
+    const requests = [];
+
+    await runActionGenerationBatch(manager, { provider: 'local', actionIds: ['idle', 'wave', 'think', 'wave'] }, {
+        announce: () => {},
+        saveRig: async () => { calls.push('save'); },
+        startJob: async (request) => {
+            assert.equal(state.batchQueue.kind, 'generate-action');
+            assert.equal(state.batchQueue.currentId, request.actionId);
+            requests.push(request);
+            calls.push(request.actionId);
+        },
+        pollJob: async () => {
+            const id = state.batchQueue.currentId;
+            calls.push(`poll:${id}`);
+            return id === 'wave' ? 'failed' : 'succeeded';
+        },
+    });
+
+    assert.deepEqual(calls, ['save', 'wave', 'poll:wave', 'think', 'poll:think']);
+    assert.deepEqual(requests, [
+        { kind: 'generate-action', actionId: 'wave', label: '手を振る', provider: 'local', mouthSet: 'auto', prompt: '' },
+        { kind: 'generate-action', actionId: 'think', label: 'think', provider: 'local', mouthSet: 'auto', prompt: '顔を隠さず考える' },
+    ]);
+    assert.equal(state.busy, false);
+    assert.equal(state.batchQueue, null);
+});
+
 function createBatchTestState(emotions) {
     const manager = createEditorState();
     Object.assign(manager.state, {
@@ -163,6 +270,7 @@ test('runEmotionGenerationBatch 保存後に直列実行し失敗した感情を
         pollJob: async () => {
             calls.push(`完了 ${current}`);
             const status = current === 'normal' ? 'failed' : 'succeeded';
+            if (status === 'failed') state.activeJob = { error: 'パーツシートに収まりませんでした。' };
             current = null;
             return status;
         },
@@ -170,7 +278,7 @@ test('runEmotionGenerationBatch 保存後に直列実行し失敗した感情を
     assert.deepEqual(calls.filter((item) => /^(保存|開始|完了 [a-z])/.test(item)), [
         '保存', '開始 normal', '完了 normal', '開始 joy', '完了 joy',
     ]);
-    assert.match(calls.at(-1), /完了 1\/2 件、失敗 1 件（normal）/);
+    assert.match(calls.at(-1), /完了 1\/2 件、失敗 1 件（normal）。 理由: パーツシートに収まりませんでした。/);
     assert.equal(state.busy, false);
     assert.equal(state.batchQueue, null);
 });

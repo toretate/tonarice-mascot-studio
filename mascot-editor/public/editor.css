@@ -170,14 +170,14 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 .divider { height: 1px; background: var(--border); margin: 0.15rem 0; }
 
 /* リストアイテム */
-.emotion-slot-heading, .emotion-slot-row {
+.checkable-slot-heading, .checkable-slot-row {
     display: flex;
     align-items: center;
     gap: 0.45rem;
 }
-.emotion-slot-heading { justify-content: space-between; }
-.emotion-slot-row input { flex: none; accent-color: var(--accent); }
-.emotion-slot-row .slot-item { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.checkable-slot-heading { justify-content: space-between; }
+.checkable-slot-row input { flex: none; accent-color: var(--accent); }
+.checkable-slot-row .slot-item { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .slot-list { display: flex; flex-direction: column; gap: 0.4rem; }
 .slot-item {
     display: flex;

@@ -1,3 +1,4 @@
+import { ACTION_PRESET_GROUPS, createActionSlot } from './action-presets.js';
 import { EMOTION_PRESETS } from './emotion-presets.js';
 import { DEFAULT_EMOTION_SLOTS, getLipSyncFrames, normalizeFaceRect } from './state.js';
 import { drawRegionThumbnail } from './stage-renderer.js';
@@ -329,7 +330,7 @@ function renderStep2(leftPane, rightPane, stateManager, actions) {
 
     leftPane.append(
         el('div', { className: 'pane-section' },
-            el('div', { className: 'emotion-slot-heading' },
+            el('div', { className: 'checkable-slot-heading' },
                 el('h2', { className: 'pane-heading' }, '感情スロット一覧'),
                 el('button', {
                     id: 'emotion-select-all',
@@ -348,7 +349,7 @@ function renderStep2(leftPane, rightPane, stateManager, actions) {
                     const slotLabel = `${emo?.label || eid} (${eid})`;
                     const readyCount = DEFAULT_EMOTION_SLOTS.filter((s) => emo?.[s.key]).length;
                     const checkId = `emotion-check-${index}`;
-                    return el('div', { className: 'emotion-slot-row' },
+                    return el('div', { className: 'checkable-slot-row' },
                         el('input', {
                             id: checkId,
                             type: 'checkbox',
@@ -601,34 +602,114 @@ function renderStep3(leftPane, rightPane, stateManager, actions) {
         return;
     }
 
-    const acts = m.actions || {};
+    const acts = (m.actions ??= {});
     const actKeys = Object.keys(acts);
-    if (!acts[state.selectedAction] && actKeys.length > 0) {
+    const checkableIds = actKeys.filter((id) => id !== 'idle');
+    const checkedIds = checkableIds.filter((id) => state.checkedActionIds.has(id));
+    const allChecked = checkableIds.length > 0 && checkedIds.length === checkableIds.length;
+    const refreshChecks = (focusId) => {
+        stateManager.notify('check-actions');
+        document.getElementById(focusId)?.focus({ preventScroll: true });
+    };
+    if (!Object.hasOwn(acts, state.selectedAction) && actKeys.length > 0) {
         state.selectedAction = actKeys[0];
     }
+
+    const allPresets = ACTION_PRESET_GROUPS.flatMap(({ presets }) => presets);
+    const presetSelect = el('select', { id: 'action-preset-select' },
+        ...ACTION_PRESET_GROUPS.map(({ label, presets }) => el('optgroup', { label },
+            ...presets.map(({ id, label: presetLabel }) => {
+                const registered = Object.hasOwn(acts, id) ? '（登録済み）' : '';
+                return el('option', { value: id }, `${presetLabel} (${id})${registered}`);
+            }),
+        )),
+    );
+    presetSelect.value = (allPresets.find(({ id }) => !Object.hasOwn(acts, id)) || allPresets[0]).id;
+
+    const registerAction = (id, label, motion) => {
+        Object.defineProperty(acts, id, {
+            value: createActionSlot(label, motion),
+            configurable: true,
+            enumerable: true,
+            writable: true,
+        });
+        state.selectedAction = id;
+        state.dirty = true;
+        stateManager.notify('add-action');
+    };
 
     const newActId = el('input', { type: 'text', placeholder: '例: point (半角英数)', maxlength: '32' });
     const newActLabel = el('input', { type: 'text', placeholder: '例: 指差し', maxlength: '40' });
 
     leftPane.append(
         el('div', { className: 'pane-section' },
-            el('h2', { className: 'pane-heading' }, 'アクション一覧'),
-            el('div', { className: 'slot-list' },
-                ...actKeys.map((aid) => {
-                    const a = acts[aid];
-                    return el('button', {
-                        type: 'button',
-                        className: `slot-item ${state.selectedAction === aid ? 'active' : ''}`,
-                        onClick: () => {
-                            state.selectedAction = aid;
-                            stateManager.notify('select-action');
-                        },
+            el('div', { className: 'checkable-slot-heading' },
+                el('h2', { className: 'pane-heading' }, 'アクション一覧'),
+                el('button', {
+                    id: 'action-select-all',
+                    type: 'button',
+                    className: 'btn-quiet',
+                    disabled: checkableIds.length === 0,
+                    onClick: () => {
+                        state.checkedActionIds = new Set(allChecked ? [] : checkableIds);
+                        refreshChecks('action-select-all');
                     },
-                        el('span', {}, `${a?.label || aid} (${aid})`),
-                        el('span', { className: 'slot-item-meta' }, a?.mouthSet || 'auto'),
+                }, allChecked ? '全解除' : '全選択'),
+            ),
+            el('div', { className: 'slot-list' },
+                ...actKeys.map((aid, index) => {
+                    const a = acts[aid];
+                    const label = `${a?.label || aid} (${aid})`;
+                    const checkId = `action-check-${index}`;
+                    return el('div', { className: 'checkable-slot-row' },
+                        aid === 'idle' ? null : el('input', {
+                            id: checkId,
+                            type: 'checkbox',
+                            'aria-label': `${label} を一括生成の対象にする`,
+                            checked: state.checkedActionIds.has(aid),
+                            onChange: (event) => {
+                                if (event.target.checked) state.checkedActionIds.add(aid);
+                                else state.checkedActionIds.delete(aid);
+                                refreshChecks(checkId);
+                            },
+                        }),
+                        el('button', {
+                            type: 'button',
+                            className: `slot-item ${state.selectedAction === aid ? 'active' : ''}`,
+                            onClick: () => {
+                                state.selectedAction = aid;
+                                stateManager.notify('select-action');
+                            },
+                        },
+                            el('span', {}, label),
+                            aid !== 'idle' && (!a?.baseRegion || a.baseRegion === 'base')
+                                ? el('span', { className: 'slot-item-meta' }, 'ポーズ未作成')
+                                : null,
+                        ),
                     );
                 }),
             ),
+        ),
+        el('div', { className: 'pane-section' },
+            el('div', { className: 'divider' }),
+            el('label', { className: 'pane-heading', for: 'action-preset-select' }, '会話ポーズのプリセット'),
+            presetSelect,
+            el('button', {
+                id: 'add-action-preset-btn',
+                type: 'button',
+                className: 'btn-quiet',
+                onClick: () => {
+                    const preset = allPresets.find(({ id }) => id === presetSelect.value);
+                    if (!preset) return;
+                    if (Object.hasOwn(acts, preset.id)) {
+                        state.selectedAction = preset.id;
+                        stateManager.notify('select-action');
+                        return;
+                    }
+                    registerAction(preset.id, preset.label, preset.motion);
+                    actions.announce(`「${preset.label}」を追加しました。右側からポーズを生成できます。`);
+                },
+            }, 'プリセットを追加'),
         ),
         el('div', { className: 'pane-section' },
             el('div', { className: 'divider' }),
@@ -644,22 +725,15 @@ function renderStep3(leftPane, rightPane, stateManager, actions) {
                         actions.announce('アクション ID は半角英数字・ハイフン・アンダースコアで入力してください。', true);
                         return;
                     }
-                    m.actions[id] = {
-                        label: newActLabel.value.trim() || id,
-                        baseRegion: 'base',
-                        mouthSet: 'auto',
-                        motion: { swayAmp: 1.15, hopAmp: 3.5, freq: 1.3, breathAmp: 1.0 },
-                        alignMetrics: { ecc: 1.0, inliers: 0 },
-                    };
-                    state.selectedAction = id;
-                    state.dirty = true;
-                    stateManager.notify('add-action');
+                    registerAction(id, newActLabel.value.trim() || id);
                 },
             }, 'アクション枠を追加'),
         ),
     );
 
-    const curAct = acts[state.selectedAction] || {};
+    const actionId = state.selectedAction;
+    const curAct = Object.hasOwn(acts, actionId) ? acts[actionId] : {};
+    const promptDrafts = state.actionPromptDrafts;
     curAct.motion ??= {
         swayAmp: state.selectedAction === 'idle' ? 0.65 : 1.15,
         hopAmp: state.selectedAction === 'idle' ? 0 : 4.0,
@@ -667,21 +741,23 @@ function renderStep3(leftPane, rightPane, stateManager, actions) {
         breathAmp: 1.0,
     };
 
-    const mouthOptions = [
-        el('option', { value: 'auto' }, 'auto（現在の感情に追従）'),
-        ...Object.entries(m.emotions || {}).map(([eid, emo]) =>
-            el('option', { value: eid }, `${emo?.label || eid} (${eid}) の口セット`),
-        ),
-    ];
-    const mouthSelect = el('select', {
-        id: 'action-mouth-set',
+    const emotions = Object.entries(m.emotions || {});
+    const emotionSelect = el('select', {
+        id: 'action-preview-emotion',
+        disabled: emotions.length === 0,
         onChange: (e) => {
-            curAct.mouthSet = e.target.value;
-            state.dirty = true;
-            stateManager.notify('mouth-set');
+            state.selectedEmotion = e.target.value;
+            state.autoCycle = false;
+            state.stageView = 'single';
+            stateManager.notify('preview-emotion');
         },
-    }, ...mouthOptions);
-    mouthSelect.value = curAct.mouthSet || 'auto';
+    }, ...(emotions.length > 0
+        ? emotions.map(([id, emotion]) => el('option', { value: id }, `${emotion?.label || id} (${id})`))
+        : [el('option', { value: '' }, '感情スロットなし')]));
+    if (emotions.length > 0) {
+        if (!Object.hasOwn(m.emotions, state.selectedEmotion)) state.selectedEmotion = emotions[0][0];
+        emotionSelect.value = state.selectedEmotion;
+    }
 
     const lipModeSelect = el('select', {
         id: 'lip-sync-mode',
@@ -717,6 +793,30 @@ function renderStep3(leftPane, rightPane, stateManager, actions) {
         },
     });
 
+    const faceField = (label, key, fallback, min, max, step) =>
+        el('label', { className: 'field-label' }, label,
+            el('input', {
+                type: 'number',
+                min,
+                max,
+                step,
+                value: curAct.faceTransform?.[key] ?? fallback,
+                disabled: state.busy || !Object.hasOwn(acts, actionId),
+                onChange: (e) => {
+                    const input = e.currentTarget;
+                    const value = input.valueAsNumber;
+                    if (!Number.isFinite(value) || !input.validity.valid) {
+                        input.value = curAct.faceTransform?.[key] ?? fallback;
+                        return;
+                    }
+                    curAct.faceTransform = { ...curAct.faceTransform, [key]: value };
+                    state.autoCycle = false;
+                    state.stageView = 'single';
+                    state.dirty = true;
+                    stateManager.notify('action-face-transform');
+                },
+            }));
+
     const slider = (label, key, min, max, step) =>
         el('label', { className: 'field-label' }, `${label}: ${Number(curAct.motion[key]).toFixed(2)}`,
             el('input', {
@@ -745,8 +845,23 @@ function renderStep3(leftPane, rightPane, stateManager, actions) {
                         stateManager.notify('action-label');
                     },
                 })),
-            el('label', { className: 'field-label' }, '口画像セット (mouthSet)', mouthSelect),
+            el('label', { className: 'field-label' }, 'プレビューする感情', emotionSelect),
             el('label', { className: 'field-label' }, '口パクフレーム構成', lipModeSelect),
+            el('h3', { className: 'pane-heading' }, '顔の位置・倍率'),
+            faceField('左右 (px)', 'x', 0, -1024, 1024, 1),
+            faceField('上下 (px)', 'y', 0, -1280, 1280, 1),
+            faceField('倍率 (1.00 = 等倍)', 'scale', 1, 0.25, 4, 0.01),
+            el('button', {
+                type: 'button',
+                className: 'btn-quiet',
+                disabled: state.busy || !Object.hasOwn(acts, actionId),
+                onClick: () => {
+                    if (!curAct.faceTransform) return;
+                    delete curAct.faceTransform;
+                    state.dirty = true;
+                    stateManager.notify('action-face-reset');
+                },
+            }, '顔の位置・倍率をリセット'),
         ),
         el('div', { className: 'pane-section' },
             el('div', { className: 'divider' }),
@@ -788,23 +903,44 @@ function renderStep3(leftPane, rightPane, stateManager, actions) {
                             id: 'action-prompt-input',
                             rows: '2',
                             placeholder: '例: raise left arm happily to wave at viewer',
-                            value: state.actionPromptDraft,
-                            onInput: (e) => { state.actionPromptDraft = e.target.value; },
+                            value: promptDrafts.get(actionId) || '',
+                            onInput: (e) => { promptDrafts.set(actionId, e.target.value); },
                         })),
                     el('button', {
                         id: 'ai-generate-action-btn',
                         type: 'button',
                         className: 'btn-primary btn-block',
                         disabled: state.busy || state.rigSource !== 'server' || !state.selectedMascotId,
+                        onClick: () => {
+                            const provider = actProv.value;
+                            if (checkedIds.length) {
+                                actions.startActionsBatch({ actionIds: checkedIds, provider });
+                                return;
+                            }
+                            actions.startAiJob({
+                                kind: 'generate-action',
+                                actionId,
+                                label: curAct.label || actionId,
+                                prompt: promptDrafts.get(actionId) || '',
+                                mouthSet: 'auto',
+                                provider,
+                            });
+                        },
+                    }, checkedIds.length
+                        ? `選択中のアクション（${checkedIds.length}件）を順に生成`
+                        : `「${curAct.label || actionId}」を AI 自動生成（元向き維持）`),
+                    el('button', {
+                        id: 'ai-reextract-actions-btn',
+                        type: 'button',
+                        className: 'btn-quiet btn-block',
+                        disabled: state.busy || state.rigSource !== 'server' || !state.selectedMascotId,
                         onClick: () => actions.startAiJob({
-                            kind: 'generate-action',
-                            actionId: state.selectedAction,
-                            label: curAct.label || state.selectedAction,
-                            prompt: state.actionPromptDraft || '',
-                            mouthSet: curAct.mouthSet || 'auto',
-                            provider: actProv.value,
+                            kind: 'reextract-actions',
+                            ...(checkedIds.length ? { actionIds: checkedIds } : {}),
                         }),
-                    }, `「${curAct.label || state.selectedAction}」を AI 自動生成（元向き維持）`),
+                    }, checkedIds.length
+                        ? `保存済み画像から再登録（${checkedIds.length}件・API 不要）`
+                        : '保存済みアクション画像から再登録（API 不要）'),
                 );
             })(),
         ),

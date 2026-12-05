@@ -21,6 +21,7 @@ from mascot_studio.noface_providers import (
     prepare_square_face_crop,
 )
 from mascot_studio.slot_ai_pipeline import (
+    ACTION_PROMPTS,
     EMOTION_PROMPTS,
     LOCAL_EMOTION_GROUPS,
     _extract_emotion_regions,
@@ -29,6 +30,7 @@ from mascot_studio.slot_ai_pipeline import (
     generate_slot_action,
     generate_slot_emotion,
     generate_slot_noface_base,
+    reextract_slot_actions,
     reextract_slot_emotions,
 )
 from mascot_studio.slot_cli import main as slot_cli_main
@@ -145,8 +147,19 @@ def test_generate_slot_emotion_モックGemini応答から5パーツ抽出と口
     assert "anger/mouthClose" in manifest["regions"]
 
 
+def test_ACTION_PROMPTS_ブラウザのアクションプリセットと生成設定が一致する() -> None:
+    editor_presets = Path(__file__).resolve().parents[2] / "mascot-editor/public/js/action-presets.js"
+    import re
+
+    labels = dict(re.findall(r"id: '([a-z_]+)', label: '([^']+)'", editor_presets.read_text(encoding="utf-8")))
+    assert len(labels) == 12
+    assert labels == {key: label for key, (label, _) in ACTION_PROMPTS.items()}
+    assert all(prompt.strip() and prompt.isascii() for _, prompt in ACTION_PROMPTS.values())
+
+
+@pytest.mark.parametrize("action_id,expected_gesture", [("wave", "friendly wave"), ("think", "just below the chin")])
 def test_generate_slot_action_モックGemini応答を整列し顔ロック済みアクションベースを登録できる(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, action_id: str, expected_gesture: str
 ) -> None:
     monkeypatch.setenv("GEMINI_API_KEY", "test-dummy-gemini-key")
     standing = tmp_path / "human.png"
@@ -154,8 +167,17 @@ def test_generate_slot_action_モックGemini応答を整列し顔ロック済�
     rig_dir = tmp_path / "slot_rig"
     generate_slot_noface_base(rig_dir, base_image_path=standing, style="humanoid", provider="local")
 
+    face_transform = {"x": 12, "y": -5, "scale": 1.25}
+    manifest_path = rig_dir / "slot_rig.json"
+    saved_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    saved_manifest["actions"][action_id] = {"faceTransform": face_transform}
+    manifest_path.write_text(json.dumps(saved_manifest), encoding="utf-8")
+
     def fake_transport(_url: str, _headers: dict[str, str], payload: dict[str, Any], _timeout: float) -> tuple[int, dict[str, Any]]:
-        b64_in = payload["contents"][0]["parts"][1]["inline_data"]["data"]
+        parts = payload["contents"][0]["parts"]
+        assert expected_gesture in parts[0]["text"]
+        assert "Keep the entire face unobstructed." in parts[0]["text"]
+        b64_in = parts[1]["inline_data"]["data"]
         arr = cv2.imdecode(np.frombuffer(base64.b64decode(b64_in), dtype=np.uint8), cv2.IMREAD_COLOR)
         assert arr is not None
         # 右側へ上げた腕を追加描画して白背景のまま返却
@@ -164,8 +186,7 @@ def test_generate_slot_action_モックGemini応答を整列し顔ロック済�
 
     res = generate_slot_action(
         rig_dir,
-        action_id="wave",
-        label="手を振る",
+        action_id=action_id,
         mouth_set="joy",
         provider="gemini",
         transport=fake_transport,
@@ -173,10 +194,13 @@ def test_generate_slot_action_モックGemini応答を整列し顔ロック済�
 
     assert res["success"] is True
     manifest = res["manifest"]
-    assert manifest["actions"]["wave"]["baseRegion"] == "actions/wave/base"
-    assert manifest["actions"]["wave"]["mouthSet"] == "joy"
-    assert "actions/wave/base" in manifest["regions"]
-    assert (rig_dir / "actions" / "wave_raw.png").is_file()
+    region = f"actions/{action_id}/base"
+    assert manifest["actions"][action_id]["label"] == ACTION_PROMPTS[action_id][0]
+    assert manifest["actions"][action_id]["baseRegion"] == region
+    assert manifest["actions"][action_id]["mouthSet"] == "joy"
+    assert manifest["actions"][action_id]["faceTransform"] == face_transform
+    assert region in manifest["regions"]
+    assert (rig_dir / "actions" / f"{action_id}_raw.png").is_file()
     # 顔ロック検証: orig/base_noface の顔枠内部は元 noface と一致
     noface_arr = load_validated_rgba(rig_dir / "base_noface.png").bgra
     assert noface_arr.shape == (1280, 1024, 4)
@@ -702,3 +726,44 @@ def test_mouth_support_左右の口角をつなぎ離れた頬の線を除外す
     assert support[126, 89] and support[128, 115]
     assert support[122, 102]
     assert not support[132:142, 69].any()
+
+
+def test_reextract_slot_actions_保存済みactions_rawからAPIなしでアクションを再登録できる(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    standing = tmp_path / "human.png"
+    _make_humanoid_standing_png(standing)
+    rig_dir = tmp_path / "slot_rig"
+    generate_slot_noface_base(rig_dir, base_image_path=standing, style="humanoid", provider="local")
+
+    # 保存済みのアクション生画像のみを配置（manifest.actions にはまだ wave がない状態）
+    actions_dir = rig_dir / "actions"
+    actions_dir.mkdir(parents=True, exist_ok=True)
+    orig_arr = load_validated_rgba(rig_dir / "orig_standing.png").bgra
+    wave_raw = np.full((1280, 1024, 3), 255, dtype=np.uint8)
+    alpha_mask = orig_arr[:, :, 3] > 20
+    wave_raw[alpha_mask] = orig_arr[:, :, :3][alpha_mask]
+    cv2.rectangle(wave_raw, (680, 380), (770, 620), (210, 180, 190), -1)
+    save_png_atomic(actions_dir / "wave_raw.png", wave_raw)
+    # 保護確認: idle_raw.png があっても一括実行時は上書き対象に含めない
+    save_png_atomic(actions_dir / "idle_raw.png", wave_raw)
+
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    res = reextract_slot_actions(rig_dir)
+    assert res["success"] is True
+    assert res["reextractedActions"] == ["wave"]
+    assert "actions/wave/base" in res["updatedRegions"]
+    assert res["manifest"]["actions"]["wave"]["baseRegion"] == "actions/wave/base"
+
+    face_transform = {"x": -7, "y": 11, "scale": 0.9}
+    res["manifest"]["actions"]["wave"]["faceTransform"] = face_transform
+    (rig_dir / "slot_rig.json").write_text(json.dumps(res["manifest"]), encoding="utf-8")
+
+    capsys.readouterr()
+    assert slot_cli_main(["reextract-actions", "--rig-dir", str(rig_dir), "--action", "wave"]) == 0
+    cli_out = json.loads(capsys.readouterr().out)
+    assert cli_out["reextractedActions"] == ["wave"]
+    assert cli_out["manifest"]["actions"]["wave"]["faceTransform"] == face_transform
+
+    with pytest.raises(InvalidInputError, match="actions/\\*_raw.png"):
+        reextract_slot_actions(rig_dir, action_id="nonexistent_action")

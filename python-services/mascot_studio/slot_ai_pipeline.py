@@ -117,9 +117,18 @@ LOCAL_EMOTION_GROUPS = {
 
 
 ACTION_PROMPTS: dict[str, tuple[str, str]] = {
-    "wave": ("手を振る", "raise one hand happily to wave at the viewer with a friendly expression"),
-    "cheer": ("喜びバンザイ", "raise both arms energetically in a cheerful celebratory pose"),
-    "point": ("指差し", "extend one hand forward gently pointing toward the viewer"),
+    "wave": ("手を振る", "raise one hand beside the shoulder with an open palm in a friendly wave"),
+    "welcome": ("出迎える", "open both hands gently to the sides, palms up in a welcoming gesture"),
+    "listen": ("話を聞く", "rest one hand lightly near the chest, with the other arm relaxed at the side"),
+    "acknowledge": ("了解する", "give a clear thumbs-up with one hand held at chest height"),
+    "think": ("考える", "bring one hand just below the chin in a thinking pose, leaving the entire face unobstructed"),
+    "wait": ("少し待ってもらう", "hold one open palm toward the viewer at chest level in a gentle please-wait gesture"),
+    "explain": ("説明する", "hold one palm up in front of the torso as if explaining an idea, with the other arm relaxed"),
+    "point": ("指差し", "extend one hand forward and gently point toward the viewer, with the hand fully in frame"),
+    "thank": ("お礼を言う", "bring both palms together lightly at chest height in a gesture of thanks"),
+    "apologize": ("謝る", "clasp both hands low in front with shoulders slightly drawn in, keeping the head angle fixed"),
+    "encourage": ("応援する", "raise one small clenched fist beside the chest with the elbow bent in encouragement"),
+    "cheer": ("喜びバンザイ", "raise both arms overhead in celebration with both hands fully visible"),
 }
 
 
@@ -1245,6 +1254,8 @@ def generate_slot_action(
             f"Keep this exact full-body character, outfit, head tilt, facing angle, proportions, and clean pure white #FFFFFF background.\n"
             f"Do NOT change to a front A-pose or alter the head shape/art style.\n"
             f"Change the arm/body pose to: {user_desc}.\n"
+            "Keep the entire face unobstructed. Keep the eyes and mouth in their same relative positions within the head, "
+            "and keep hands, clothing and accessories clear of the cheeks and chin for independent facial overlays. "
             "Output the full character completely inside the frame on a pure white background."
         )
         edited_bytes = _call_gemini_image_edit(
@@ -1281,6 +1292,7 @@ def generate_slot_action(
     save_png_atomic(_parts_cache_path(rig_dir, reg_name), act_patch)
 
     manifest.setdefault("actions", {})[clean_act] = {
+        **existing_act,
         "label": resolved_label,
         "baseRegion": reg_name,
         "mouthSet": mouth_set or str(existing_act.get("mouthSet", "auto")),
@@ -1299,4 +1311,100 @@ def generate_slot_action(
         "manifest": updated,
         "updatedRegions": [reg_name],
         "alignMetrics": act_metrics,
+    }
+
+
+def reextract_slot_actions(
+    rig_dir: Path,
+    *,
+    action_id: str | None = None,
+    action_ids: list[str] | None = None,
+) -> dict[str, Any]:
+    """保存済みのアクション生画像 (actions/*_raw.png) から API なしで再整列・再登録する。"""
+    if action_ids is not None and (action_id is not None or not action_ids):
+        raise InvalidInputError("再登録するアクション ID を指定してください。")
+
+    manifest = load_rig_manifest(rig_dir)
+    raw_regions = _load_raw_regions(rig_dir, manifest)
+    orig_1024 = _restore_canvas_from_base_region(rig_dir, manifest, raw_regions)
+    noface_1024 = _load_or_build_base_noface(rig_dir, orig_1024, manifest)
+    face_rect = _norm_face_rect(manifest.get("faceRect"), orig_1024.shape[1], orig_1024.shape[0])
+
+    actions_dir = rig_dir / "actions"
+    requested = action_ids if action_ids is not None else ([action_id] if action_id is not None else None)
+    if requested is not None:
+        targets = list(dict.fromkeys(validate_slot_id(aid, "actionId") for aid in requested))
+    else:
+        found: list[str] = []
+        if actions_dir.is_dir():
+            for raw_file in sorted(actions_dir.glob("*_raw.png")):
+                stem = raw_file.stem
+                act_name = stem[:-4] if stem.endswith("_raw") else stem
+                if act_name == "idle":
+                    continue
+                try:
+                    found.append(validate_slot_id(act_name, "actionId"))
+                except InvalidInputError:
+                    continue
+        targets = list(dict.fromkeys(found))
+
+    existing_targets = [aid for aid in targets if (actions_dir / f"{aid}_raw.png").is_file()]
+    if not existing_targets:
+        raise InvalidInputError(
+            "保存済みのアクション生画像（actions/*_raw.png）が見つかりません。先に AI でアクションを生成してください。"
+        )
+
+    face_mask = np.zeros((orig_1024.shape[0], orig_1024.shape[1]), dtype=np.uint8)
+    fx, fy, fw, fh = face_rect["x"], face_rect["y"], face_rect["width"], face_rect["height"]
+    cv2.rectangle(face_mask, (fx, fy), (fx + fw, fy + fh), 255, -1)
+    neck_y = int(manifest.get("neckSplitY", fy + fh))
+
+    updates: dict[str, tuple[np.ndarray, dict[str, int]]] = {}
+    reextracted: list[str] = []
+    actions_map = manifest.setdefault("actions", {})
+
+    for clean_act in existing_targets:
+        raw_path = actions_dir / f"{clean_act}_raw.png"
+        _emit_progress(f"保存済み画像からアクション '{clean_act}' を再整列・登録しています…")
+        aligned_1024, act_metrics = align_and_build_action_base(
+            raw_path,
+            orig_1024,
+            noface_1024,
+            face_region_mask=face_mask,
+            neck_split_y=neck_y,
+        )
+        act_patch, act_box = _trim_bgra(aligned_1024, pad=2)
+        reg_name = "base" if clean_act == "idle" else f"actions/{clean_act}/base"
+        updates[reg_name] = (act_patch, act_box)
+
+        existing_act = actions_map.get(clean_act, {}) if isinstance(actions_map.get(clean_act), dict) else {}
+        default_label = ACTION_PROMPTS.get(clean_act, (clean_act, ""))[0]
+        actions_map[clean_act] = {
+            **existing_act,
+            "label": str(existing_act.get("label") or default_label).strip() or clean_act,
+            "baseRegion": reg_name,
+            "mouthSet": str(existing_act.get("mouthSet") or "auto"),
+            "motion": existing_act.get(
+                "motion",
+                {"swayAmp": 1.15 if clean_act != "idle" else 0.65, "hopAmp": 4.0 if clean_act != "idle" else 0.0, "freq": 1.35, "breathAmp": 1.0},
+            ),
+            "alignMetrics": act_metrics,
+        }
+        reextracted.append(clean_act)
+
+    raw_regions.update(updates)
+    _emit_progress("再登録したアクションをパーツシートへまとめています…")
+    staging_dir = Path(tempfile.mkdtemp(prefix=".slot-rig-stage-", dir=rig_dir.parent))
+    try:
+        updated = repack_slot_rig(staging_dir, manifest, raw_regions)
+        _promote_staged_rig(staging_dir, rig_dir, clean_stale_parts=False)
+    finally:
+        shutil.rmtree(staging_dir, ignore_errors=True)
+
+    _emit_progress(f"保存済み画像から {len(reextracted)} 件のアクションを再登録しました。")
+    return {
+        "success": True,
+        "manifest": updated,
+        "reextractedActions": reextracted,
+        "updatedRegions": sorted(updates.keys()),
     }

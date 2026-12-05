@@ -1,4 +1,4 @@
-import { getLipSyncFrames, normalizeFaceRect, resolveActionMouthEmotion } from './state.js';
+import { getLipSyncFrames, normalizeFaceRect } from './state.js';
 
 /** ステージキャンバス描画（Step 1 切り抜き＆ライブ 2D メッシュリグ＋ガイド操作）を担当する。 */
 export class StageRenderer {
@@ -174,11 +174,11 @@ export class StageRenderer {
         return { eyeClosed, mouthKey };
     }
 
-    #drawFace(ctx, state, emotion, mouthEmotion, eyeClosed, mouthKey) {
+    #drawFace(ctx, state, emotion, eyeClosed, mouthKey) {
         this.#drawRegionToLogical(ctx, state.sheetImage, state.manifest, emotion.face_tint);
         const eyeReg = eyeClosed ? emotion.eye_close : emotion.eye_open;
         this.#drawRegionToLogical(ctx, state.sheetImage, state.manifest, eyeReg || emotion.eye_open, 1.0);
-        const mouthReg = mouthEmotion[mouthKey] || mouthEmotion.mouth_open || mouthEmotion.mouth_close;
+        const mouthReg = emotion[mouthKey] || emotion.mouth_open || emotion.mouth_close;
         this.#drawRegionToLogical(ctx, state.sheetImage, state.manifest, mouthReg, 1.0);
     }
 
@@ -203,7 +203,7 @@ export class StageRenderer {
         ctx.save();
         ctx.setTransform(scale, 0, 0, scale, width / 2 - cx * scale, height / 2 - cy * scale);
         this.#drawRegionToLogical(ctx, sheetImage, manifest, 'base');
-        this.#drawFace(ctx, state, emotion, emotion, eyeClosed, mouthKey);
+        this.#drawFace(ctx, state, emotion, eyeClosed, mouthKey);
         ctx.restore();
     }
 
@@ -217,13 +217,11 @@ export class StageRenderer {
         }
 
         const { emoId, actId, eyeClosed, mouthKey } = this.#resolvePoseFrame(state, sec);
-        const mouthEmo = resolveActionMouthEmotion(manifest, actId, emoId);
         const octx = this.offscreenCtx;
         octx.clearRect(0, 0, lw, lh);
 
         const actionDef = manifest.actions?.[actId] || { baseRegion: 'base' };
         const emoDef = manifest.emotions?.[emoId] || {};
-        const mouthEmoDef = manifest.emotions?.[mouthEmo] || emoDef;
 
         // オニオンスキン (Step 3 比較用に待機ポーズを半透明背面描画)
         if (state.onionSkin && actId !== 'idle' && manifest.actions?.idle?.baseRegion) {
@@ -231,7 +229,22 @@ export class StageRenderer {
         }
 
         this.#drawRegionToLogical(octx, state.sheetImage, manifest, actionDef.baseRegion || 'base', 1.0);
-        this.#drawFace(octx, state, emoDef, mouthEmoDef, eyeClosed, mouthKey);
+        const face = normalizeFaceRect(manifest.faceRect);
+        const { x = 0, y = 0, scale: faceScale = 1 } = actionDef.faceTransform || {};
+        const offsetX = Number.isFinite(x) ? x : 0;
+        const offsetY = Number.isFinite(y) ? y : 0;
+        const factor = face && Number.isFinite(faceScale) && faceScale > 0 ? faceScale : 1;
+        const centerX = face ? face.x + face.width / 2 : 0;
+        const centerY = face ? face.y + face.height / 2 : 0;
+        if (offsetX || offsetY || factor !== 1) {
+            octx.save();
+            octx.transform(factor, 0, 0, factor,
+                offsetX + centerX * (1 - factor), offsetY + centerY * (1 - factor));
+            this.#drawFace(octx, state, emoDef, eyeClosed, mouthKey);
+            octx.restore();
+        } else {
+            this.#drawFace(octx, state, emoDef, eyeClosed, mouthKey);
+        }
 
         // 表示倍率とフォーカスの計算（220% は faceRect 中心にフォーカス）
         const baseScale = Math.min((cw * 0.9) / lw, (ch * 0.92) / lh);

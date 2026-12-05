@@ -25,7 +25,7 @@ from .slot_atlas_rig import (
 REGION_NAME_RE = re.compile(r"^[a-zA-Z0-9_-]+(?:/[a-zA-Z0-9_-]+){0,3}$")
 SLOT_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,40}$")
 EMOTION_SLOT_KINDS = frozenset({"eye_open", "eye_close", "mouth_close", "mouth_open2", "mouth_open"})
-DEFAULT_SCALE_LADDER = (1.0, 0.94, 0.90, 0.85, 0.80, 0.72, 0.64)
+DEFAULT_SCALE_LADDER = (0.94, 0.88, 0.80, 0.72, 0.64, 0.56, 0.48)
 
 
 def validate_region_name(region_name: str) -> str:
@@ -146,21 +146,21 @@ def repack_slot_rig(
     auto_fit: bool = True,
     atlas_scale: float | None = None,
 ) -> dict[str, Any]:
-    """全リージョンを 2048x2048 以内へ再パッキングし、アトラス画像・テキスト・JSON を原子保存する。"""
+    """全リージョンをパーツシートへ再パッキングし、画像と JSON を原子保存する。"""
     rig_dir.mkdir(parents=True, exist_ok=True)
     if atlas_scale is not None:
-        scales_to_try = [float(atlas_scale)]
+        trials = [(2048, float(atlas_scale))]
     elif auto_fit:
-        scales_to_try = list(DEFAULT_SCALE_LADDER)
+        trials = [(2048, 1.0), (4096, 1.0), *((4096, scale) for scale in DEFAULT_SCALE_LADDER)]
     else:
-        scales_to_try = [1.0]
+        trials = [(2048, 1.0)]
 
     atlas_bgra: np.ndarray | None = None
     atlas_placements: dict[str, dict[str, int]] | None = None
-    chosen_scale = scales_to_try[-1]
+    chosen_scale = 1.0
     last_err: Exception | None = None
 
-    for sc in scales_to_try:
+    for max_size, sc in trials:
         packed_inputs: dict[str, np.ndarray] = {}
         for rname, (arr, _cbox) in raw_regions.items():
             if abs(sc - 1.0) > 1e-4:
@@ -170,14 +170,14 @@ def repack_slot_rig(
             else:
                 packed_inputs[rname] = arr
         try:
-            atlas_bgra, atlas_placements = pack_regions_to_atlas(packed_inputs, pad=2, max_size=2048)
+            atlas_bgra, atlas_placements = pack_regions_to_atlas(packed_inputs, pad=2, max_size=max_size)
             chosen_scale = float(sc)
             break
         except ValueError as exc:
             last_err = exc
 
     if atlas_bgra is None or atlas_placements is None:
-        raise InvalidInputError(str(last_err or "アトラスパッキングに失敗しました。"))
+        raise InvalidInputError(str(last_err or "パーツシートのパッキングに失敗しました。"))
 
     # 劣化防止のため、未保存キャッシュも含めて parts/ へ保持する
     for rname, (arr, _cbox) in raw_regions.items():
@@ -484,6 +484,7 @@ def update_slot_rig_part(
         actions = manifest.setdefault("actions", {})
         existing_act = actions.get(action_id) if isinstance(actions.get(action_id), dict) else {}
         actions[action_id] = {
+            **existing_act,
             "label": (action_label or existing_act.get("label") or action_id).strip(),
             "baseRegion": clean_region,
             "mouthSet": str(existing_act.get("mouthSet", "auto")),

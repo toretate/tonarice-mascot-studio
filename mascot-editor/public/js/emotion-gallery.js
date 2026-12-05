@@ -113,7 +113,7 @@ export function createEmotionGalleryView(containerEl, stateManager, actions) {
             const card = cards.get(id);
             const incomplete = isEmotionMissingParts(state.manifest, id);
             if (incomplete) missing++;
-            const generating = state.batchQueue?.currentEmotionId === id;
+            const generating = state.batchQueue?.kind === 'generate-emotion' && state.batchQueue.currentId === id;
             const selected = state.selectedEmotion === id;
             card.element.classList.toggle('selected', selected);
             card.preview.setAttribute('aria-pressed', String(selected));

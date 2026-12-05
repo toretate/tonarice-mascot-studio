@@ -80,18 +80,11 @@ def pack_regions_to_atlas(
         key=lambda kv: (-int(kv[1].shape[0]), -int(kv[1].shape[1]), kv[0]),
     )
 
-    candidates = [
-        (512, 512),
-        (1024, 512),
-        (1024, 1024),
-        (2048, 1024),
-        (2048, 2048),
-    ]
-    if max_size > 2048:
-        candidates.extend([(4096, 2048), (4096, 4096)])
-    candidates = [(w, h) for (w, h) in candidates if w <= max_size and h <= max_size]
-    if not candidates:
-        candidates = [(max_size, max_size)]
+    sides = sorted({max_size, *(side for side in (512, 1024, 2048, 4096) if side < max_size)})
+    candidates = sorted(
+        ((w, h) for w in sides for h in sides),
+        key=lambda size: (size[0] * size[1], max(size), -size[0]),
+    )
 
     chosen_size: tuple[int, int] | None = None
     placements: dict[str, dict[str, int]] | None = None
@@ -104,7 +97,7 @@ def pack_regions_to_atlas(
 
     if chosen_size is None or placements is None:
         raise ValueError(
-            f"全リージョン ({len(regions)}件) が最大サイズ {max_size}x{max_size} のアトラスに収まりませんでした。"
+            f"全リージョン ({len(regions)}件) が最大サイズ {max_size}x{max_size} のパーツシートに収まりませんでした。"
         )
 
     aw, ah = chosen_size
@@ -636,7 +629,7 @@ def build_slot_rig_from_demo(
             last_err = exc
 
     if atlas_bgra is None or atlas_placements is None:
-        raise ValueError(str(last_err or "アトラスパッキングに失敗しました。"))
+        raise ValueError(str(last_err or "パーツシートのパッキングに失敗しました。"))
     atlas_scale = chosen_scale
     ah, aw = atlas_bgra.shape[:2]
 

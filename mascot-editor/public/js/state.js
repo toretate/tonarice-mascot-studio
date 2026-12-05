@@ -26,21 +26,6 @@ export function getMissingEmotionIds(manifest) {
     return [...first, ...missing];
 }
 
-/** 選択中アクションと感情設定から、実際に使用する口画像セットの感情 ID を解決する。 */
-export function resolveActionMouthEmotion(manifest, actionId, currentEmotion) {
-    const actions = manifest?.actions || {};
-    const action = actions[actionId];
-    const requested = action?.mouthSet || 'auto';
-    if (requested !== 'auto' && manifest?.emotions?.[requested]) {
-        return requested;
-    }
-    if (manifest?.emotions?.[currentEmotion]) {
-        return currentEmotion;
-    }
-    const keys = Object.keys(manifest?.emotions || {});
-    return keys[0] || 'normal';
-}
-
 /** 現在の口パク設定に応じた口画像シーケンスキー配列を返す（標準 2 コマ: open2 ↔ open）。 */
 export function getLipSyncFrames(manifest) {
     const includeClose = manifest?.lipSyncDefault?.includeClose === true;
@@ -91,6 +76,7 @@ export function createEditorState() {
         checkedEmotionIds: new Set(),
         selectedPartKind: 'eye_open',
         selectedAction: 'idle',
+        checkedActionIds: new Set(),
 
         // プレビュー再生制御
         zoomPreset: 1.0,
@@ -109,7 +95,7 @@ export function createEditorState() {
         aiProvider: 'gemini',
         characterStyle: 'auto',
         emotionPromptDraft: '',
-        actionPromptDraft: '',
+        actionPromptDrafts: new Map(),
         activeJob: null,
         batchQueue: null,
         retryPollJobId: null,

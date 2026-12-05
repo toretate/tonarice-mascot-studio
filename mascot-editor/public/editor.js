@@ -13,7 +13,7 @@ import {
     startStudioJob,
     uploadSlotPart,
 } from './js/api.js';
-import { runEmotionGenerationBatch } from './js/emotion-batch.js';
+import { runActionGenerationBatch, runEmotionGenerationBatch } from './js/generation-batch.js';
 import { createEmotionGalleryView } from './js/emotion-gallery.js';
 import { setupSheetDialog } from './js/sheet-dialog.js';
 import { renderStudioPanels } from './js/panels.js';
@@ -132,13 +132,12 @@ function syncToolbarAndShell() {
     if (queue) {
         jobBanner.hidden = false;
         jobBanner.classList.remove('is-error');
-        const id = queue.currentEmotionId;
-        const label = id && (state.manifest?.emotions?.[id]?.label || id);
+        const id = queue.currentId;
         const index = queue.completed + queue.failedIds.length + 1;
         jobBannerText.textContent = queue.cancelled
             ? '一括生成をキャンセルしています…'
-            : id ? `一括生成 (${index}/${queue.total}): ${label} (${id}) を生成中…`
-                : `一括生成 (${index - 1}/${queue.total}): 次の感情を準備しています…`;
+            : id ? `一括生成 (${index}/${queue.total}): ${queue.currentLabel} (${id}) を生成中…`
+                : `一括生成 (${index - 1}/${queue.total}): 次の項目を準備しています…`;
         retryPollBtn.hidden = closeJobBtn.hidden = true;
         cancelJobBtn.hidden = false;
         cancelJobBtn.disabled = queue.cancelled;
@@ -188,7 +187,11 @@ async function applyServerRigPayload(payload) {
     if (emoKeys.length > 0 && !payload.manifest.emotions[state.selectedEmotion]) {
         state.selectedEmotion = emoKeys[0];
     }
-    const actKeys = Object.keys(payload.manifest.actions || {});
+    const actionEntries = payload.manifest.actions || {};
+    for (const id of state.checkedActionIds) {
+        if (!Object.hasOwn(actionEntries, id)) state.checkedActionIds.delete(id);
+    }
+    const actKeys = Object.keys(actionEntries);
     if (actKeys.length > 0 && !payload.manifest.actions[state.selectedAction]) {
         state.selectedAction = actKeys[0];
     }
@@ -302,6 +305,10 @@ const actions = {
         stateManager.notify('busy');
         announce(`パーツ (${regionName}) を更新して再パッキングしています…`);
         try {
+            if (actionId && state.dirty) {
+                await saveSlotRig(state.selectedMascotId, state.manifest, handleAuthRequired);
+                state.dirty = false;
+            }
             const fd = new FormData();
             fd.set('mascotId', state.selectedMascotId);
             fd.set('regionName', regionName);
@@ -375,8 +382,10 @@ const actions = {
             state.rigLoaded = true;
             state.rigSource = 'local';
             state.manifest = bundle.manifest;
+            state.actionPromptDrafts.clear();
             stageRenderer.resetPan();
             state.checkedEmotionIds.clear();
+            state.checkedActionIds.clear();
             state.sheetImage = bundle.sheetImage;
             state.sheetBlob = bundle.sheetBlob;
             state.sheetImageUrl = '';
@@ -453,6 +462,8 @@ const actions = {
                     announce('のっぺらぼうベースを生成しました。青枠（顔範囲）を確認したら「2. 表情スロット」タブで通常・各感情と閉じ目を AI 生成してください。');
                 } else if (resolvedKind === 'reextract-emotions') {
                     announce('保存済み AI 画像からパーツを再抽出しました。');
+                } else if (resolvedKind === 'reextract-actions') {
+                    announce('保存済みアクション画像からアクションを再登録しました。');
                 } else if (!inBatch && resolvedKind === 'generate-emotion') {
                     state.autoTalk = true;
                     announce('表情 5 パーツの AI 生成が完了しました。口パク・瞬きを確認してください。');
@@ -473,14 +484,22 @@ const actions = {
     },
 
     startEmotionsBatch(options) {
-        return runEmotionGenerationBatch(stateManager, options, {
+        return actions.startGenerationBatch(runEmotionGenerationBatch, options);
+    },
+
+    startActionsBatch(options) {
+        return actions.startGenerationBatch(runActionGenerationBatch, options);
+    },
+
+    startGenerationBatch(runBatch, options) {
+        return runBatch(stateManager, options, {
             announce,
             saveRig: () => saveSlotRig(state.selectedMascotId, state.manifest, handleAuthRequired),
             startJob: async (request) => {
                 const started = await startStudioJob({ mascotId: state.selectedMascotId, ...request }, handleAuthRequired);
                 state.activeJob = started.job;
             },
-            pollJob: () => actions.pollActiveJob(state.activeJob.id, 'generate-emotion'),
+            pollJob: () => actions.pollActiveJob(state.activeJob.id, state.batchQueue.kind),
             cancelJob: () => actions.cancelActiveJob(),
         });
     },
@@ -511,7 +530,7 @@ const actions = {
         state.retryPollJobId = null;
         stateManager.notify('busy');
         try {
-            if (['generate-emotion', 'reextract-emotions'].includes(jobRequest.kind) && state.dirty && state.rigSource === 'server') {
+            if (['generate-emotion', 'reextract-emotions', 'generate-action', 'reextract-actions'].includes(jobRequest.kind) && state.dirty && state.rigSource === 'server') {
                 await saveSlotRig(state.selectedMascotId, state.manifest, handleAuthRequired);
                 state.dirty = false;
             }
@@ -564,7 +583,9 @@ const actions = {
 
 async function onSelectMascot({ keepCropMode = false } = {}) {
     if (state.selectedMascotId !== mascotSelect.value) {
+        state.actionPromptDrafts.clear();
         state.checkedEmotionIds.clear();
+        state.checkedActionIds.clear();
         stageRenderer.resetPan();
     }
     state.selectedMascotId = mascotSelect.value;
@@ -651,7 +672,7 @@ function switchStep(nextStep) {
 stateManager.subscribe((_st, reason) => {
     syncToolbarAndShell();
     // 入力中・ドラッグ中・ジョブ進捗更新ではペイン DOM を再構築せずフォーカスと IME 変換を維持する
-    if (reason === 'crop' || reason === 'motion-param' || reason === 'onion-opacity' || reason === 'name-input' || reason === 'job-progress' || reason === 'batch-progress' || reason === 'stage-view' || reason === 'zoom') {
+    if (reason === 'crop' || reason === 'motion-param' || reason === 'onion-opacity' || reason === 'name-input' || reason === 'job-progress' || reason === 'batch-progress' || reason === 'stage-view' || reason === 'zoom' || reason === 'preview-emotion' || reason === 'action-face-transform') {
         return;
     }
     renderStudioPanels(stateManager, actions, stageRenderer, sheetDialog);

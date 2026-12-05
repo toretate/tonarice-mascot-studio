@@ -41,7 +41,7 @@ const MIME_TYPES = {
     '.ico': 'image/x-icon',
 };
 
-const ALLOWED_JOB_KINDS = new Set(['generate-base', 'generate-emotion', 'generate-action', 'reextract-emotions']);
+const ALLOWED_JOB_KINDS = new Set(['generate-base', 'generate-emotion', 'generate-action', 'reextract-emotions', 'reextract-actions']);
 const ALLOWED_PROVIDERS = new Set(['gemini', 'local']);
 const ALLOWED_STYLES = new Set(['auto', 'humanoid', 'nonhuman_crt']);
 
@@ -515,6 +515,25 @@ export function createStandaloneServer(options = {}) {
                     cliArgs = ['reextract-emotions', '--rig-dir', paths.rigDir];
                     for (const id of ids) cliArgs.push('--emotion', id);
                     initialProgress = '保存済み AI 画像からパーツを再抽出しています…';
+                } else if (kind === 'reextract-actions') {
+                    const { actionId, actionIds } = body || {};
+                    if (actionIds !== undefined && (!Array.isArray(actionIds) || actionIds.length === 0 || actionId !== undefined)) {
+                        throw new HttpError(400, '再登録するアクション ID が不正です。');
+                    }
+                    const targets = actionIds ?? (actionId === undefined ? [] : [actionId]);
+                    const ids = new Set();
+                    for (const id of targets) {
+                        if (typeof id !== 'string' || !isValidSlotId(id.trim())) {
+                            throw new HttpError(400, '再登録するアクション ID が不正です。');
+                        }
+                        ids.add(id.trim());
+                    }
+                    if (!fs.existsSync(paths.manifestPath)) {
+                        throw new HttpError(404, '先に Step 1 でスロットリグを初期化してください。');
+                    }
+                    cliArgs = ['reextract-actions', '--rig-dir', paths.rigDir];
+                    for (const id of ids) cliArgs.push('--action', id);
+                    initialProgress = '保存済みアクション画像から再登録しています…';
                 } else if (kind === 'generate-emotion') {
                     if (!fs.existsSync(paths.manifestPath)) {
                         throw new HttpError(404, '先に Step 1 でスロットリグを初期化してください。');
@@ -555,8 +574,9 @@ export function createStandaloneServer(options = {}) {
                     initialProgress = `アクション '${actionId}' を生成・顔ロック整列しています…`;
                 }
 
-                if (kind !== 'reextract-emotions' && model) cliArgs.push('--model', model);
-                if (kind !== 'reextract-emotions' && provider === 'gemini' && envFilePath) {
+                const skipModelAndEnv = kind === 'reextract-emotions' || kind === 'reextract-actions';
+                if (!skipModelAndEnv && model) cliArgs.push('--model', model);
+                if (!skipModelAndEnv && provider === 'gemini' && envFilePath) {
                     cliArgs.push('--env-file', envFilePath);
                 }
 

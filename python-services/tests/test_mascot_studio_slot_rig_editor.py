@@ -14,6 +14,7 @@ from mascot_studio.image_io import save_png_atomic
 from mascot_studio.slot_cli import main as slot_cli_main
 from mascot_studio.slot_rig_editor import (
     init_empty_slot_rig,
+    repack_slot_rig,
     resynthesize_emotion_mouths,
     update_slot_rig_part,
 )
@@ -178,3 +179,24 @@ def test_slot_cli_不正なリージョン名やパストラバーサルを拒�
 
     with pytest.raises(InvalidInputError):
         update_slot_rig_part(rig_dir, region_name="../bad", image_path=part_png)
+
+
+def test_repack_slot_rig_2048に収まらない多数リージョンを4096パーツシートへ等倍パッキングできる(tmp_path: Path) -> None:
+    full_body = np.full((1230, 680, 4), 255, dtype=np.uint8)
+    face_part = np.full((44, 80, 4), 255, dtype=np.uint8)
+    raw_regions = {
+        f"action{i}/base": (full_body, {"x": 0, "y": 0, "w": 680, "h": 1230})
+        for i in range(6)
+    }
+    raw_regions.update({
+        f"emotion{i}/eyeOpen": (face_part, {"x": 10, "y": 20, "w": 80, "h": 44})
+        for i in range(120)
+    })
+
+    result = repack_slot_rig(tmp_path, {"regions": {}}, raw_regions)
+
+    width, height = result["sheetSize"]["width"], result["sheetSize"]["height"]
+    assert 2048 < max(width, height) <= 4096
+    assert result["sheetScale"] == 1.0
+    assert len(result["regions"]) == 126
+    assert result["regions"]["action0/base"]["sheet"]["h"] == 1230
