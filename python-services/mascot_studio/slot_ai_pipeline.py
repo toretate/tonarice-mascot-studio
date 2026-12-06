@@ -8,6 +8,7 @@ import shutil
 import sys
 import tempfile
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -1215,18 +1216,38 @@ def _merge_action_face_transform(
     existing_act: dict[str, Any],
     act_metrics: dict[str, Any],
 ) -> dict[str, Any] | None:
-    """ランドマークで検出した頭の傾き角を未設定時の faceTransform.rotation へ自動反映する。"""
+    """ランドマークで検出した頭の傾き角を未編集の faceTransform.rotation へ反映・更新し、手動上書き値は保持する。"""
     existing_ft = existing_act.get("faceTransform")
     merged = dict(existing_ft) if isinstance(existing_ft, dict) else None
+    prev_metrics = existing_act.get("alignMetrics")
+    raw_prev_rot = prev_metrics.get("faceRotationDeg") if isinstance(prev_metrics, dict) else None
+    try:
+        prev_auto_rot = float(raw_prev_rot) if raw_prev_rot is not None else None
+    except (TypeError, ValueError):
+        prev_auto_rot = None
+
+    has_manual_rotation = False
     if merged is not None and "rotation" in merged:
+        try:
+            cur_rot = float(merged["rotation"])
+        except (TypeError, ValueError):
+            cur_rot = None
+        if cur_rot is not None and (prev_auto_rot is None or abs(cur_rot - prev_auto_rot) >= 0.05):
+            has_manual_rotation = True
+
+    if has_manual_rotation:
         return merged
+
     if act_metrics.get("alignMethod") == "anime_face_landmarks":
         rot = float(act_metrics.get("faceRotationDeg", 0.0) or 0.0)
         if abs(rot) >= 0.3:
             out = dict(merged) if merged is not None else {}
             out["rotation"] = round(rot, 2)
             return out
-    return merged
+
+    if merged is not None and "rotation" in merged:
+        merged.pop("rotation", None)
+    return merged or None
 
 
 def generate_slot_action(
@@ -1336,6 +1357,8 @@ def generate_slot_action(
     }
     if merged_ft is not None:
         action_entry["faceTransform"] = merged_ft
+    else:
+        action_entry.pop("faceTransform", None)
     manifest.setdefault("actions", {})[clean_act] = action_entry
 
     _emit_progress("パーツシートを再パッキングしています…")
@@ -1394,8 +1417,16 @@ def reextract_slot_actions(
     cv2.rectangle(face_mask, (fx, fy), (fx + fw, fy + fh), 255, -1)
     neck_y = int(manifest.get("neckSplitY", fy + fh))
 
-    _emit_progress("ToonOut の背景除去モデルを読み込んでいます…")
-    remove_background = load_toonout_remover()
+    # 透過済み PNG のみの再登録では ToonOut モデルを不要にし、最初の不透明画像で遅延読み込みして再利用する
+    cached_remover: Callable[[np.ndarray], np.ndarray] | None = None
+
+    def remove_background(bgr: np.ndarray) -> np.ndarray:
+        nonlocal cached_remover
+        if cached_remover is None:
+            _emit_progress("ToonOut の背景除去モデルを読み込んでいます…")
+            cached_remover = load_toonout_remover()
+        return cached_remover(bgr)
+
     detect_face_landmarks = load_anime_face_detector()
     updates: dict[str, tuple[np.ndarray, dict[str, int]]] = {}
     reextracted: list[str] = []
@@ -1434,6 +1465,8 @@ def reextract_slot_actions(
         }
         if merged_ft is not None:
             action_entry["faceTransform"] = merged_ft
+        else:
+            action_entry.pop("faceTransform", None)
         actions_map[clean_act] = action_entry
         reextracted.append(clean_act)
 

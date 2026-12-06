@@ -832,15 +832,27 @@ def test_merge_action_face_transform_と_reextract_slot_actions_傾き角の自�
 
     manifest_path = rig_dir / "slot_rig.json"
     saved_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    saved_manifest["actions"]["wave"] = {"faceTransform": {"x": 2, "rotation": -4.5}}
+    saved_manifest["actions"]["apologize"] = {
+        "faceTransform": {"rotation": 8.5},
+        "alignMetrics": {"faceRotationDeg": 8.5},
+    }
+    saved_manifest["actions"]["wave"] = {
+        "faceTransform": {"x": 2, "rotation": -4.5},
+        "alignMetrics": {"faceRotationDeg": 3.0},
+    }
     manifest_path.write_text(json.dumps(saved_manifest), encoding="utf-8")
 
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     _stub_toonout(monkeypatch)
     _stub_anime_face_detector(monkeypatch)
 
+    step = 0
+
     def fake_align(raw_path: Path, *_args: Any, **_kwargs: Any) -> tuple[np.ndarray, dict[str, Any]]:
-        rot = 12.25 if raw_path.stem.startswith("apologize") else 3.0
+        if raw_path.stem.startswith("apologize"):
+            rot = 0.0 if step > 0 else 12.25
+        else:
+            rot = 6.0
         return orig_arr.copy(), {
             "ecc": 0.0,
             "inliers": 18,
@@ -851,5 +863,33 @@ def test_merge_action_face_transform_と_reextract_slot_actions_傾き角の自�
     monkeypatch.setattr(slot_ai_pipeline, "align_and_build_action_base", fake_align)
     res = reextract_slot_actions(rig_dir, action_ids=["apologize", "wave"])
     acts = res["manifest"]["actions"]
+    # 前回が自動角度 (8.5 == alignMetrics.faceRotationDeg) なら最新角度へ更新される
     assert acts["apologize"]["faceTransform"] == {"rotation": 12.25}
+    # 手動変更された値 (-4.5 != 3.0) は保持される
     assert acts["wave"]["faceTransform"] == {"x": 2, "rotation": -4.5}
+
+    # 次の再登録で角度が 0 度に戻った場合は自動設定された rotation が除去される
+    step = 1
+    res2 = reextract_slot_actions(rig_dir, action_ids=["apologize"])
+    assert "faceTransform" not in res2["manifest"]["actions"]["apologize"]
+
+
+def test_reextract_slot_actions_透過済み画像のみではToonOutモデルを読み込まない(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    standing = tmp_path / "human.png"
+    _make_humanoid_standing_png(standing)
+    rig_dir = tmp_path / "slot_rig"
+    generate_slot_noface_base(rig_dir, base_image_path=standing, style="humanoid", provider="local")
+
+    actions_dir = rig_dir / "actions"
+    actions_dir.mkdir(parents=True, exist_ok=True)
+    orig_arr = load_validated_rgba(rig_dir / "orig_standing.png").bgra
+    save_png_atomic(actions_dir / "wave_raw.png", orig_arr)
+
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    toon_calls = _stub_toonout(monkeypatch)
+    _stub_anime_face_detector(monkeypatch)
+    res = reextract_slot_actions(rig_dir, action_ids=["wave"])
+    assert res["success"] is True
+    assert toon_calls == []

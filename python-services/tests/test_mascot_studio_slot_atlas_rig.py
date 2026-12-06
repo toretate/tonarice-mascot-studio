@@ -273,8 +273,11 @@ def test_align_and_build_action_base_SIFTとECC失敗時にcanvas_fallbackへフ
         detect_face_landmarks=lambda _bgr: None,
     )
     assert metrics["alignMethod"] == "canvas_fallback"
+    assert metrics["faceLocked"] is False
     np.testing.assert_allclose(metrics["transformRawToCanvas"], [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], atol=1e-5)
     assert aligned.shape == (240, 200, 4)
+    # 顔ロックを行わないため、透明のまま残るべき顔枠位置へ肌パッチが浮いて貼り付かないこと
+    assert np.all(aligned[30:90, 70:130, 3] == 0)
 
 
 def test_apply_toonout_透過画素のRGBをゼロクリアする() -> None:

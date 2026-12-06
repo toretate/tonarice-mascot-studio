@@ -686,8 +686,10 @@ def align_and_build_action_base(
     warped_bgra[warped_bgra[:, :, 3] <= 8] = 0
 
     # 顔領域（head_noface）で元ののっぺらぼう表情画面を画素ロック置換（傾きがあれば顔ロックも追従回転）
+    # 整列に完全に失敗した canvas_fallback 時は誤位置への肌パッチ貼付を避けるため顔ロックを行わない
+    face_locked = align_method != "canvas_fallback"
     out_bgra = warped_bgra.copy()
-    if face_region_mask is not None:
+    if face_locked and face_region_mask is not None:
         weights = (
             _landmark_face_lock_weights(face_region_mask, ref_lm, effective_neck_y)
             if ref_lm is not None
@@ -724,7 +726,7 @@ def align_and_build_action_base(
         nf_a = nf_layer[:, :, 3].astype(np.float32)
         out_bgra[:, :, :3] = np.clip(out_bgra[:, :, :3].astype(np.float32) * (1.0 - lock_w) + nf_rgb * lock_w, 0, 255).astype(np.uint8)
         out_bgra[:, :, 3] = np.clip(out_bgra[:, :, 3].astype(np.float32) * (1.0 - lock_w[:, :, 0]) + nf_a * lock_w[:, :, 0], 0, 255).astype(np.uint8)
-    else:
+    elif face_locked:
         # 顔領域マスク未指定時は頭部上半分を差し替え
         head_band = np.zeros((ch, cw), dtype=np.float32)
         head_band[: max(0, effective_neck_y - 4), :] = (head_noface_1024[: max(0, effective_neck_y - 4), :, 3] > 200).astype(np.float32)
@@ -766,6 +768,7 @@ def align_and_build_action_base(
         "transformScope": "head",
         "alignMethod": align_method,
         "faceRotationDeg": round(face_rotation_deg, 2),
+        "faceLocked": face_locked,
     }
     if raw_lm is not None:
         metrics["landmarkScore"] = round(float(raw_lm.bbox[4]), 4)
