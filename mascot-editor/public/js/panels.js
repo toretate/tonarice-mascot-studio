@@ -847,10 +847,11 @@ function renderStep3(leftPane, rightPane, stateManager, actions) {
                 })),
             el('label', { className: 'field-label' }, 'プレビューする感情', emotionSelect),
             el('label', { className: 'field-label' }, '口パクフレーム構成', lipModeSelect),
-            el('h3', { className: 'pane-heading' }, '顔の位置・倍率'),
+            el('h3', { className: 'pane-heading' }, '顔の位置・倍率・角度'),
             faceField('左右 (px)', 'x', 0, -1024, 1024, 1),
             faceField('上下 (px)', 'y', 0, -1280, 1280, 1),
             faceField('倍率 (1.00 = 等倍)', 'scale', 1, 0.25, 4, 0.01),
+            faceField('角度 (deg)', 'rotation', 0, -45, 45, 0.5),
             el('button', {
                 type: 'button',
                 className: 'btn-quiet',
@@ -861,7 +862,7 @@ function renderStep3(leftPane, rightPane, stateManager, actions) {
                     state.dirty = true;
                     stateManager.notify('action-face-reset');
                 },
-            }, '顔の位置・倍率をリセット'),
+            }, '顔の位置・倍率・角度をリセット'),
         ),
         el('div', { className: 'pane-section' },
             el('div', { className: 'divider' }),
@@ -936,11 +937,11 @@ function renderStep3(leftPane, rightPane, stateManager, actions) {
                         disabled: state.busy || state.rigSource !== 'server' || !state.selectedMascotId,
                         onClick: () => actions.startAiJob({
                             kind: 'reextract-actions',
-                            ...(checkedIds.length ? { actionIds: checkedIds } : {}),
+                            ...(checkedIds.length ? { actionIds: checkedIds } : { actionId }),
                         }),
                     }, checkedIds.length
                         ? `保存済み画像から再登録（${checkedIds.length}件・API 不要）`
-                        : '保存済みアクション画像から再登録（API 不要）'),
+                        : `「${curAct.label || actionId}」を保存済み画像から再登録（API 不要）`),
                 );
             })(),
         ),

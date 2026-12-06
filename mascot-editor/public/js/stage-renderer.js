@@ -230,16 +230,25 @@ export class StageRenderer {
 
         this.#drawRegionToLogical(octx, state.sheetImage, manifest, actionDef.baseRegion || 'base', 1.0);
         const face = normalizeFaceRect(manifest.faceRect);
-        const { x = 0, y = 0, scale: faceScale = 1 } = actionDef.faceTransform || {};
+        const { x = 0, y = 0, scale: faceScale = 1, rotation: faceRotation = 0 } = actionDef.faceTransform || {};
         const offsetX = Number.isFinite(x) ? x : 0;
         const offsetY = Number.isFinite(y) ? y : 0;
         const factor = face && Number.isFinite(faceScale) && faceScale > 0 ? faceScale : 1;
+        const rotationDeg = face && Number.isFinite(faceRotation) ? faceRotation : 0;
         const centerX = face ? face.x + face.width / 2 : 0;
         const centerY = face ? face.y + face.height / 2 : 0;
-        if (offsetX || offsetY || factor !== 1) {
+        if (offsetX || offsetY || factor !== 1 || rotationDeg !== 0) {
+            const rad = (rotationDeg * Math.PI) / 180;
+            const cos = rotationDeg === 0 ? 1 : Math.cos(rad);
+            const sin = rotationDeg === 0 ? 0 : Math.sin(rad);
+            const a = factor * cos;
+            const b = factor * sin;
+            const c = rotationDeg === 0 ? 0 : -factor * sin;
+            const d = factor * cos;
+            const e = offsetX + centerX - (a * centerX + c * centerY);
+            const f = offsetY + centerY - (b * centerX + d * centerY);
             octx.save();
-            octx.transform(factor, 0, 0, factor,
-                offsetX + centerX * (1 - factor), offsetY + centerY * (1 - factor));
+            octx.transform(a, b, c, d, e, f);
             this.#drawFace(octx, state, emoDef, eyeClosed, mouthKey);
             octx.restore();
         } else {

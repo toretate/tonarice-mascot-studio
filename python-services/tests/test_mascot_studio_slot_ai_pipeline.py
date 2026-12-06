@@ -162,6 +162,8 @@ def test_generate_slot_action_モックGemini応答を整列し顔ロック済�
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, action_id: str, expected_gesture: str
 ) -> None:
     monkeypatch.setenv("GEMINI_API_KEY", "test-dummy-gemini-key")
+    calls = _stub_toonout(monkeypatch)
+    lm_calls = _stub_anime_face_detector(monkeypatch)
     standing = tmp_path / "human.png"
     _make_humanoid_standing_png(standing)
     rig_dir = tmp_path / "slot_rig"
@@ -199,6 +201,8 @@ def test_generate_slot_action_モックGemini応答を整列し顔ロック済�
     assert manifest["actions"][action_id]["baseRegion"] == region
     assert manifest["actions"][action_id]["mouthSet"] == "joy"
     assert manifest["actions"][action_id]["faceTransform"] == face_transform
+    assert calls == ["load", "remove"]
+    assert lm_calls == ["load", "detect", "detect"]
     assert region in manifest["regions"]
     assert (rig_dir / "actions" / f"{action_id}_raw.png").is_file()
     # 顔ロック検証: orig/base_noface の顔枠内部は元 noface と一致
@@ -749,7 +753,11 @@ def test_reextract_slot_actions_保存済みactions_rawからAPIなしでアク�
     save_png_atomic(actions_dir / "idle_raw.png", wave_raw)
 
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    calls = _stub_toonout(monkeypatch)
+    lm_calls = _stub_anime_face_detector(monkeypatch)
     res = reextract_slot_actions(rig_dir)
+    assert calls == ["load", "remove"]
+    assert lm_calls == ["load", "detect", "detect"]
     assert res["success"] is True
     assert res["reextractedActions"] == ["wave"]
     assert "actions/wave/base" in res["updatedRegions"]
@@ -767,3 +775,81 @@ def test_reextract_slot_actions_保存済みactions_rawからAPIなしでアク�
 
     with pytest.raises(InvalidInputError, match="actions/\\*_raw.png"):
         reextract_slot_actions(rig_dir, action_id="nonexistent_action")
+
+
+
+def _stub_toonout(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    from mascot_studio import slot_ai_pipeline
+    from mascot_studio.slot_atlas_rig import _remove_white_background_action
+
+    calls = []
+
+    def remove(bgr: np.ndarray) -> np.ndarray:
+        calls.append("remove")
+        return _remove_white_background_action(bgr)
+
+    def load():
+        calls.append("load")
+        return remove
+
+    monkeypatch.setattr(slot_ai_pipeline, "load_toonout_remover", load)
+    return calls
+
+
+def _stub_anime_face_detector(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    from mascot_studio import slot_ai_pipeline
+
+    calls: list[str] = []
+
+    def detect(_bgr: np.ndarray) -> None:
+        calls.append("detect")
+        return None
+
+    def load():
+        calls.append("load")
+        return detect
+
+    monkeypatch.setattr(slot_ai_pipeline, "load_anime_face_detector", load)
+    return calls
+
+
+def test_merge_action_face_transform_と_reextract_slot_actions_傾き角の自動設定と手動値保持を検証する(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    standing = tmp_path / "human.png"
+    _make_humanoid_standing_png(standing)
+    rig_dir = tmp_path / "slot_rig"
+    generate_slot_noface_base(rig_dir, base_image_path=standing, style="humanoid", provider="local")
+
+    actions_dir = rig_dir / "actions"
+    actions_dir.mkdir(parents=True, exist_ok=True)
+    orig_arr = load_validated_rgba(rig_dir / "orig_standing.png").bgra
+    raw_bgr = np.full((1280, 1024, 3), 255, dtype=np.uint8)
+    mask = orig_arr[:, :, 3] > 20
+    raw_bgr[mask] = orig_arr[:, :, :3][mask]
+    save_png_atomic(actions_dir / "apologize_raw.png", raw_bgr)
+    save_png_atomic(actions_dir / "wave_raw.png", raw_bgr)
+
+    manifest_path = rig_dir / "slot_rig.json"
+    saved_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    saved_manifest["actions"]["wave"] = {"faceTransform": {"x": 2, "rotation": -4.5}}
+    manifest_path.write_text(json.dumps(saved_manifest), encoding="utf-8")
+
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    _stub_toonout(monkeypatch)
+    _stub_anime_face_detector(monkeypatch)
+
+    def fake_align(raw_path: Path, *_args: Any, **_kwargs: Any) -> tuple[np.ndarray, dict[str, Any]]:
+        rot = 12.25 if raw_path.stem.startswith("apologize") else 3.0
+        return orig_arr.copy(), {
+            "ecc": 0.0,
+            "inliers": 18,
+            "alignMethod": "anime_face_landmarks",
+            "faceRotationDeg": rot,
+        }
+
+    monkeypatch.setattr(slot_ai_pipeline, "align_and_build_action_base", fake_align)
+    res = reextract_slot_actions(rig_dir, action_ids=["apologize", "wave"])
+    acts = res["manifest"]["actions"]
+    assert acts["apologize"]["faceTransform"] == {"rotation": 12.25}
+    assert acts["wave"]["faceTransform"] == {"x": 2, "rotation": -4.5}

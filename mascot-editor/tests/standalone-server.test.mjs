@@ -96,6 +96,18 @@ test('StageRenderer アクションの旧口セット指定よりプレビュー
     state.manifest.actions.wave.faceTransform = { x: 12, y: -5, scale: 1.25 };
     renderer.render(renderer.startTime);
     assert.deepEqual(drawn, [0, [1.25, 0, 0, 1.25, -88, -67.5], 1, 2]);
+
+    // 回転指定時も顔中心を基準に時計回りで顔レイヤーだけを回す。
+    drawn.length = 0;
+    state.manifest.actions.wave.faceTransform = { x: 10, y: -20, scale: 1, rotation: 90 };
+    renderer.render(renderer.startTime);
+    assert.equal(drawn[0], 0);
+    assert.equal(drawn[2], 1);
+    assert.equal(drawn[3], 2);
+    const mat = drawn[1];
+    assert.ok(Math.abs(mat[0]) < 1e-9 && Math.abs(mat[1] - 1) < 1e-9);
+    assert.ok(Math.abs(mat[2] + 1) < 1e-9 && Math.abs(mat[3]) < 1e-9);
+    assert.ok(Math.abs(mat[4] - 660) < 1e-9 && Math.abs(mat[5] + 170) < 1e-9);
 });
 
 test('StageRenderer プレビューのドラッグは表示位置だけを移動する', (t) => {

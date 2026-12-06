@@ -14,6 +14,8 @@ from typing import Any
 import cv2
 import numpy as np
 
+from .action_background import load_toonout_remover
+from .anime_face_landmarks import load_anime_face_detector
 from .body_rig import CANVAS_H, CANVAS_W, _trim_bgra
 from .constants import DEFAULT_CLOUD_IMAGE_TIMEOUT_SEC, DEFAULT_GEMINI_IMAGE_MODEL
 from .errors import CloudApiError, InvalidInputError
@@ -1209,6 +1211,24 @@ def reextract_slot_emotions(
     }
 
 
+def _merge_action_face_transform(
+    existing_act: dict[str, Any],
+    act_metrics: dict[str, Any],
+) -> dict[str, Any] | None:
+    """ランドマークで検出した頭の傾き角を未設定時の faceTransform.rotation へ自動反映する。"""
+    existing_ft = existing_act.get("faceTransform")
+    merged = dict(existing_ft) if isinstance(existing_ft, dict) else None
+    if merged is not None and "rotation" in merged:
+        return merged
+    if act_metrics.get("alignMethod") == "anime_face_landmarks":
+        rot = float(act_metrics.get("faceRotationDeg", 0.0) or 0.0)
+        if abs(rot) >= 0.3:
+            out = dict(merged) if merged is not None else {}
+            out["rotation"] = round(rot, 2)
+            return out
+    return merged
+
+
 def generate_slot_action(
     rig_dir: Path,
     *,
@@ -1244,6 +1264,13 @@ def generate_slot_action(
     actions_dir.mkdir(parents=True, exist_ok=True)
     raw_path = actions_dir / f"{clean_act}_raw.png"
 
+    remove_background = None
+    detect_face_landmarks = None
+    if provider == "gemini":
+        _emit_progress("ToonOut の背景除去モデルを読み込んでいます…")
+        remove_background = load_toonout_remover()
+        detect_face_landmarks = load_anime_face_detector()
+
     white_bgr = _rgba_to_white_bgr(orig_1024)
     if provider == "gemini":
         _emit_progress(f"Gemini へアクション '{clean_act}' の全身ポーズ編集をリクエストしています…")
@@ -1254,6 +1281,8 @@ def generate_slot_action(
             f"Keep this exact full-body character, outfit, head tilt, facing angle, proportions, and clean pure white #FFFFFF background.\n"
             f"Do NOT change to a front A-pose or alter the head shape/art style.\n"
             f"Change the arm/body pose to: {user_desc}.\n"
+            "Keep the frame upright and the torso balanced. Do not roll the camera or tilt the whole character sideways. "
+            "For standing poses, keep the feet grounded and the head centered naturally over the torso.\n"
             "Keep the entire face unobstructed. Keep the eyes and mouth in their same relative positions within the head, "
             "and keep hands, clothing and accessories clear of the cheeks and chin for independent facial overlays. "
             "Output the full character completely inside the frame on a pure white background."
@@ -1273,7 +1302,7 @@ def generate_slot_action(
         _emit_progress(f"ローカルテスト用のアクション '{clean_act}' 画像を生成しています…")
         save_png_atomic(raw_path, white_bgr)
 
-    _emit_progress("頭部基準整列と顔領域ピクセルロックを実行しています…")
+    _emit_progress("背景除去・頭部基準整列・顔領域ピクセルロックを実行しています…")
     face_mask = np.zeros((orig_1024.shape[0], orig_1024.shape[1]), dtype=np.uint8)
     fx, fy, fw, fh = face_rect["x"], face_rect["y"], face_rect["width"], face_rect["height"]
     cv2.rectangle(face_mask, (fx, fy), (fx + fw, fy + fh), 255, -1)
@@ -1285,13 +1314,16 @@ def generate_slot_action(
         noface_1024,
         face_region_mask=face_mask,
         neck_split_y=neck_y,
+        remove_background=remove_background,
+        detect_face_landmarks=detect_face_landmarks,
     )
     act_patch, act_box = _trim_bgra(aligned_1024, pad=2)
     reg_name = "base" if clean_act == "idle" else f"actions/{clean_act}/base"
     raw_regions[reg_name] = (act_patch, act_box)
     save_png_atomic(_parts_cache_path(rig_dir, reg_name), act_patch)
 
-    manifest.setdefault("actions", {})[clean_act] = {
+    merged_ft = _merge_action_face_transform(existing_act, act_metrics)
+    action_entry = {
         **existing_act,
         "label": resolved_label,
         "baseRegion": reg_name,
@@ -1302,6 +1334,9 @@ def generate_slot_action(
         ),
         "alignMetrics": act_metrics,
     }
+    if merged_ft is not None:
+        action_entry["faceTransform"] = merged_ft
+    manifest.setdefault("actions", {})[clean_act] = action_entry
 
     _emit_progress("パーツシートを再パッキングしています…")
     updated = repack_slot_rig(rig_dir, manifest, raw_regions)
@@ -1359,19 +1394,25 @@ def reextract_slot_actions(
     cv2.rectangle(face_mask, (fx, fy), (fx + fw, fy + fh), 255, -1)
     neck_y = int(manifest.get("neckSplitY", fy + fh))
 
+    _emit_progress("ToonOut の背景除去モデルを読み込んでいます…")
+    remove_background = load_toonout_remover()
+    detect_face_landmarks = load_anime_face_detector()
     updates: dict[str, tuple[np.ndarray, dict[str, int]]] = {}
     reextracted: list[str] = []
     actions_map = manifest.setdefault("actions", {})
 
-    for clean_act in existing_targets:
+    total_targets = len(existing_targets)
+    for idx, clean_act in enumerate(existing_targets, start=1):
         raw_path = actions_dir / f"{clean_act}_raw.png"
-        _emit_progress(f"保存済み画像からアクション '{clean_act}' を再整列・登録しています…")
+        _emit_progress(f"保存済み画像からアクション '{clean_act}' ({idx}/{total_targets}) を再整列・登録しています…")
         aligned_1024, act_metrics = align_and_build_action_base(
             raw_path,
             orig_1024,
             noface_1024,
             face_region_mask=face_mask,
             neck_split_y=neck_y,
+            remove_background=remove_background,
+            detect_face_landmarks=detect_face_landmarks,
         )
         act_patch, act_box = _trim_bgra(aligned_1024, pad=2)
         reg_name = "base" if clean_act == "idle" else f"actions/{clean_act}/base"
@@ -1379,7 +1420,8 @@ def reextract_slot_actions(
 
         existing_act = actions_map.get(clean_act, {}) if isinstance(actions_map.get(clean_act), dict) else {}
         default_label = ACTION_PROMPTS.get(clean_act, (clean_act, ""))[0]
-        actions_map[clean_act] = {
+        merged_ft = _merge_action_face_transform(existing_act, act_metrics)
+        action_entry = {
             **existing_act,
             "label": str(existing_act.get("label") or default_label).strip() or clean_act,
             "baseRegion": reg_name,
@@ -1390,6 +1432,9 @@ def reextract_slot_actions(
             ),
             "alignMetrics": act_metrics,
         }
+        if merged_ft is not None:
+            action_entry["faceTransform"] = merged_ft
+        actions_map[clean_act] = action_entry
         reextracted.append(clean_act)
 
     raw_regions.update(updates)

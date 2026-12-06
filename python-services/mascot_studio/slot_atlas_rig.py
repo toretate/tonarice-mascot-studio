@@ -5,11 +5,20 @@ from __future__ import annotations
 import json
 import math
 from pathlib import Path
+from collections.abc import Callable
 from typing import Any
 
 import cv2
 import numpy as np
 
+from .anime_face_landmarks import (
+    ALIGNMENT_KEYPOINT_INDICES,
+    JAW_INDICES,
+    LEFT_EYE_INDICES,
+    MOUTH_INDICES,
+    RIGHT_EYE_INDICES,
+    AnimeFaceLandmarks,
+)
 from .body_rig import CANVAS_H, CANVAS_W, _alpha_over, _trim_bgra, composite_fullbody_frame
 from .image_io import load_validated_rgba, save_png_atomic
 
@@ -233,6 +242,244 @@ def _rgba_to_white_bgr(bgra: np.ndarray) -> np.ndarray:
     return np.clip(fg * a + 255.0 * (1.0 - a), 0, 255).astype(np.uint8)
 
 
+def _limit_action_roll(transform: np.ndarray, pivot: tuple[float, float], max_degrees: float) -> np.ndarray:
+    # アフィン変換から回転成分を取り、顔の中心を動かさず過剰な回転だけを打ち消す。
+    angle = math.degrees(math.atan2(
+        transform[1, 0] - transform[0, 1],
+        transform[0, 0] + transform[1, 1],
+    ))
+    bounded = min(max_degrees, max(-max_degrees, angle))
+    if bounded == angle:
+        return transform
+    correction = cv2.getRotationMatrix2D(pivot, angle - bounded, 1.0)
+    return correction @ np.vstack((transform, [0.0, 0.0, 1.0]))
+
+
+def _derive_upright_body_transform(head_transform: np.ndarray, pivot: tuple[float, float]) -> np.ndarray:
+    """顔中心と倍率を保ったまま、回転角 0 度の全身等比配置行列を算出する。"""
+    linear = head_transform[:, :2].astype(np.float64)
+    scale = math.sqrt(max(1e-8, abs(float(np.linalg.det(linear)))))
+    inv_head = cv2.invertAffineTransform(head_transform.astype(np.float64))
+    raw_pivot = inv_head @ np.array([float(pivot[0]), float(pivot[1]), 1.0], dtype=np.float64)
+    return np.array(
+        [
+            [scale, 0.0, float(pivot[0]) - scale * float(raw_pivot[0])],
+            [0.0, scale, float(pivot[1]) - scale * float(raw_pivot[1])],
+        ],
+        dtype=np.float64,
+    )
+
+
+def _warp_action_head(
+    image: np.ndarray,
+    head_transform: np.ndarray,
+    canvas_size: tuple[int, int],
+    face_box: tuple[int, int, int, int],
+    neck_y: int,
+    *,
+    base_transform: np.ndarray | None = None,
+) -> np.ndarray:
+    """全身を等比で収め、首より上の頭部周辺に限って整列する。"""
+    width, height = canvas_size
+    if base_transform is None:
+        raw_height, raw_width = image.shape[:2]
+        scale = min(width / raw_width, height / raw_height)
+        resolved_base = np.array([
+            [scale, 0.0, (width - raw_width * scale) / 2],
+            [0.0, scale, (height - raw_height * scale) / 2],
+        ])
+    else:
+        resolved_base = np.asarray(base_transform, dtype=np.float64)
+    output = cv2.warpAffine(image, resolved_base, canvas_size, flags=cv2.INTER_CUBIC)
+
+    x, _y, face_width, face_height = face_box
+    center_x = x + face_width / 2
+    full_width = face_width
+    feather_x = max(8, face_width * 0.45)
+    left = max(0, math.floor(center_x - full_width - feather_x))
+    right = min(width, math.ceil(center_x + full_width + feather_x))
+    bottom = min(height, max(0, neck_y))
+    if right <= left or bottom == 0:
+        return output
+
+    # 座標を滑らかに補間し、輪郭を二重にせず首と頭部の外側を元の座標へつなぐ。
+    ys, xs = np.mgrid[:bottom, left:right].astype(np.float32)
+    horizontal = np.clip((full_width + feather_x - np.abs(xs - center_x)) / feather_x, 0, 1)
+    vertical = np.clip((bottom - ys) / max(8, face_height * 0.24), 0, 1)
+    weight = (horizontal ** 2 * (3 - 2 * horizontal)) * (vertical ** 2 * (3 - 2 * vertical))
+    base_inverse = cv2.invertAffineTransform(resolved_base)
+    head_inverse = cv2.invertAffineTransform(head_transform)
+    delta = head_inverse - base_inverse
+    map_x = base_inverse[0, 0] * xs + base_inverse[0, 1] * ys + base_inverse[0, 2] + weight * (
+        delta[0, 0] * xs + delta[0, 1] * ys + delta[0, 2]
+    )
+    map_y = base_inverse[1, 0] * xs + base_inverse[1, 1] * ys + base_inverse[1, 2] + weight * (
+        delta[1, 0] * xs + delta[1, 1] * ys + delta[1, 2]
+    )
+    output[:bottom, left:right] = cv2.remap(
+        image, map_x.astype(np.float32), map_y.astype(np.float32), cv2.INTER_CUBIC
+    )
+    return output
+
+
+def _is_valid_action_head_transform(transform: np.ndarray, canvas_scale: float) -> bool:
+    # 対応点の誤一致で頭が極端に潰れる変換や反転を採用しない。
+    if not np.isfinite(transform).all():
+        return False
+    linear = transform[:, :2]
+    major, minor = np.linalg.svd(linear, compute_uv=False)
+    return (
+        np.linalg.det(linear) > 0
+        and canvas_scale * 0.5 <= minor <= major <= canvas_scale * 2.0
+        and major <= minor * 1.35
+    )
+
+
+def _action_face_lock_weights(mask: np.ndarray, neck_y: int) -> np.ndarray:
+    # 顔枠と首の境界の内側で置換を終え、元画像の顎や毛先へ滑らかにつなぐ。
+    allowed = (mask > 0).astype(np.uint8)
+    allowed[max(0, neck_y):] = 0
+    _x, _y, _width, height = cv2.boundingRect(allowed)
+    feather = max(6.0, height * 0.07)
+    padded = cv2.copyMakeBorder(allowed, 1, 1, 1, 1, cv2.BORDER_CONSTANT, value=0)
+    distance = cv2.distanceTransform(padded, cv2.DIST_L2, cv2.DIST_MASK_PRECISE)[1:-1, 1:-1]
+    weight = np.clip((distance - 1.0) / feather, 0.0, 1.0)
+    return weight ** 2 * (3.0 - 2.0 * weight)
+
+
+def _face_interior_mask(mask: np.ndarray, reference: np.ndarray) -> np.ndarray:
+    """顔枠の下部で、基準顔の顎の輪郭線や髪を合成対象から外す。"""
+    x, y, width, height = cv2.boundingRect(mask)
+    if width == 0 or height == 0:
+        return mask
+    patch = reference[y:y + height, x:x + width]
+    lab = cv2.cvtColor(patch[:, :, :3], cv2.COLOR_BGR2LAB).astype(np.float32)
+    cx, cy = width // 2, height // 2
+    sample = lab[max(0, cy - 3):cy + 4, max(0, cx - 3):cx + 4]
+    color = np.median(sample.reshape(-1, 3), axis=0)
+    delta = (lab - color) * np.array([0.65, 1.0, 1.0], dtype=np.float32)
+    similar = (np.linalg.norm(delta, axis=2) < 20) & (patch[:, :, 3] > 180)
+    similar[:round(height * 0.79)] = True
+    local = mask[y:y + height, x:x + width]
+    out = np.zeros_like(mask)
+    out[y:y + height, x:x + width] = ((local > 0) & similar).astype(np.uint8) * 255
+    return out
+
+
+def _estimate_landmark_head_transform(
+    raw_lm: AnimeFaceLandmarks,
+    ref_lm: AnimeFaceLandmarks,
+    canvas_scale: float,
+    score_thr: float = 0.3,
+) -> tuple[np.ndarray, int] | None:
+    """眉と口を除いたアニメ顔ランドマークから頭部の相似変換を推定する。"""
+    valid = [
+        idx
+        for idx in ALIGNMENT_KEYPOINT_INDICES
+        if float(raw_lm.keypoints[idx, 2]) >= score_thr and float(ref_lm.keypoints[idx, 2]) >= score_thr
+    ]
+    if len(valid) < 8:
+        return None
+    has_left_eye = any(idx in LEFT_EYE_INDICES for idx in valid)
+    has_right_eye = any(idx in RIGHT_EYE_INDICES for idx in valid)
+    if not (has_left_eye and has_right_eye):
+        return None
+
+    src_pts = np.float32([raw_lm.keypoints[idx, :2] for idx in valid]).reshape(-1, 1, 2)
+    dst_pts = np.float32([ref_lm.keypoints[idx, :2] for idx in valid]).reshape(-1, 1, 2)
+    est, inl = cv2.estimateAffinePartial2D(
+        src_pts,
+        dst_pts,
+        method=cv2.RANSAC,
+        ransacReprojThreshold=6.0,
+        maxIters=2000,
+    )
+    count = int(inl.sum()) if inl is not None else 0
+    if est is None or count < 6 or not _is_valid_action_head_transform(est, canvas_scale):
+        return None
+    return est.astype(np.float64), count
+
+
+def _landmark_face_lock_weights(
+    face_region_mask: np.ndarray,
+    ref_lm: AnimeFaceLandmarks,
+    neck_y: int,
+    score_thr: float = 0.3,
+) -> np.ndarray | None:
+    """基準顔の顎ライン・口ランドマークに基づき、顎輪郭線を避けて口を確実に覆う合成重みを返す。"""
+    if not np.all(ref_lm.keypoints[list(JAW_INDICES), 2] >= score_thr):
+        return None
+
+    ch, cw = face_region_mask.shape[:2]
+    allowed_outer = (face_region_mask > 0).astype(np.uint8)
+    allowed_outer[max(0, neck_y) :] = 0
+    _x, _y, width, height = cv2.boundingRect(allowed_outer)
+    if width == 0 or height == 0:
+        return None
+
+    feather_outer = max(6.0, height * 0.07)
+    padded_outer = cv2.copyMakeBorder(allowed_outer, 1, 1, 1, 1, cv2.BORDER_CONSTANT, value=0)
+    dist_outer = cv2.distanceTransform(padded_outer, cv2.DIST_L2, cv2.DIST_MASK_PRECISE)[1:-1, 1:-1]
+    w_outer = np.clip((dist_outer - 1.0) / feather_outer, 0.0, 1.0)
+    w_outer = w_outer ** 2 * (3.0 - 2.0 * w_outer)
+
+    jaw = ref_lm.keypoints[list(JAW_INDICES), :2].copy()
+    if jaw[0, 0] > jaw[-1, 0]:
+        jaw = jaw[::-1]
+
+    jaw_region = np.zeros((ch, cw), dtype=np.uint8)
+    poly = np.array(
+        [
+            (0, 0),
+            (0, int(round(jaw[0, 1]))),
+            *[(int(round(px)), int(round(py))) for px, py in jaw],
+            (cw - 1, int(round(jaw[-1, 1]))),
+            (cw - 1, 0),
+        ],
+        dtype=np.int32,
+    )
+    cv2.fillPoly(jaw_region, [poly], 255)
+    # 基準画像の顎の輪郭線そのものを避けるため、フェイスライン上をわずかに内側へ後退させる
+    cv2.polylines(jaw_region, [np.round(jaw).astype(np.int32)], False, 0, thickness=3)
+    jaw_region[max(0, neck_y) :] = 0
+
+    padded_jaw = cv2.copyMakeBorder(jaw_region, 1, 1, 1, 1, cv2.BORDER_CONSTANT, value=0)
+    dist_jaw = cv2.distanceTransform(padded_jaw, cv2.DIST_L2, cv2.DIST_MASK_PRECISE)[1:-1, 1:-1]
+
+    chin_y = float(np.max(jaw[:, 1]))
+    mouth_valid = bool(np.all(ref_lm.keypoints[list(MOUTH_INDICES), 2] >= score_thr))
+    if mouth_valid:
+        mouth_pts = ref_lm.keypoints[list(MOUTH_INDICES), :2]
+        mouth_bottom = float(np.max(mouth_pts[:, 1]))
+        chin_gap = max(4.0, chin_y - mouth_bottom)
+    else:
+        mouth_pts = None
+        chin_gap = max(8.0, height * 0.12)
+
+    feather_jaw = float(np.clip(chin_gap * 0.45, 3.0, 6.0))
+    w_jaw = np.clip((dist_jaw - 1.0) / feather_jaw, 0.0, 1.0)
+    w_jaw = w_jaw ** 2 * (3.0 - 2.0 * w_jaw)
+    weights = np.minimum(w_outer, w_jaw)
+
+    if mouth_pts is not None:
+        mw = max(8.0, float(mouth_pts[:, 0].max() - mouth_pts[:, 0].min()))
+        mh = max(6.0, float(mouth_pts[:, 1].max() - mouth_pts[:, 1].min()))
+        pad_x = max(6, int(round(mw * 0.35)))
+        pad_y = max(4, int(round(mh * 0.35)))
+        cx = int(round((mouth_pts[:, 0].min() + mouth_pts[:, 0].max()) * 0.5))
+        cy = int(round((mouth_pts[:, 1].min() + mouth_pts[:, 1].max()) * 0.5))
+        rx = max(6, int(round(mw * 0.5)) + pad_x)
+        ry = max(4, int(round(mh * 0.5)) + pad_y)
+        mouth_mask = np.zeros((ch, cw), dtype=np.uint8)
+        cv2.ellipse(mouth_mask, (cx, cy), (rx, ry), 0, 0, 360, 255, -1)
+        mouth_soft = cv2.GaussianBlur(mouth_mask.astype(np.float32) / 255.0, (0, 0), sigmaX=1.5)
+        jaw_guard = np.clip((dist_jaw - 1.5) / 1.5, 0.0, 1.0)
+        mouth_protect = mouth_soft * jaw_guard * (allowed_outer > 0).astype(np.float32)
+        weights = np.maximum(weights, mouth_protect)
+
+    return weights.astype(np.float32)
+
+
 def align_and_build_action_base(
     raw_action_path: Path,
     orig_rgba_1024: np.ndarray,
@@ -240,6 +487,8 @@ def align_and_build_action_base(
     *,
     face_region_mask: np.ndarray | None = None,
     neck_split_y: int = 688,
+    remove_background: Callable[[np.ndarray], np.ndarray] | None = None,
+    detect_face_landmarks: Callable[[np.ndarray], AnimeFaceLandmarks | None] | None = None,
 ) -> tuple[np.ndarray, dict[str, Any]]:
     """随時生成されたアクション全身画像を頭部基準で整列し、顔領域を元 noface ベースでロックする。"""
     raw = cv2.imdecode(np.frombuffer(raw_action_path.read_bytes(), dtype=np.uint8), cv2.IMREAD_UNCHANGED)
@@ -252,120 +501,274 @@ def align_and_build_action_base(
     else:
         raw_bgr = raw[:, :, :3].copy()
 
-    # 白背景で生成されたアクション画像を透過抜きし、外縁白ハローのないクリーンBGRAを得る
-    raw_bgra = _remove_white_background_action(raw_bgr)
+    # 既存の透過を保持し、白背景の生画像には指定の背景除去を適用する。
+    if raw.ndim == 3 and raw.shape[2] == 4 and np.any(raw[:, :, 3] < 255):
+        raw_bgra = raw
+    else:
+        raw_bgra = (remove_background or _remove_white_background_action)(raw_bgr)
 
-    # 基準参照と同じキャンバス解像度へリサイズしてSIFT初期合わせ→ECC精密合わせ
+    # 基準参照と同じキャンバス解像度へ整列する
     ch, cw = orig_rgba_1024.shape[:2]
     ref_white = _rgba_to_white_bgr(orig_rgba_1024)
     ref_gray = cv2.cvtColor(ref_white, cv2.COLOR_BGR2GRAY)
-
-    # 頭部ベゼル静止領域のみから特徴点を抽出（両腕の広がりや脚幅の違いを完全に除外）
-    mask_static = np.zeros((ch, cw), dtype=np.uint8)
-    head_alpha = (head_noface_1024[:, :, 3] > 180).astype(np.uint8) * 255
-    mask_static[: min(ch, neck_split_y), :] = head_alpha[: min(ch, neck_split_y), :]
-    # 顔画面内側（目口変化領域）がある場合は静止マスクから外す
-    if face_region_mask is not None:
-        mask_static[face_region_mask > 0] = 0
-
-    # raw 画像の上半部 45% 帯（頭部中心）を基準に概算スケール・位置合わせしてSIFTを安定化
-    ys_r, xs_r = np.where(raw_bgra[:, :, 3] > 20)
-    ys_o, xs_o = np.where(orig_rgba_1024[:, :, 3] > 20)
-    if len(ys_r) > 0 and len(ys_o) > 0:
-        ry0, ry1 = int(ys_r.min()), int(ys_r.max())
-        oy0, oy1 = int(ys_o.min()), int(ys_o.max())
-        rh = float(ry1 - ry0 + 1)
-        oh = float(oy1 - oy0 + 1)
-        s0 = oh / max(1.0, rh)
-        head_cut_r = ry0 + max(16, int(round(rh * 0.45)))
-        head_cut_o = oy0 + max(16, int(round(oh * 0.45)))
-        hr_xs = xs_r[ys_r <= head_cut_r]
-        ho_xs = xs_o[ys_o <= head_cut_o]
-        cx_r = float(np.median(hr_xs)) if len(hr_xs) > 0 else 0.5 * (xs_r.min() + xs_r.max())
-        cx_o = float(np.median(ho_xs)) if len(ho_xs) > 0 else 0.5 * (xs_o.min() + xs_o.max())
-        cy_r = float(ry0) + rh * 0.25
-        cy_o = float(oy0) + oh * 0.25
-        m_pre = np.array([[s0, 0.0, cx_o - s0 * cx_r], [0.0, s0, cy_o - s0 * cy_r]], dtype=np.float64)
-    else:
-        m_pre = np.eye(2, 3, dtype=np.float64)
-
-    pre_bgr = cv2.warpAffine(raw_bgr, m_pre, (cw, ch), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_CONSTANT, borderValue=(255, 255, 255))
-    pre_gray = cv2.cvtColor(pre_bgr, cv2.COLOR_BGR2GRAY)
-
-    detector = cv2.SIFT_create() if hasattr(cv2, "SIFT_create") else cv2.AKAZE_create()
-    kp1, des1 = detector.detectAndCompute(pre_gray, None)
-    kp2, des2 = detector.detectAndCompute(ref_gray, mask_static)
-
-    m_pre_to_ref = np.eye(2, 3, dtype=np.float64)
-    inlier_count = 0
-    if des1 is not None and des2 is not None and len(kp1) >= 8 and len(kp2) >= 8:
-        norm_type = cv2.NORM_L2 if des1.dtype == np.float32 else cv2.NORM_HAMMING
-        matcher = cv2.BFMatcher(norm_type)
-        knn = matcher.knnMatch(des1, des2, k=2)
-        good = [p[0] for p in knn if len(p) == 2 and p[0].distance < 0.74 * p[1].distance]
-        if len(good) >= 8:
-            pts1 = np.float32([kp1[m.queryIdx].pt for m in good]).reshape(-1, 1, 2)
-            pts2 = np.float32([kp2[m.trainIdx].pt for m in good]).reshape(-1, 1, 2)
-            est, inl = cv2.estimateAffinePartial2D(pts1, pts2, method=cv2.RANSAC, ransacReprojThreshold=4.5, maxIters=5000)
-            if est is not None:
-                m_pre_to_ref = est
-                inlier_count = int(inl.sum()) if inl is not None else 0
-
-    init_bgr = cv2.warpAffine(pre_bgr, m_pre_to_ref, (cw, ch), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_CONSTANT, borderValue=(255, 255, 255))
-    ecc_val = 0.0
-    try:
-        warp_delta = np.eye(2, 3, dtype=np.float32)
-        criteria = (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 150, 1e-6)
-        cc, inv_delta = cv2.findTransformECC(
-            ref_gray.astype(np.float32) / 255.0,
-            cv2.cvtColor(init_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32) / 255.0,
-            warp_delta,
-            cv2.MOTION_AFFINE,
-            criteria,
-            inputMask=mask_static,
-            gaussFiltSize=5,
-        )
-        m_delta = cv2.invertAffineTransform(inv_delta.astype(np.float64))
-        m_pre_to_ref = (np.vstack([m_delta, [0.0, 0.0, 1.0]]) @ np.vstack([m_pre_to_ref, [0.0, 0.0, 1.0]]))[:2, :]
-        ecc_val = float(cc)
-    except cv2.error:
-        pass
-
-    m_total = (np.vstack([m_pre_to_ref, [0.0, 0.0, 1.0]]) @ np.vstack([m_pre, [0.0, 0.0, 1.0]]))[:2, :]
-    warped_bgra = cv2.warpAffine(
-        raw_bgra,
-        m_total,
-        (cw, ch),
-        flags=cv2.INTER_CUBIC,
-        borderMode=cv2.BORDER_CONSTANT,
-        borderValue=(0, 0, 0, 0),
+    raw_h, raw_w = raw_bgr.shape[:2]
+    canvas_scale = min(cw / raw_w, ch / raw_h)
+    canvas_transform = np.array(
+        [
+            [canvas_scale, 0.0, (cw - raw_w * canvas_scale) / 2.0],
+            [0.0, canvas_scale, (ch - raw_h * canvas_scale) / 2.0],
+        ],
+        dtype=np.float64,
     )
+
+    raw_lm = detect_face_landmarks(_rgba_to_white_bgr(raw_bgra)) if detect_face_landmarks is not None else None
+    ref_lm = detect_face_landmarks(ref_white) if detect_face_landmarks is not None else None
+
+    inlier_count = 0
+    ecc_val = 0.0
+    align_method = "canvas_fallback"
+    m_total: np.ndarray | None = None
+
+    if raw_lm is not None and ref_lm is not None:
+        lm_res = _estimate_landmark_head_transform(raw_lm, ref_lm, canvas_scale)
+        if lm_res is not None:
+            m_total, inlier_count = lm_res
+            align_method = "anime_face_landmarks"
+
+    if m_total is None:
+        # ランドマークで整列できない場合（非人間・未検出など）は従来の頭部静止マスク SIFT + ECC にフォールバック
+        mask_static = np.zeros((ch, cw), dtype=np.uint8)
+        head_alpha = (head_noface_1024[:, :, 3] > 180).astype(np.uint8) * 255
+        mask_static[: min(ch, neck_split_y), :] = head_alpha[: min(ch, neck_split_y), :]
+        if face_region_mask is not None:
+            mask_static[face_region_mask > 0] = 0
+
+        # raw 画像の上半部 45% 帯（頭部中心）を基準に概算スケール・位置合わせして SIFT を安定化
+        ys_r, xs_r = np.where(raw_bgra[:, :, 3] > 20)
+        ys_o, xs_o = np.where(orig_rgba_1024[:, :, 3] > 20)
+        if len(ys_r) > 0 and len(ys_o) > 0:
+            ry0, ry1 = int(ys_r.min()), int(ys_r.max())
+            oy0, oy1 = int(ys_o.min()), int(ys_o.max())
+            rh = float(ry1 - ry0 + 1)
+            oh = float(oy1 - oy0 + 1)
+            s0 = oh / max(1.0, rh)
+            head_cut_r = ry0 + max(16, int(round(rh * 0.45)))
+            head_cut_o = oy0 + max(16, int(round(oh * 0.45)))
+            hr_xs = xs_r[ys_r <= head_cut_r]
+            ho_xs = xs_o[ys_o <= head_cut_o]
+            cx_r = float(np.median(hr_xs)) if len(hr_xs) > 0 else 0.5 * (xs_r.min() + xs_r.max())
+            cx_o = float(np.median(ho_xs)) if len(ho_xs) > 0 else 0.5 * (xs_o.min() + xs_o.max())
+            cy_r = float(ry0) + rh * 0.25
+            cy_o = float(oy0) + oh * 0.25
+            m_pre = np.array([[s0, 0.0, cx_o - s0 * cx_r], [0.0, s0, cy_o - s0 * cy_r]], dtype=np.float64)
+        else:
+            m_pre = np.eye(2, 3, dtype=np.float64)
+
+        pre_bgr = cv2.warpAffine(
+            raw_bgr,
+            m_pre,
+            (cw, ch),
+            flags=cv2.INTER_CUBIC,
+            borderMode=cv2.BORDER_CONSTANT,
+            borderValue=(255, 255, 255),
+        )
+        pre_gray = cv2.cvtColor(pre_bgr, cv2.COLOR_BGR2GRAY)
+        pre_affine = np.vstack([m_pre, [0.0, 0.0, 1.0]])
+
+        detector = cv2.SIFT_create() if hasattr(cv2, "SIFT_create") else cv2.AKAZE_create()
+        kp1, des1 = detector.detectAndCompute(pre_gray, None)
+        kp2, des2 = detector.detectAndCompute(ref_gray, mask_static)
+
+        m_pre_to_ref = np.eye(2, 3, dtype=np.float64)
+        sift_ok = False
+        if des1 is not None and des2 is not None and len(kp1) >= 8 and len(kp2) >= 8:
+            norm_type = cv2.NORM_L2 if des1.dtype == np.float32 else cv2.NORM_HAMMING
+            matcher = cv2.BFMatcher(norm_type)
+            knn = matcher.knnMatch(des1, des2, k=2)
+            good = [p[0] for p in knn if len(p) == 2 and p[0].distance < 0.74 * p[1].distance]
+            # 同じ参照点に集中した対応を排除し、見かけのインライア数を増やさない。
+            unique = {}
+            for match in sorted(good, key=lambda item: item.distance):
+                unique.setdefault(match.trainIdx, match)
+            good = list(unique.values())
+            if len(good) >= 8:
+                pts1 = np.float32([kp1[m.queryIdx].pt for m in good]).reshape(-1, 1, 2)
+                pts2 = np.float32([kp2[m.trainIdx].pt for m in good]).reshape(-1, 1, 2)
+                est, inl = cv2.estimateAffinePartial2D(
+                    pts1, pts2, method=cv2.RANSAC, ransacReprojThreshold=4.5, maxIters=5000
+                )
+                count = int(inl.sum()) if inl is not None else 0
+                if est is not None and count >= 8 and _is_valid_action_head_transform(est @ pre_affine, canvas_scale):
+                    m_pre_to_ref = est
+                    inlier_count = count
+                    sift_ok = True
+
+        init_bgr = cv2.warpAffine(
+            pre_bgr,
+            m_pre_to_ref,
+            (cw, ch),
+            flags=cv2.INTER_CUBIC,
+            borderMode=cv2.BORDER_CONSTANT,
+            borderValue=(255, 255, 255),
+        )
+        ecc_ok = False
+        try:
+            warp_delta = np.eye(2, 3, dtype=np.float32)
+            criteria = (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 150, 1e-6)
+            cc, inv_delta = cv2.findTransformECC(
+                ref_gray.astype(np.float32) / 255.0,
+                cv2.cvtColor(init_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32) / 255.0,
+                warp_delta,
+                cv2.MOTION_AFFINE,
+                criteria,
+                inputMask=mask_static,
+                gaussFiltSize=5,
+            )
+            m_delta = cv2.invertAffineTransform(inv_delta.astype(np.float64))
+            refined = m_delta @ np.vstack([m_pre_to_ref, [0.0, 0.0, 1.0]])
+            if _is_valid_action_head_transform(refined @ pre_affine, canvas_scale):
+                m_pre_to_ref = refined
+                ecc_val = float(cc)
+                ecc_ok = True
+        except cv2.error:
+            pass
+
+        candidate = m_pre_to_ref @ pre_affine
+        if (sift_ok or ecc_ok) and _is_valid_action_head_transform(candidate, canvas_scale):
+            m_total = candidate
+            align_method = "sift_ecc"
+        else:
+            # SIFT / ECC とも有効解が得られない場合は未検証の m_pre を使わずキャンバス配置へ戻す
+            m_total = canvas_transform
+            align_method = "canvas_fallback"
+            inlier_count = 0
+            ecc_val = 0.0
+
+    if face_region_mask is not None and cv2.countNonZero(face_region_mask):
+        face_box = cv2.boundingRect(face_region_mask)
+    else:
+        face_box = (cw // 3, 0, max(1, cw // 3), max(1, neck_split_y))
+    x, y, width, height = face_box
+
+    if ref_lm is not None and np.all(ref_lm.keypoints[list(JAW_INDICES), 2] >= 0.3):
+        chin_y = float(np.max(ref_lm.keypoints[list(JAW_INDICES), 1]))
+        effective_neck_y = min(ch, max(neck_split_y, y + height, int(math.ceil(chin_y + height * 0.14))))
+    else:
+        effective_neck_y = min(ch, max(neck_split_y, y + height))
+
+    pivot = (x + width / 2.0, y + height / 2.0)
+    if align_method == "anime_face_landmarks":
+        raw_to_ref_deg = math.degrees(
+            math.atan2(m_total[1, 0] - m_total[0, 1], m_total[0, 0] + m_total[1, 1])
+        )
+        face_rotation_deg = float(np.clip(-raw_to_ref_deg, -30.0, 30.0))
+        if abs(face_rotation_deg) < 0.3:
+            face_rotation_deg = 0.0
+        body_transform = _derive_upright_body_transform(m_total, pivot)
+        m_total = body_transform
+        warped_bgra = cv2.warpAffine(raw_bgra, body_transform, (cw, ch), flags=cv2.INTER_CUBIC)
+    else:
+        face_rotation_deg = 0.0
+        m_total = _limit_action_roll(m_total, pivot, max_degrees=3.0)
+        body_transform = (
+            canvas_transform
+            if align_method == "canvas_fallback"
+            else _derive_upright_body_transform(m_total, pivot)
+        )
+        warped_bgra = _warp_action_head(
+            raw_bgra,
+            m_total,
+            (cw, ch),
+            face_box,
+            effective_neck_y,
+            base_transform=body_transform,
+        )
     warped_bgra[warped_bgra[:, :, 3] <= 8] = 0
 
-    # 顔領域（head_noface）で元ののっぺらぼう表情画面を画素ロック置換（全表情パッチの 1px 互換性を保証）
+    # 顔領域（head_noface）で元ののっぺらぼう表情画面を画素ロック置換（傾きがあれば顔ロックも追従回転）
     out_bgra = warped_bgra.copy()
     if face_region_mask is not None:
-        lock_w = cv2.GaussianBlur((face_region_mask > 0).astype(np.float32), (0, 0), sigmaX=2.2)[:, :, None]
-        nf_rgb = head_noface_1024[:, :, :3].astype(np.float32)
-        nf_a = head_noface_1024[:, :, 3].astype(np.float32)
+        weights = (
+            _landmark_face_lock_weights(face_region_mask, ref_lm, effective_neck_y)
+            if ref_lm is not None
+            else None
+        )
+        if weights is None:
+            interior = _face_interior_mask(face_region_mask, head_noface_1024)
+            weights = _action_face_lock_weights(interior, effective_neck_y)
+        nf_layer = head_noface_1024
+        if abs(face_rotation_deg) >= 0.3:
+            rot_face = cv2.getRotationMatrix2D(pivot, -face_rotation_deg, 1.0)
+            nf_layer = cv2.warpAffine(
+                head_noface_1024,
+                rot_face,
+                (cw, ch),
+                flags=cv2.INTER_CUBIC,
+                borderMode=cv2.BORDER_CONSTANT,
+                borderValue=(0, 0, 0, 0),
+            )
+            weights = np.clip(
+                cv2.warpAffine(
+                    weights.astype(np.float32),
+                    rot_face,
+                    (cw, ch),
+                    flags=cv2.INTER_LINEAR,
+                    borderMode=cv2.BORDER_CONSTANT,
+                    borderValue=0.0,
+                ),
+                0.0,
+                1.0,
+            )
+        lock_w = weights[:, :, None]
+        nf_rgb = nf_layer[:, :, :3].astype(np.float32)
+        nf_a = nf_layer[:, :, 3].astype(np.float32)
         out_bgra[:, :, :3] = np.clip(out_bgra[:, :, :3].astype(np.float32) * (1.0 - lock_w) + nf_rgb * lock_w, 0, 255).astype(np.uint8)
         out_bgra[:, :, 3] = np.clip(out_bgra[:, :, 3].astype(np.float32) * (1.0 - lock_w[:, :, 0]) + nf_a * lock_w[:, :, 0], 0, 255).astype(np.uint8)
     else:
         # 顔領域マスク未指定時は頭部上半分を差し替え
         head_band = np.zeros((ch, cw), dtype=np.float32)
-        head_band[: max(0, neck_split_y - 4), :] = (head_noface_1024[: max(0, neck_split_y - 4), :, 3] > 200).astype(np.float32)
+        head_band[: max(0, effective_neck_y - 4), :] = (head_noface_1024[: max(0, effective_neck_y - 4), :, 3] > 200).astype(np.float32)
         lock_w = cv2.GaussianBlur(head_band, (0, 0), sigmaX=2.0)[:, :, None]
+        nf_layer = head_noface_1024
+        if abs(face_rotation_deg) >= 0.3:
+            rot_face = cv2.getRotationMatrix2D(pivot, -face_rotation_deg, 1.0)
+            nf_layer = cv2.warpAffine(
+                head_noface_1024,
+                rot_face,
+                (cw, ch),
+                flags=cv2.INTER_CUBIC,
+                borderMode=cv2.BORDER_CONSTANT,
+                borderValue=(0, 0, 0, 0),
+            )
+            lock_w = np.clip(
+                cv2.warpAffine(
+                    lock_w[:, :, 0],
+                    rot_face,
+                    (cw, ch),
+                    flags=cv2.INTER_LINEAR,
+                    borderMode=cv2.BORDER_CONSTANT,
+                    borderValue=0.0,
+                ),
+                0.0,
+                1.0,
+            )[:, :, None]
         out_bgra[:, :, :3] = np.clip(
-            out_bgra[:, :, :3].astype(np.float32) * (1.0 - lock_w) + head_noface_1024[:, :, :3].astype(np.float32) * lock_w,
+            out_bgra[:, :, :3].astype(np.float32) * (1.0 - lock_w) + nf_layer[:, :, :3].astype(np.float32) * lock_w,
             0,
             255,
         ).astype(np.uint8)
 
-    metrics = {
+    metrics: dict[str, Any] = {
         "ecc": round(ecc_val, 4),
         "inliers": inlier_count,
         "transformRawToCanvas": m_total.tolist(),
+        "transformBodyToCanvas": body_transform.tolist(),
+        "transformScope": "head",
+        "alignMethod": align_method,
+        "faceRotationDeg": round(face_rotation_deg, 2),
     }
+    if raw_lm is not None:
+        metrics["landmarkScore"] = round(float(raw_lm.bbox[4]), 4)
     return out_bgra, metrics
 
 
@@ -409,15 +812,52 @@ def render_slot_rig_frame(
     emotions = rig_manifest["emotions"]
     emo_entry = emotions.get(emotion) or emotions.get("normal")
     if emo_entry:
+        face_rect = rig_manifest.get("faceRect")
+        ft = act_entry.get("faceTransform") if isinstance(act_entry.get("faceTransform"), dict) else {}
+        offset_x = float(ft.get("x", 0.0) or 0.0)
+        offset_y = float(ft.get("y", 0.0) or 0.0)
+        raw_scale = ft.get("scale", 1.0)
+        factor = float(raw_scale) if raw_scale is not None and float(raw_scale) > 0.0 else 1.0
+        rotation_deg = float(ft.get("rotation", 0.0) or 0.0)
+        use_face_transform = (
+            isinstance(face_rect, dict)
+            and int(face_rect.get("width", 0)) > 0
+            and int(face_rect.get("height", 0)) > 0
+            and (offset_x != 0.0 or offset_y != 0.0 or factor != 1.0 or rotation_deg != 0.0)
+        )
+        face_target = np.zeros((ch, cw, 4), dtype=np.uint8) if use_face_transform else frame
+
+        tint_key = emo_entry.get("face_tint")
+        if tint_key and tint_key in regions:
+            _blit_atlas_region(face_target, atlas_bgra, regions[tint_key])
+
         eye_key = emo_entry.get(f"eye_{eye_state}") or emo_entry.get("eye_open")
         if eye_key and eye_key in regions:
-            _blit_atlas_region(frame, atlas_bgra, regions[eye_key])
+            _blit_atlas_region(face_target, atlas_bgra, regions[eye_key])
 
         mouth_emo_key = mouth_emotion if mouth_emotion and mouth_emotion != "auto" else None
         mouth_entry = (emotions.get(mouth_emo_key) if mouth_emo_key else None) or emo_entry
         mouth_key = mouth_entry.get(f"mouth_{mouth_state}") or mouth_entry.get("mouth_close")
         if mouth_key and mouth_key in regions:
-            _blit_atlas_region(frame, atlas_bgra, regions[mouth_key])
+            _blit_atlas_region(face_target, atlas_bgra, regions[mouth_key])
+
+        if use_face_transform:
+            pivot = (
+                float(face_rect["x"]) + float(face_rect["width"]) / 2.0,
+                float(face_rect["y"]) + float(face_rect["height"]) / 2.0,
+            )
+            mat = cv2.getRotationMatrix2D(pivot, -rotation_deg, factor)
+            mat[0, 2] += offset_x
+            mat[1, 2] += offset_y
+            warped_face = cv2.warpAffine(
+                face_target,
+                mat,
+                (cw, ch),
+                flags=cv2.INTER_CUBIC,
+                borderMode=cv2.BORDER_CONSTANT,
+                borderValue=(0, 0, 0, 0),
+            )
+            _alpha_over(frame, warped_face, 1.0)
 
     return frame
 
