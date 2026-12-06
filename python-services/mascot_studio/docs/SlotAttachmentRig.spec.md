@@ -160,3 +160,112 @@ Gemini 生成と保存済み画像からの再登録では、頭部整列前に 
   - 眉（`5..10`）と口（`24..27`）を除いた顎・フェイスライン（`0..4`）、両目（`11..22`）、鼻（`23`）から RANSAC 相似変換を推定する（`alignMethod: "anime_face_landmarks"`）。
   - 基準顔の顎ライン（`0..4`）より下を除外して基準画像の顎輪郭線・髪を避けつつ、口ランドマーク（`24..27`）周辺を保護して生成元の口残り（閉口・中開での露出）を防止する。
   - モデル未配置・非人間キャラクター・未検出などでランドマーク整列が使えない場合は従来の頭部静止マスク SIFT + ECC（`alignMethod: "sift_ecc"`）へフォールバックし、それも有効解を得られない場合は未検証の粗合わせ行列を使わずキャンバス等比配置（`alignMethod: "canvas_fallback"`）へ戻す。整列に失敗した `canvas_fallback` 時は誤位置への肌パッチ貼付を防ぐため顔ロックを行わない。
+
+## 8. 複数衣装・アクション専用表情のデータ構成（階層モデル）
+
+将来的に 1 マスコットが複数の衣装を持ち、各衣装ごとに基本表情・アクション（ポーズ／モーション）およびアクション専用表情（例：横向きポーズ専用の表情差分）を管理できるよう、以下の階層モデルを標準仕様とする。
+
+### 8.1 全体階層モデル
+
+```text
+マスコット (mascot_config.json)
+└── 衣装 (assets.outfits[])
+    └── SlotAttachmentRig (assets.outfits[].slotRig -> outfits/<outfitId>/slot_rig/)
+        ├── 表情 (emotions: 基準立ち絵に対する基本表情)
+        └── アクション (actions: ポーズ／動作)
+            └── [アクション専用表情] (actions.<actionId>.emotions: 横向き等の専用表情差分)
+```
+
+- 衣装ごとに体型・服装・頭身や正面基準絵が変わるため、SlotAttachmentRig（`character_sheet.png` および `slot_rig.json`）は衣装単位で独立して保持する。
+- 従来の `mascot_config.json` ルート直下の `slotRig` およびマスコット直下 `slot_rig/` は「単一衣装・レガシー構成」として後方互換維持し、段階的に衣装配下へ移行する。
+
+### 8.2 ディレクトリ構成と `mascot_config.json` 連携
+
+- **推奨ディレクトリ構成（衣装単位）**:
+  - ユーザーマスコット配下: `/mascots/users/<userId>/<mascotId>/outfits/<outfitId>/slot_rig/`
+    - `slot_rig.json`
+    - `character_sheet.png`（または参照パーツ画像群）
+  - 衣装ごとのサムネイルや立ち絵フォールバック画像: `/mascots/users/<userId>/<mascotId>/outfits/<outfitId>.png`
+- **`mascot_config.json` の参照先（`assets.outfits[i].slotRig`）**:
+  - 各衣装オブジェクト `assets.outfits[i]` に `slotRig` オブジェクトを配置する。
+
+```json
+{
+    "id": "outfit_1782323954034_g89sy",
+    "name": "衣装_1",
+    "path": "/mascots/users/usr_91959a9b34752996/mascot_1782323868086/outfits/outfit_1782323954034_g89sy.png",
+    "offsetX": 0,
+    "offsetY": 0,
+    "scale": 1,
+    "slotRig": {
+        "format": "tonarice_slot_rig_v1",
+        "manifestPath": "/mascots/users/usr_91959a9b34752996/mascot_1782323868086/outfits/outfit_1782323954034_g89sy/slot_rig/slot_rig.json?v=...",
+        "sheetImagePath": "/mascots/users/usr_91959a9b34752996/mascot_1782323868086/outfits/outfit_1782323954034_g89sy/slot_rig/character_sheet.png?v=...",
+        "updatedAt": "2026-01-01T00:00:00.000Z"
+    }
+}
+```
+
+- **読み込み時フォールバック順序**:
+  1. 選択中衣装（`currentOutfitId` に対応する `assets.outfits[i]`）の `slotRig`（`outfits/<outfitId>/slot_rig/`）
+  2. レガシー単一リグ: `mascot_config.json` ルートの `slotRig`（`/mascots/users/<userId>/<mascotId>/slot_rig/`）
+  3. 従来の 2 枚画像モード（衣装画像 `path` + `expressions[]` / `poses[]`）
+
+### 8.3 `slot_rig.json` の後方互換拡張
+
+既存の `slot_rig.json`（`tonarice_slot_rig_v1`）と互換性を保ちながら、以下の任意フィールドを追加できるようにする。
+
+- **ルート属性**:
+  - `outfitId?: string` — 紐づく衣装 ID（省略時はフォルダまたは読み込み元衣装と一致とみなす）。
+- **アクション定義（`actions.<actionId>`）の拡張**:
+  - `faceRect?: { x: number, y: number, width: number, height: number }` — 横向き・俯瞰など、正面基準の `faceTransform` では追従しきれないアクションの顔領域矩形。
+  - `emotionMode?: "inherit" | "override_only"`（既定 `"inherit"`）
+    - `"inherit"`: `actions.<actionId>.emotions` に定義された表情・パーツだけを上書きし、未定義の表情や不足パーツは衣装の基本 `emotions` へフォールバックする。
+    - `"override_only"`: 当該アクション専用の `emotions` のみを使用する（正面と頭向きが大きく異なり、正面表情の合成が不自然な横向きアクション等向け）。
+  - `emotions?: Record<string, EmotionEntry>` — アクション専用表情マップ（構造はルートの `emotions` と同一）。
+- **リージョンキー命名規則とバリデーション拡張**:
+  - アクション専用表情の領域キーは `actions/<actionId>/emotions/<emotionId>/<part>`（スラッシュ 4 つ）とする。
+  - 現行の `mascot-editor/server/config.mjs` の `REGION_NAME_PATTERN` はスラッシュ最大 3 つ（`{0,3}`）までに制限されているため、アクション専用表情の保存・編集実装時にスラッシュ 4 つ（`{0,4}`）を許容するようバリデーションを拡張する。
+
+### 8.4 ランタイム表情解決の優先順位
+
+ある衣装においてアクション `A` と目標表情 `E` を描画する際、以下の優先順位で表情スロットを解決する。
+
+1. `actions[A].emotions[E]`（アクション `A` 専用の目標表情 `E`）
+2. `actions[A].emotions.normal` または `actions[A].emotions.neutral`（アクション `A` 専用の通常表情）
+3. （`emotionMode !== "override_only"` の場合のみ）ルートの `emotions[E]`（衣装の基本表情 `E`）
+4. （`emotionMode !== "override_only"` の場合のみ）ルートの `emotions.normal` または `emotions.neutral`（衣装の通常表情）
+
+- **部分上書きのパーツ補完（`emotionMode === "inherit"` 時）**:
+  - 例えば `actions[A].emotions[E]` が `mouth` のみ定義し `eyes` / `eyebrows` を持たない場合、同一アクションの通常表情（手順 2）または基本表情（手順 3〜4）から不足パーツを補完して合成する。ただし、正面顔と頭部向きが異なるアクションでは `faceTransform` の整合性に注意し、不整合が起きる場合は `override_only` または全パーツ定義を推奨する。
+
+### 8.5 MIDI シーケンサー型 衣装・表情・アクション管理 UI（将来構想）
+
+DAW / MIDI シーケンサー（ピアノロール）形式でプロンプトタグや属性をマトリクス管理し、1 マスコット配下の複数衣装・基本表情・アクション・アクション専用表情の作成・画像生成・比較を一画面で効率化する制作 UI を想定する。
+
+- **3 ペイン画面構成**:
+  1. **左サイドバー**: プロジェクト設定・LoRA・タグライブラリ（よく使う衣装／ポーズ／表情プリセット）の切替タブ。
+  2. **中央シーケンサーグリッド（縦軸＝タグ／属性トラック、横軸＝スロット／シーン列）**:
+     - **縦軸（トラック一覧）**: 折りたたみ可能なカテゴリグループ（衣装グループ、ポーズ／アクション、表情、カメラアングル／向き、小道具・スタイル等）。各行に有効化チェック、ON/OFF 件数表示、インラインのタグ追加（Enter 連続入力・複数行ペースト対応）を備え、親グループを折りたたんだ状態でもミニカラーバーで各列の割当状況を俯瞰できるようにする。
+     - **横軸（スロット／シーン列）**: 各衣装ベース絵・基本表情・アクション・アクション専用表情を列として並べ、上部に代表サムネイル一覧（ホバー拡大・ダブルクリック閲覧・ドラッグ並べ替え・右クリック操作）を配置する。
+     - **マトリクスセル操作**: 色分けされた MIDI ノート風ブロックのクリック／ドラッグで各列のタグを高速に ON/OFF し、列間の差分比較や構成の複製を行えるようにする。
+     - **生成実行バー**: 選択列の単発生成、「ここから連続生成」、生成枚数指定、進捗・完了枚数・画像生成バックエンド（ComfyUI 等）の稼働状態を表示する。
+  3. **右プレビュー＆テイク履歴ペイン**:
+     - 選択中列の拡大プレビュー、`生成 x1` 等の追加生成操作、同一列の生成履歴フィルムストリップ（複数候補を比較し、ダブルクリック閲覧やベストテイク採用）を備える。
+     - 採用したテイクをそのまま既存の SlotAttachmentRig 抽出パイプライン（背景除去・顔ランドマーク整列・顔ロック・`slot_rig.json` 書き出し）へ接続する。
+- **階層モデルとの連携ルール**:
+  - 衣装グループ行の割当と列の所属により、複数衣装を横断管理しつつ出力時は該当衣装の `outfits/<outfitId>/slot_rig/` へ振り分ける。
+  - カメラアングル／向きトラックで `side view` 等の非正面タグが有効なアクション列は、正面表情の継承が不自然になりやすいため、`emotionMode: "override_only"` 候補およびアクション専用表情（`actions.<actionId>.emotions`）の作成対象として UI 上でガイドする。
+  - シーケンサーのタグマトリクス・列定義・生成テイク履歴はランタイム読み込み用の `slot_rig.json` とは分離した制作メタデータ（例: マスコット配下の `slot_rig_sequencer.json` 等）に保存し、ランタイム負荷を増やさずに再生成・差分調整を行えるようにする。
+
+### 8.6 段階的移行計画（API / エディタ / Tonarice 本体）
+
+- **API（`/api/mascot-studio/*` および `mascot-studio-service.ts`）**:
+  - 各エンドポイントで任意の `outfitId` パラメータを受け付ける。
+  - `outfitId` 指定時は `outfits/<outfitId>/slot_rig/` を読み書きし、`mascot_config.json` 内の該当 `assets.outfits[i].slotRig` を同期する。
+  - `outfitId` 省略時は `currentOutfitId` を参照し、衣装別リグが未存在ならレガシーのルート `slot_rig/` / ルート `slotRig` へフォールバックして既存データを壊さない。
+- **Mascot Studio / エディタ UI（シーケンサー UI の段階導入）**:
+  - 第 1 段階として上部に「対象マスコット / 衣装セレクター」を配置し、選択中の衣装ごとにリグ状態（基準シート・表情数・アクション数）を切り替えられるようにする。あわせてアクション詳細編集内に「表情継承モード（`inherit` / `override_only`）」と「アクション専用表情を追加・抽出」導線を設ける。
+  - 第 2 段階として制作スタジオ側の拡張機能として 8.5 節の MIDI シーケンサー型 UI を導入し、複数衣装・表情・アクションをタグマトリクス上で一括生成・テイク選定して既存抽出パイプラインへ流せる構成とする。
+- **Tonarice 本体・衣装管理 UI（`MascotOutfitSettngs.vue` 等）**:
+  - 衣装一覧のカード表示（サムネイル・衣装名・適用中バッジ・スロットリグ有無バッジ）、ワンクリック切替、衣装の新規追加／複製（既存リグやベース画像の引き継ぎオプション付き）、削除・並び替えを備える設計とする。
