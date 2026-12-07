@@ -335,6 +335,27 @@ def test_build_motion_action_demo_localプロバイダでHTML仮デモとコン�
         assert proc.returncode == 0, proc.stderr
 
 
+def test_build_video_reference_frame_基準立ち絵指定時は座りポーズを拡大せず共通スケールと床位置で配置すること() -> None:
+    standing = np.zeros((400, 300, 4), dtype=np.uint8)
+    sitting = np.zeros_like(standing)
+    standing[20:360, 100:200] = (20, 40, 60, 255)
+    sitting[180:360, 125:225] = (20, 40, 60, 255)
+
+    def bounds(image: np.ndarray) -> tuple[int, int, int, int]:
+        ys, xs = np.where(image[:, :, 0] < 128)
+        return int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1
+
+    kwargs = {"reference_canvas_bgra": standing, "ground_anchor": (150, 362)}
+    x1, y1, x2, y2 = bounds(build_video_reference_frame(standing, **kwargs))
+    sx1, sy1, sx2, sy2 = bounds(build_video_reference_frame(sitting, **kwargs))
+    assert abs((sx2 - sx1) - (x2 - x1)) <= 1
+    assert abs(sy2 - y2) <= 1
+    assert abs(y2 - 1172) <= 1
+    assert abs((sy2 - sy1) / (y2 - y1) - 180 / 340) < 0.01
+    assert sx1 > x1
+    assert bounds(build_video_reference_frame(sitting, reference_canvas_bgra=standing)) == (sx1, sy1, sx2, sy2)
+
+
 def test_build_video_reference_frame_9対16と16対9の純白背景リファレンス画像を余白付きで生成できる() -> None:
     """透過立ち絵から 9:16 (720x1280) と 16:9 (1280x720) の純白背景リファレンス画像を正しく生成できる。"""
     char = _make_character_rgba(640, 960)

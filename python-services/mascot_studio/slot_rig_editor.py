@@ -275,6 +275,7 @@ def repack_slot_rig(
     auto_fit: bool = True,
     atlas_scale: float | None = None,
     page_max_size: int = 2048,
+    sequence_source_dir: Path | None = None,
 ) -> dict[str, Any]:
     """全リージョンを単一または複数パーツシートへ等倍優先で再パッキングし、画像と JSON を原子保存する。"""
     rig_dir.mkdir(parents=True, exist_ok=True)
@@ -375,7 +376,7 @@ def repack_slot_rig(
             old_page.unlink(missing_ok=True)
 
     # 既存の動的モーション（sequence）専用シートを sheets マップへ引き継ぐ
-    for seq_sid, seq_info in _collect_existing_sequence_sheets(rig_dir, manifest).items():
+    for seq_sid, seq_info in _collect_existing_sequence_sheets(sequence_source_dir or rig_dir, manifest).items():
         if seq_sid not in sheets_meta:
             sheets_meta[seq_sid] = seq_info
 

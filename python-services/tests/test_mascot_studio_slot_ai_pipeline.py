@@ -151,7 +151,9 @@ def test_ACTION_PROMPTS_ブラウザのアクションプリセットと生成�
     editor_presets = Path(__file__).resolve().parents[2] / "mascot-editor/public/js/action-presets.js"
     import re
 
-    labels = dict(re.findall(r"id: '([a-z_]+)', label: '([^']+)'", editor_presets.read_text(encoding="utf-8")))
+    presets_source = editor_presets.read_text(encoding="utf-8")
+    static_presets = presets_source.split("export const MOTION_ACTION_PRESET_LIST", 1)[0]
+    labels = dict(re.findall(r"id: '([a-z_]+)', label: '([^']+)'", static_presets))
     assert len(labels) == 12
     assert labels == {key: label for key, (label, _) in ACTION_PROMPTS.items()}
     assert all(prompt.strip() and prompt.isascii() for _, prompt in ACTION_PROMPTS.values())
@@ -874,6 +876,58 @@ def test_merge_action_face_transform_と_reextract_slot_actions_傾き角の自�
     assert "faceTransform" not in res2["manifest"]["actions"]["apologize"]
 
 
+def test_reextract_slot_actions_背の低いポーズで床位置シフトとfaceTransform_y自動追従および手動微調整保持が機能すること(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    standing = tmp_path / "human.png"
+    _make_humanoid_standing_png(standing)
+    rig_dir = tmp_path / "slot_rig"
+    generate_slot_noface_base(rig_dir, base_image_path=standing, style="humanoid", provider="local")
+
+    manifest_path = rig_dir / "slot_rig.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["groundAnchor"]["y"] = 1150
+    manifest["actions"]["sit"] = {"groundOffsetY": -10}
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    raw = np.zeros((1280, 1024, 4), dtype=np.uint8)
+    raw[100:900, 300:700] = (30, 60, 90, 255)
+    (rig_dir / "actions").mkdir(exist_ok=True)
+    save_png_atomic(rig_dir / "actions" / "sit_raw.png", raw)
+    _stub_anime_face_detector(monkeypatch)
+
+    def fake_align(_path: Path, *_args: Any, **kwargs: Any) -> tuple[np.ndarray, dict[str, Any]]:
+        assert kwargs["ground_target_y"] == 1150
+        mode = kwargs["ground_align"]
+        target = kwargs["ground_target_y"] + kwargs["ground_offset_y"]
+        shift = target - 902 if mode == "ground" else 0
+        out = np.zeros_like(raw)
+        out[100 + shift:900 + shift] = raw[100:900]
+        return out, {"groundShiftY": shift, "groundAlign": mode, "faceLocked": True}
+
+    monkeypatch.setattr(slot_ai_pipeline, "align_and_build_action_base", fake_align)
+    updated = reextract_slot_actions(rig_dir, action_id="sit")["manifest"]
+    act = updated["actions"]["sit"]
+    assert act["groundAlign"] == "ground"
+    assert act["groundOffsetY"] == -10
+    assert act["faceTransform"] == {"y": 238}
+    box = updated["regions"][act["baseRegion"]]["canvasPos"]
+    assert box["y"] + box["h"] == 1140
+
+    act["faceTransform"] = {"y": 244.25, "rotation": 4}
+    act["groundOffsetY"] = 5
+    manifest_path.write_text(json.dumps(updated), encoding="utf-8")
+    updated = reextract_slot_actions(rig_dir, action_id="sit")["manifest"]
+    act = updated["actions"]["sit"]
+    assert act["faceTransform"] == {"y": 259.25, "rotation": 4}
+
+    act["groundAlign"] = "head"
+    manifest_path.write_text(json.dumps(updated), encoding="utf-8")
+    act = reextract_slot_actions(rig_dir, action_id="sit")["manifest"]["actions"]["sit"]
+    assert act["alignMetrics"]["groundShiftY"] == 0
+    assert act["faceTransform"] == {"y": 6.25, "rotation": 4}
+    assert act["groundOffsetY"] == 5
+
+
 def test_reextract_slot_actions_透過済み画像のみではToonOutモデルを読み込まない(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -893,3 +947,61 @@ def test_reextract_slot_actions_透過済み画像のみではToonOutモデル�
     res = reextract_slot_actions(rig_dir, action_ids=["wave"])
     assert res["success"] is True
     assert toon_calls == []
+
+
+def test_reextract_slot_actions_複数シート分割時にactions_sheet画像と既存sequenceシート定義を本番へ公開する(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    standing = tmp_path / "human.png"
+    _make_humanoid_standing_png(standing)
+    rig_dir = tmp_path / "slot_rig"
+    generate_slot_noface_base(rig_dir, base_image_path=standing, style="humanoid", provider="local")
+
+    actions_dir = rig_dir / "actions"
+    actions_dir.mkdir(parents=True, exist_ok=True)
+    save_png_atomic(actions_dir / "walk_sheet.png", np.full((64, 64, 4), (40, 80, 120, 255), dtype=np.uint8))
+    stale_sheet = rig_dir / "actions_sheet_9.png"
+    save_png_atomic(stale_sheet, np.full((32, 32, 4), 255, dtype=np.uint8))
+
+    manifest_path = rig_dir / "slot_rig.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["actions"]["walk"] = {
+        "label": "歩く",
+        "kind": "sequence",
+        "sequence": {
+            "sheetId": "walk",
+            "sheetImage": "actions/walk_sheet.png",
+            "sheetSize": {"width": 64, "height": 64},
+            "sheetScale": 1.0,
+            "fps": 10,
+            "loop": "cycle",
+            "frames": [],
+        },
+    }
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=4), encoding="utf-8")
+
+    raw = np.zeros((1280, 1024, 4), dtype=np.uint8)
+    raw[300:1100, 260:760] = (30, 60, 90, 255)
+    save_png_atomic(actions_dir / "sit_raw.png", raw)
+
+    _stub_anime_face_detector(monkeypatch)
+    monkeypatch.setattr(
+        slot_ai_pipeline,
+        "align_and_build_action_base",
+        lambda *_a, **_kw: (raw.copy(), {"groundShiftY": 0, "groundAlign": "ground", "faceLocked": True}),
+    )
+    orig_repack = slot_ai_pipeline.repack_slot_rig
+    monkeypatch.setattr(
+        slot_ai_pipeline,
+        "repack_slot_rig",
+        lambda *args, **kwargs: orig_repack(*args, **{**kwargs, "page_max_size": 1024}),
+    )
+
+    result = reextract_slot_actions(rig_dir, action_id="sit")
+    updated = result["manifest"]
+    assert (rig_dir / "actions_sheet_0.png").is_file()
+    assert not stale_sheet.exists()
+    assert {"main", "actions_0", "walk"} <= set(updated["sheets"].keys())
+    assert updated["regions"]["actions/sit/base"]["sheetId"] == "actions_0"
+    sheet_img = load_validated_rgba(rig_dir / "actions_sheet_0.png").bgra
+    assert sheet_img.shape[0] > 0 and sheet_img.shape[1] > 0

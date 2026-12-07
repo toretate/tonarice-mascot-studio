@@ -123,11 +123,13 @@ export class StageRenderer {
     }
 
     #resolveSheetImage(state, sheetId = 'main') {
+        const sid = sheetId || 'main';
         if (state?.sheetImages instanceof Map) {
-            const hit = state.sheetImages.get(sheetId);
+            const hit = state.sheetImages.get(sid);
             if (hit) return hit;
+            if (sid !== 'main') return null;
         }
-        return state?.sheetImage || null;
+        return sid === 'main' ? (state?.sheetImage || null) : null;
     }
 
     #drawRegionToLogical(tctx, sheetImgOrState, manifest, regionName, alpha = 1.0) {
@@ -358,7 +360,7 @@ export class StageRenderer {
         const manifest = state.manifest;
         ctx.save();
 
-        // Step 1: faceRect と groundAnchor
+        // Step 1 / Step 4: faceRect と groundAnchor
         if (state.step === 1 || state.step === 4) {
             const f = normalizeFaceRect(manifest.faceRect);
             if (f) {
@@ -383,6 +385,25 @@ export class StageRenderer {
                 ctx.lineTo(gx, gy + 12);
                 ctx.stroke();
             }
+        }
+
+        if (state.step === 3 && manifest.groundAnchor) {
+            const g = manifest.groundAnchor;
+            const lw = manifest.canvas?.width || 1024;
+            const gy = oy + g.y * scale;
+            ctx.strokeStyle = '#16a34a';
+            ctx.lineWidth = 2;
+            ctx.setLineDash([6, 4]);
+            ctx.beginPath();
+            ctx.moveTo(ox, gy);
+            ctx.lineTo(ox + lw * scale, gy);
+            ctx.stroke();
+            ctx.setLineDash([]);
+            ctx.fillStyle = '#16a34a';
+            ctx.font = '12px sans-serif';
+            ctx.textAlign = 'left';
+            ctx.textBaseline = 'bottom';
+            ctx.fillText(`床 Y=${g.y}`, ox + 6, gy - 4);
         }
 
         // Step 2: 選択中のパーツ枠

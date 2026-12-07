@@ -115,6 +115,8 @@ def build_video_reference_frame(
     aspect_ratio: str = "9:16",
     height_ratio: float = 0.76,
     bottom_margin_ratio: float = 0.08,
+    reference_canvas_bgra: np.ndarray | None = None,
+    ground_anchor: tuple[int, int] | None = None,
 ) -> np.ndarray:
     """透過立ち絵から動画生成 AI 向けの純白背景リファレンス画像（BGR）を生成する。"""
     if orig_bgra is None or orig_bgra.ndim != 3:
@@ -128,17 +130,29 @@ def build_video_reference_frame(
         out_w, out_h = 1280, 720
 
     if orig_bgra.shape[2] == 4:
-        trimmed, _ = _trim_bgra(orig_bgra, pad=2)
+        trimmed, box = _trim_bgra(orig_bgra, pad=2)
+        src_x, src_y = box["x"], box["y"]
     else:
         alpha = np.full(orig_bgra.shape[:2], 255, dtype=np.uint8)
         trimmed = np.dstack([orig_bgra[:, :, :3], alpha])
+        src_x, src_y = 0, 0
 
     sh, sw = trimmed.shape[:2]
     max_w = out_w * 0.80
     max_h = out_h * max(0.35, min(0.90, float(height_ratio)))
-    scale = min(max_w / max(1, sw), max_h / max(1, sh))
-    nw = max(8, int(round(sw * scale)))
-    nh = max(8, int(round(sh * scale)))
+    shared_canvas = reference_canvas_bgra is not None and orig_bgra.shape[:2] == reference_canvas_bgra.shape[:2]
+    if shared_canvas:
+        if reference_canvas_bgra.shape[2] == 4:
+            _, ref_box = _trim_bgra(reference_canvas_bgra, pad=2)
+        else:
+            ref_box = {"x": 0, "y": 0, "w": orig_bgra.shape[1], "h": orig_bgra.shape[0]}
+        scale = min(max_w / max(1, ref_box["w"]), max_h / max(1, ref_box["h"]))
+        min_size = 1
+    else:
+        scale = min(max_w / max(1, sw), max_h / max(1, sh))
+        min_size = 8
+    nw = max(min_size, int(round(sw * scale)))
+    nh = max(min_size, int(round(sh * scale)))
     interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_CUBIC
     resized = cv2.resize(trimmed, (nw, nh), interpolation=interp)
 
@@ -146,6 +160,12 @@ def build_video_reference_frame(
     px = (out_w - nw) // 2
     bottom_y = int(round(out_h * (1.0 - max(0.02, min(0.25, float(bottom_margin_ratio))))))
     py = max(8, bottom_y - nh)
+    if shared_canvas:
+        gx, gy = ground_anchor if ground_anchor is not None else (
+            ref_box["x"] + ref_box["w"] / 2.0, ref_box["y"] + ref_box["h"],
+        )
+        px = int(round(out_w / 2.0 + (src_x - gx) * scale))
+        py = int(round(bottom_y + (src_y - gy) * scale))
 
     x1, y1 = max(0, px), max(0, py)
     x2, y2 = min(out_w, px + nw), min(out_h, py + nh)
@@ -724,6 +744,7 @@ def generate_motion_video_comfyui_i2v(
     env_file: str | Path | None = None,
     client: ComfyUiClient | None = None,
     timeout_sec: float = DEFAULT_COMFYUI_VIDEO_TIMEOUT_SEC,
+    ground_anchor: tuple[int, int] | None = None,
 ) -> tuple[Path, dict[str, Any]]:
     """ComfyUI（MiniMax H3 I2V / FL2V）で動画を生成し、ローカル動画ファイルとメタデータを保存して返す。"""
     if aspect_ratio not in SUPPORTED_OMNI_ASPECT_RATIOS:
@@ -738,7 +759,9 @@ def generate_motion_video_comfyui_i2v(
         raise InvalidInputError(f"ComfyUI I2V ワークフロー JSON が見つかりません: {resolved_workflow}")
 
     src_first = first_frame_bgra if first_frame_bgra is not None else orig_1024
-    ref_first_bgr = build_video_reference_frame(src_first, aspect_ratio=aspect_ratio)
+    ref_first_bgr = build_video_reference_frame(
+        src_first, aspect_ratio=aspect_ratio, reference_canvas_bgra=orig_1024, ground_anchor=ground_anchor,
+    )
     ok1, enc1 = cv2.imencode(".png", ref_first_bgr)
     if not ok1:
         raise InvalidInputError("ComfyUI I2V 始点フレーム画像の PNG エンコードに失敗しました。")
@@ -746,7 +769,9 @@ def generate_motion_video_comfyui_i2v(
 
     has_last = last_frame_bgra is not None
     if last_frame_bgra is not None:
-        ref_last_bgr = build_video_reference_frame(last_frame_bgra, aspect_ratio=aspect_ratio)
+        ref_last_bgr = build_video_reference_frame(
+            last_frame_bgra, aspect_ratio=aspect_ratio, reference_canvas_bgra=orig_1024, ground_anchor=ground_anchor,
+        )
         ok2, enc2 = cv2.imencode(".png", ref_last_bgr)
         if not ok2:
             raise InvalidInputError("ComfyUI FL2V 終点フレーム画像の PNG エンコードに失敗しました。")

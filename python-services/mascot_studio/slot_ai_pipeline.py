@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import math
 import os
 import shutil
 import sys
@@ -40,6 +41,7 @@ from .slot_atlas_rig import (
     _rgba_to_white_bgr,
     align_and_build_action_base,
     compose_emotion_eye_patch,
+    resolve_idle_ground_y,
     synthesize_mouth_close,
     synthesize_mouth_open2,
 )
@@ -350,10 +352,22 @@ def _promote_staged_rig(staging_dir: Path, rig_dir: Path, *, clean_stale_parts: 
         for part_file in staged_parts_dir.glob("*.png"):
             _replace_file_with_retry(part_file, target_parts_dir / part_file.name)
 
-    for rel_name in ("character_sheet.png", "slot_rig.json"):
+    for rel_name in ("character_sheet.png",):
         src_file = staging_dir / rel_name
         if src_file.is_file():
             _replace_file_with_retry(src_file, rig_dir / rel_name)
+
+    staged_action_sheets = sorted(staging_dir.glob("actions_sheet_*.png"))
+    staged_action_sheet_names = {p.name for p in staged_action_sheets}
+    for sheet_file in staged_action_sheets:
+        _replace_file_with_retry(sheet_file, rig_dir / sheet_file.name)
+    for old_sheet in rig_dir.glob("actions_sheet_*.png"):
+        if old_sheet.name not in staged_action_sheet_names:
+            old_sheet.unlink(missing_ok=True)
+
+    manifest_src = staging_dir / "slot_rig.json"
+    if manifest_src.is_file():
+        _replace_file_with_retry(manifest_src, rig_dir / "slot_rig.json")
 
 
 def _fit_standing_to_canvas(base_image_path: Path) -> np.ndarray:
@@ -867,7 +881,12 @@ def generate_slot_noface_base(
         save_png_atomic(staging_dir / "base_noface.png", noface_1024)
         for rname, (arr, _box) in raw_regions.items():
             save_png_atomic(_parts_cache_path(staging_dir, rname), arr)
-        updated = repack_slot_rig(staging_dir, manifest, raw_regions)
+        updated = repack_slot_rig(
+            staging_dir,
+            manifest,
+            raw_regions,
+            sequence_source_dir=None if need_clean_reset else rig_dir,
+        )
         _promote_staged_rig(staging_dir, rig_dir, clean_stale_parts=need_clean_reset)
         if need_clean_reset and target_cache.is_dir():
             _replace_file_with_retry(target_cache, staging_dir / "old-ai-raw")
@@ -1200,7 +1219,7 @@ def reextract_slot_emotions(
     try:
         if regenerated_base is not None:
             save_png_atomic(staging_dir / "base_noface.png", regenerated_base)
-        updated = repack_slot_rig(staging_dir, manifest, raw_regions)
+        updated = repack_slot_rig(staging_dir, manifest, raw_regions, sequence_source_dir=rig_dir)
         _promote_staged_rig(staging_dir, rig_dir, clean_stale_parts=False)
     finally:
         shutil.rmtree(staging_dir, ignore_errors=True)
@@ -1212,22 +1231,31 @@ def reextract_slot_emotions(
     }
 
 
+def _finite_float(value: Any, default: float = 0.0) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return number if math.isfinite(number) else default
+
+
 def _merge_action_face_transform(
     existing_act: dict[str, Any],
     act_metrics: dict[str, Any],
 ) -> dict[str, Any] | None:
-    """ランドマークで検出した頭の傾き角を未編集の faceTransform.rotation へ反映・更新し、手動上書き値は保持する。"""
+    """頭の傾きと床シフトを顔パーツへ反映し、手動で調整した値を保持する。"""
     existing_ft = existing_act.get("faceTransform")
-    merged = dict(existing_ft) if isinstance(existing_ft, dict) else None
+    merged = dict(existing_ft) if isinstance(existing_ft, dict) else {}
     prev_metrics = existing_act.get("alignMetrics")
-    raw_prev_rot = prev_metrics.get("faceRotationDeg") if isinstance(prev_metrics, dict) else None
+    prev_metrics = prev_metrics if isinstance(prev_metrics, dict) else {}
+    raw_prev_rot = prev_metrics.get("faceRotationDeg")
     try:
         prev_auto_rot = float(raw_prev_rot) if raw_prev_rot is not None else None
     except (TypeError, ValueError):
         prev_auto_rot = None
 
     has_manual_rotation = False
-    if merged is not None and "rotation" in merged:
+    if "rotation" in merged:
         try:
             cur_rot = float(merged["rotation"])
         except (TypeError, ValueError):
@@ -1235,19 +1263,36 @@ def _merge_action_face_transform(
         if cur_rot is not None and (prev_auto_rot is None or abs(cur_rot - prev_auto_rot) >= 0.05):
             has_manual_rotation = True
 
-    if has_manual_rotation:
-        return merged
-
-    if act_metrics.get("alignMethod") == "anime_face_landmarks":
-        rot = float(act_metrics.get("faceRotationDeg", 0.0) or 0.0)
+    if not has_manual_rotation:
+        rot = 0.0
+        if act_metrics.get("alignMethod") == "anime_face_landmarks":
+            rot = float(act_metrics.get("faceRotationDeg", 0.0) or 0.0)
         if abs(rot) >= 0.3:
-            out = dict(merged) if merged is not None else {}
-            out["rotation"] = round(rot, 2)
-            return out
+            merged["rotation"] = round(rot, 2)
+        else:
+            merged.pop("rotation", None)
 
-    if merged is not None and "rotation" in merged:
-        merged.pop("rotation", None)
+    prev_shift = _finite_float(prev_metrics.get("groundShiftY"))
+    new_shift = _finite_float(act_metrics.get("groundShiftY"))
+    if act_metrics.get("faceLocked") is not False and (new_shift != 0 or prev_shift != 0):
+        manual_delta_y = _finite_float(merged.get("y"), prev_shift) - prev_shift
+        next_y = round(new_shift + manual_delta_y, 2)
+        if abs(next_y) >= 0.05:
+            merged["y"] = int(next_y) if next_y.is_integer() else next_y
+        else:
+            merged.pop("y", None)
     return merged or None
+
+
+def _action_ground_settings(
+    manifest: dict[str, Any], action_id: str, action: dict[str, Any], orig_bgra: np.ndarray,
+) -> tuple[int | None, str, int]:
+    target_y = None
+    if action_id != "idle" and action.get("kind") != "sequence":
+        target_y = resolve_idle_ground_y(manifest, orig_bgra)
+    mode = "head" if action.get("groundAlign") == "head" else "ground"
+    offset = round(_finite_float(action.get("groundOffsetY")))
+    return target_y, mode, offset
 
 
 def generate_slot_action(
@@ -1332,6 +1377,9 @@ def generate_slot_action(
     cv2.rectangle(face_mask, (fx, fy), (fx + fw, fy + fh), 255, -1)
     neck_y = int(manifest.get("neckSplitY", fy + fh))
 
+    ground_target_y, ground_align, ground_offset_y = _action_ground_settings(
+        manifest, clean_act, existing_act, orig_1024,
+    )
     aligned_1024, act_metrics = align_and_build_action_base(
         raw_path,
         orig_1024,
@@ -1340,6 +1388,9 @@ def generate_slot_action(
         neck_split_y=neck_y,
         remove_background=remove_background,
         detect_face_landmarks=detect_face_landmarks,
+        ground_target_y=ground_target_y,
+        ground_align=ground_align,
+        ground_offset_y=ground_offset_y,
     )
     act_patch, act_box = _trim_bgra(aligned_1024, pad=2)
     reg_name = "base" if clean_act == "idle" else f"actions/{clean_act}/base"
@@ -1356,8 +1407,13 @@ def generate_slot_action(
             "motion",
             {"swayAmp": 1.15 if clean_act != "idle" else 0.65, "hopAmp": 4.0 if clean_act != "idle" else 0.0, "freq": 1.35, "breathAmp": 1.0},
         ),
+        "groundAlign": ground_align,
         "alignMetrics": act_metrics,
     }
+    if ground_offset_y:
+        action_entry["groundOffsetY"] = ground_offset_y
+    else:
+        action_entry.pop("groundOffsetY", None)
     if effective_custom_prompt:
         existing_prompts["pose"] = effective_custom_prompt
     if existing_prompts:
@@ -1443,6 +1499,10 @@ def reextract_slot_actions(
     for idx, clean_act in enumerate(existing_targets, start=1):
         raw_path = actions_dir / f"{clean_act}_raw.png"
         _emit_progress(f"保存済み画像からアクション '{clean_act}' ({idx}/{total_targets}) を再整列・登録しています…")
+        existing_act = actions_map.get(clean_act, {}) if isinstance(actions_map.get(clean_act), dict) else {}
+        ground_target_y, ground_align, ground_offset_y = _action_ground_settings(
+            manifest, clean_act, existing_act, orig_1024,
+        )
         aligned_1024, act_metrics = align_and_build_action_base(
             raw_path,
             orig_1024,
@@ -1451,12 +1511,14 @@ def reextract_slot_actions(
             neck_split_y=neck_y,
             remove_background=remove_background,
             detect_face_landmarks=detect_face_landmarks,
+            ground_target_y=ground_target_y,
+            ground_align=ground_align,
+            ground_offset_y=ground_offset_y,
         )
         act_patch, act_box = _trim_bgra(aligned_1024, pad=2)
         reg_name = "base" if clean_act == "idle" else f"actions/{clean_act}/base"
         updates[reg_name] = (act_patch, act_box)
 
-        existing_act = actions_map.get(clean_act, {}) if isinstance(actions_map.get(clean_act), dict) else {}
         default_label = ACTION_PROMPTS.get(clean_act, (clean_act, ""))[0]
         merged_ft = _merge_action_face_transform(existing_act, act_metrics)
         action_entry = {
@@ -1468,8 +1530,13 @@ def reextract_slot_actions(
                 "motion",
                 {"swayAmp": 1.15 if clean_act != "idle" else 0.65, "hopAmp": 4.0 if clean_act != "idle" else 0.0, "freq": 1.35, "breathAmp": 1.0},
             ),
+            "groundAlign": ground_align,
             "alignMetrics": act_metrics,
         }
+        if ground_offset_y:
+            action_entry["groundOffsetY"] = ground_offset_y
+        else:
+            action_entry.pop("groundOffsetY", None)
         if merged_ft is not None:
             action_entry["faceTransform"] = merged_ft
         else:
@@ -1481,7 +1548,7 @@ def reextract_slot_actions(
     _emit_progress("再登録したアクションをパーツシートへまとめています…")
     staging_dir = Path(tempfile.mkdtemp(prefix=".slot-rig-stage-", dir=rig_dir.parent))
     try:
-        updated = repack_slot_rig(staging_dir, manifest, raw_regions)
+        updated = repack_slot_rig(staging_dir, manifest, raw_regions, sequence_source_dir=rig_dir)
         _promote_staged_rig(staging_dir, rig_dir, clean_stale_parts=False)
     finally:
         shutil.rmtree(staging_dir, ignore_errors=True)

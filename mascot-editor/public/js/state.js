@@ -8,6 +8,60 @@ export const DEFAULT_EMOTION_SLOTS = [
     { key: 'mouth_open', label: '口 (大)' },
 ];
 
+export function computeIdleGroundAnchor(manifest) {
+    const regions = manifest?.regions;
+    const idleRegion = manifest?.actions?.idle?.baseRegion;
+    const pos = regions?.base?.canvasPos ?? regions?.[idleRegion]?.canvasPos;
+    if (!pos || ![pos.x, pos.y, pos.w, pos.h].every(Number.isFinite)) return null;
+    return { x: Math.round(pos.x + pos.w / 2), y: Math.round(pos.y + pos.h) };
+}
+
+export function applyGroundAlignToAction(manifest, actionId) {
+    const act = manifest?.actions?.[actionId];
+    const box = manifest?.regions?.[act?.baseRegion]?.canvasPos;
+    if (actionId === 'idle' || !act || act.kind === 'sequence' || act.baseRegion === 'base' || !box) {
+        return { changed: false, shiftDeltaY: 0 };
+    }
+
+    const canvasH = Number(manifest.canvas?.height) || 1280;
+    const anchorY = Number(manifest.groundAnchor?.y);
+    const groundY = Number.isFinite(anchorY)
+        ? Math.round(anchorY)
+        : (computeIdleGroundAnchor(manifest)?.y ?? (canvasH - 23));
+    const alignMode = act.groundAlign === 'head' ? 'head' : 'ground';
+    const offset = Number(act.groundOffsetY);
+    const offsetY = Number.isFinite(offset) ? Math.round(offset) : 0;
+    const savedShift = Number(act.alignMetrics?.groundShiftY);
+    const prevShiftY = Number.isFinite(savedShift) ? savedShift : 0;
+    const prevAlign = act.alignMetrics?.groundAlign;
+    const targetY = groundY + offsetY;
+    const desiredY = alignMode === 'head' ? box.y - prevShiftY : targetY - box.h;
+    const newY = Math.max(0, Math.min(Math.max(0, canvasH - box.h), Math.round(desiredY)));
+    const deltaY = newY - box.y;
+
+    box.y = newY;
+    act.alignMetrics = {
+        ...act.alignMetrics,
+        groundAlign: alignMode,
+        groundShiftY: Math.round(prevShiftY + deltaY),
+        ...(alignMode === 'ground' ? { groundTargetY: targetY } : {}),
+    };
+    if (act.alignMetrics.faceLocked !== false && deltaY !== 0) {
+        const face = { ...act.faceTransform };
+        const y = Number(face.y);
+        face.y = Math.round(((Number.isFinite(y) ? y : 0) + deltaY) * 100) / 100;
+        if (Math.abs(face.y) < 0.05) delete face.y;
+        if (Object.keys(face).length) act.faceTransform = face;
+        else delete act.faceTransform;
+    }
+    return { changed: deltaY !== 0 || prevAlign !== alignMode, shiftDeltaY: deltaY };
+}
+
+export function applyGroundAlignToAllActions(manifest) {
+    return Object.keys(manifest?.actions || {})
+        .filter((actionId) => applyGroundAlignToAction(manifest, actionId).changed);
+}
+
 const REQUIRED_EMOTION_PARTS = ['eye_open', 'mouth_open', 'mouth_open2'];
 
 export function isEmotionMissingParts(manifest, emotionId) {

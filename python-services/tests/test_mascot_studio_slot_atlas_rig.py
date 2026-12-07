@@ -250,6 +250,61 @@ def test_landmark_face_lock_weights_顎輪郭を避けつつ口領域を完全�
     assert np.all(weights[342:, 500] == 0.0)
 
 
+def test_resolve_idle_ground_y_groundAnchorとbase領域と透過画像から優先順に床位置を算出する() -> None:
+    from mascot_studio.slot_atlas_rig import resolve_idle_ground_y
+
+    orig = np.zeros((240, 200, 4), dtype=np.uint8)
+    orig[20:200, 60:140, 3] = 255
+    manifest = {
+        "canvas": {"height": 240},
+        "groundAnchor": {"y": 225.6},
+        "regions": {"base": {"canvasPos": {"y": 20, "h": 191}}},
+    }
+    assert resolve_idle_ground_y(manifest, orig) == 226
+    manifest["groundAnchor"]["y"] = float("nan")
+    assert resolve_idle_ground_y(manifest, orig) == 211
+    del manifest["regions"]
+    assert resolve_idle_ground_y(manifest, orig) == 202
+    assert resolve_idle_ground_y(manifest, np.zeros_like(orig)) == 217
+    assert resolve_idle_ground_y(manifest) == 217
+
+
+def test_align_and_build_action_base_座りポーズが待機ポーズの床位置へ接地シフトされること(
+    tmp_path: Path,
+) -> None:
+    from mascot_studio.body_rig import _trim_bgra
+    from mascot_studio.image_io import save_png_atomic
+    from mascot_studio.slot_atlas_rig import resolve_idle_ground_y
+
+    orig = np.zeros((240, 200, 4), dtype=np.uint8)
+    orig[20:220, 60:140] = (200, 210, 220, 255)
+    raw = np.zeros_like(orig)
+    raw[20:140, 70:130] = (180, 190, 200, 255)
+    raw_path = tmp_path / "sitting_raw.png"
+    save_png_atomic(raw_path, raw)
+
+    target = resolve_idle_ground_y({"canvas": {"height": 240}}, orig)
+    head, head_metrics = align_and_build_action_base(raw_path, orig, orig, neck_split_y=90)
+    shifted, metrics = align_and_build_action_base(
+        raw_path, orig, orig, neck_split_y=90, ground_target_y=target, ground_offset_y=-5,
+    )
+    _, box = _trim_bgra(shifted, pad=2)
+    assert box["y"] + box["h"] == target - 5
+    assert metrics["groundShiftY"] == 75
+    assert metrics["groundTargetY"] == target - 5
+    assert head_metrics["groundShiftY"] == 0
+    assert "groundTargetY" not in head_metrics
+    np.testing.assert_array_equal(shifted[75:], head[:-75])
+    for key in ("transformRawToCanvas", "transformBodyToCanvas"):
+        assert metrics[key][1][2] == head_metrics[key][1][2] + 75
+
+    head_again, metrics = align_and_build_action_base(
+        raw_path, orig, orig, neck_split_y=90, ground_target_y=target, ground_align="head",
+    )
+    np.testing.assert_array_equal(head_again, head)
+    assert metrics["groundShiftY"] == 0
+
+
 def test_align_and_build_action_base_SIFTとECC失敗時にcanvas_fallbackへフォールバックする(tmp_path: Path) -> None:
     import cv2
 

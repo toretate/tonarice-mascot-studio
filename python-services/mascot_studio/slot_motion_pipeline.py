@@ -404,6 +404,7 @@ def generate_slot_motion_action(
                 duration_sec=video_duration,
                 first_frame_bgra=first_bgra,
                 last_frame_bgra=last_bgra,
+                ground_anchor=ground_anchor,
                 start_label=start_lbl,
                 end_label=end_lbl,
                 workflow_path=comfy_workflow,

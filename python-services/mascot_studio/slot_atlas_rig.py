@@ -480,6 +480,26 @@ def _landmark_face_lock_weights(
     return weights.astype(np.float32)
 
 
+def resolve_idle_ground_y(manifest: dict[str, Any], orig_rgba: np.ndarray | None = None) -> int:
+    """待機ポーズの接地位置をアンカー、ベース領域、元画像の順に求める。"""
+    canvas_h = int((manifest.get("canvas") or {}).get("height") or 1280)
+    anchor_y = (manifest.get("groundAnchor") or {}).get("y")
+    if isinstance(anchor_y, (int, float)) and not isinstance(anchor_y, bool) and 1 <= anchor_y <= canvas_h:
+        return int(round(anchor_y))
+
+    pos = ((manifest.get("regions") or {}).get("base") or {}).get("canvasPos") or {}
+    y, h = pos.get("y"), pos.get("h")
+    if all(isinstance(value, (int, float)) and not isinstance(value, bool) for value in (y, h)):
+        bottom = y + h
+        if math.isfinite(bottom) and h > 0:
+            return max(1, min(canvas_h, int(round(bottom))))
+
+    if orig_rgba is not None and np.any(orig_rgba[:, :, 3] > 6):
+        _, box = _trim_bgra(orig_rgba, pad=2)
+        return box["y"] + box["h"]
+    return canvas_h - 23
+
+
 def align_and_build_action_base(
     raw_action_path: Path,
     orig_rgba_1024: np.ndarray,
@@ -489,6 +509,9 @@ def align_and_build_action_base(
     neck_split_y: int = 688,
     remove_background: Callable[[np.ndarray], np.ndarray] | None = None,
     detect_face_landmarks: Callable[[np.ndarray], AnimeFaceLandmarks | None] | None = None,
+    ground_target_y: int | None = None,
+    ground_align: str = "ground",
+    ground_offset_y: int = 0,
 ) -> tuple[np.ndarray, dict[str, Any]]:
     """随時生成されたアクション全身画像を頭部基準で整列し、顔領域を元 noface ベースでロックする。"""
     raw = cv2.imdecode(np.frombuffer(raw_action_path.read_bytes(), dtype=np.uint8), cv2.IMREAD_UNCHANGED)
@@ -760,7 +783,34 @@ def align_and_build_action_base(
             255,
         ).astype(np.uint8)
 
+    # 顔ロック済みの全身を整数ピクセルで移動し、輪郭の補間を避ける。
+    effective_ground_align = "head" if ground_align == "head" else "ground"
+    ground_shift_y = 0
+    effective_target_y: int | None = None
+    if effective_ground_align == "ground" and ground_target_y is not None:
+        effective_target_y = int(ground_target_y) + int(ground_offset_y)
+        ys = np.where(out_bgra[:, :, 3] > 20)[0]
+        if ys.size:
+            _, cur_box = _trim_bgra(out_bgra, pad=2)
+            desired_shift = effective_target_y - (cur_box["y"] + cur_box["h"])
+            min_shift = -int(ys.min())
+            max_shift = ch - (int(ys.max()) + 1)
+            ground_shift_y = max(min_shift, min(max_shift, desired_shift))
+        if ground_shift_y:
+            shifted = np.zeros_like(out_bgra)
+            if ground_shift_y > 0:
+                shifted[ground_shift_y:, :] = out_bgra[: ch - ground_shift_y, :]
+            else:
+                shifted[: ch + ground_shift_y, :] = out_bgra[-ground_shift_y:, :]
+            out_bgra = shifted
+            m_total = m_total.copy()
+            body_transform = body_transform.copy()
+            m_total[1, 2] += ground_shift_y
+            body_transform[1, 2] += ground_shift_y
+
     metrics: dict[str, Any] = {
+        "groundAlign": effective_ground_align,
+        "groundShiftY": ground_shift_y,
         "ecc": round(ecc_val, 4),
         "inliers": inlier_count,
         "transformRawToCanvas": m_total.tolist(),
@@ -770,6 +820,8 @@ def align_and_build_action_base(
         "faceRotationDeg": round(face_rotation_deg, 2),
         "faceLocked": face_locked,
     }
+    if effective_target_y is not None:
+        metrics["groundTargetY"] = effective_target_y
     if raw_lm is not None:
         metrics["landmarkScore"] = round(float(raw_lm.bbox[4]), 4)
     return out_bgra, metrics

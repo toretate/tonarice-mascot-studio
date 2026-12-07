@@ -16,6 +16,9 @@ import {
     runMotionActionGenerationBatch,
 } from '../public/js/generation-batch.js';
 import {
+    applyGroundAlignToAction,
+    applyGroundAlignToAllActions,
+    computeIdleGroundAnchor,
     createEditorState,
     getActionSavedIdea,
     getActionSavedPrompt,
@@ -27,6 +30,42 @@ import {
 import { EMOTION_PRESETS } from '../public/js/emotion-presets.js';
 import { StageRenderer } from '../public/js/stage-renderer.js';
 import { createStandaloneServer } from '../server/app.mjs';
+
+test('groundAlign_待機ポーズから床位置を算出し静止アクションへ適用と頭部基準復帰ができる', () => {
+    const sit = { baseRegion: 'sit', faceTransform: { x: 3, y: 4.25 }, groundOffsetY: -10 };
+    const fallback = { baseRegion: 'fallback', alignMetrics: { faceLocked: false } };
+    const manifest = {
+        canvas: { height: 240 },
+        regions: {
+            base: { canvasPos: { x: 10, y: 20, w: 100, h: 200 } },
+            sit: { canvasPos: { x: 20, y: 40, w: 80, h: 100 } },
+            fallback: { canvasPos: { x: 20, y: 0, w: 80, h: 100 } },
+            jump: { canvasPos: { x: 0, y: 15, w: 30, h: 40 } },
+        },
+        actions: {
+            idle: { baseRegion: 'base' },
+            sit,
+            fallback,
+            jump: { kind: 'sequence', baseRegion: 'jump' },
+            shared: { baseRegion: 'base' },
+        },
+    };
+    manifest.groundAnchor = computeIdleGroundAnchor(manifest);
+    assert.deepEqual(manifest.groundAnchor, { x: 60, y: 220 });
+    assert.deepEqual(applyGroundAlignToAllActions(manifest), ['sit', 'fallback']);
+    assert.equal(manifest.regions.sit.canvasPos.y, 110);
+    assert.deepEqual(sit.alignMetrics, { groundAlign: 'ground', groundShiftY: 70, groundTargetY: 210 });
+    assert.deepEqual(sit.faceTransform, { x: 3, y: 74.25 });
+    assert.equal(fallback.faceTransform, undefined);
+    assert.equal(manifest.regions.jump.canvasPos.y, 15);
+    assert.deepEqual(applyGroundAlignToAllActions(manifest), []);
+
+    sit.groundAlign = 'head';
+    assert.deepEqual(applyGroundAlignToAction(manifest, 'sit'), { changed: true, shiftDeltaY: -70 });
+    assert.equal(manifest.regions.sit.canvasPos.y, 40);
+    assert.deepEqual(sit.faceTransform, { x: 3, y: 4.25 });
+    assert.deepEqual(applyGroundAlignToAction(manifest, 'sit'), { changed: false, shiftDeltaY: 0 });
+});
 
 test('renderEmotionPreview 赤面を目と口の背面に描画し旧リグも表示する', (t) => {
     const canvas = { getContext: () => ({}), addEventListener: () => {} };

@@ -3,6 +3,9 @@ import { getExportSlotRigZipUrl, getExportVideoKitUrl } from './api.js';
 import { EMOTION_PRESETS } from './emotion-presets.js';
 import {
     DEFAULT_EMOTION_SLOTS,
+    applyGroundAlignToAction,
+    applyGroundAlignToAllActions,
+    computeIdleGroundAnchor,
     getActionMotionConfig,
     getActionSavedPrompt,
     getLipSyncFrames,
@@ -264,8 +267,98 @@ function renderStep1(leftPane, rightPane, stateManager, actions, stageRenderer) 
                     })),
             ),
         );
+        guideSection.append(
+            el('button', {
+                id: 'recalc-ground-anchor-btn',
+                type: 'button',
+                className: 'btn-quiet',
+                onClick: () => {
+                    const anchor = computeIdleGroundAnchor(m);
+                    if (!anchor) {
+                        actions.announce('待機ポーズのベース領域が見つかりません。');
+                        return;
+                    }
+                    setAnchor({ groundAnchor: anchor });
+                    actions.announce(`待機ポーズから床位置 Y=${anchor.y} を算出しました。`);
+                },
+            }, '待機ポーズから床位置を算出'),
+            el('button', {
+                id: 'apply-ground-all-actions-btn',
+                type: 'button',
+                className: 'btn-quiet',
+                onClick: () => {
+                    const updatedActionIds = applyGroundAlignToAllActions(m);
+                    if (updatedActionIds.length) {
+                        state.dirty = true;
+                        stateManager.notify('ground-align-all');
+                    }
+                    actions.announce(`${updatedActionIds.length} 件の静止アクションに床位置を適用しました。`);
+                },
+            }, '全静止アクションへ床位置を適用'),
+        );
         rightPane.append(guideSection);
     }
+}
+
+function renderActionGroundSettings(stateManager, manifest, actionId, action) {
+    const { state } = stateManager;
+    const apply = () => {
+        applyGroundAlignToAction(manifest, actionId);
+        state.autoCycle = false;
+        state.stageView = 'single';
+        state.dirty = true;
+        stateManager.notify('ground-align-action');
+    };
+    const alignMode = action.groundAlign === 'head' ? 'head' : 'ground';
+    const select = el('select', {
+        id: 'action-ground-align-select',
+        disabled: state.busy,
+        onChange: (e) => {
+            action.groundAlign = e.currentTarget.value;
+            apply();
+        },
+    },
+        el('option', { value: 'ground' }, '待機ポーズの床位置に接地（既定）'),
+        el('option', { value: 'head' }, '頭部基準のまま（浮遊・ジャンプ用）'),
+    );
+    select.value = alignMode;
+
+    return el('div', { className: 'pane-section' },
+        el('div', { className: 'divider' }),
+        el('h3', { className: 'pane-heading' }, '床接地位置'),
+        el('label', { className: 'field-label' }, '整列基準', select),
+        el('label', { className: 'field-label' }, '床オフセット Y (px)',
+            el('input', {
+                id: 'action-ground-offset-y-input',
+                type: 'number',
+                min: -400,
+                max: 400,
+                step: 1,
+                value: action.groundOffsetY ?? 0,
+                disabled: state.busy || alignMode === 'head',
+                onChange: (e) => {
+                    const input = e.currentTarget;
+                    const value = input.valueAsNumber;
+                    if (!Number.isFinite(value) || !input.validity.valid) {
+                        input.value = action.groundOffsetY ?? 0;
+                        return;
+                    }
+                    if (value === 0) delete action.groundOffsetY;
+                    else action.groundOffsetY = value;
+                    apply();
+                },
+            })),
+        el('button', {
+            id: 'apply-ground-single-action-btn',
+            type: 'button',
+            className: 'btn-quiet',
+            disabled: state.busy,
+            onClick: () => {
+                action.groundAlign = 'ground';
+                apply();
+            },
+        }, '待機ポーズの床位置に合わせる'),
+    );
 }
 
 function renderStep2(leftPane, rightPane, stateManager, actions) {
@@ -1007,6 +1100,10 @@ function renderStep3(leftPane, rightPane, stateManager, actions) {
             })),
     );
 
+    const groundSettings = actionId !== 'idle' && curAct.kind !== 'sequence' && Object.hasOwn(acts, actionId)
+        ? renderActionGroundSettings(stateManager, m, actionId, curAct)
+        : null;
+
     const settingsPanel = el('div', {
         id: 'action-panel-settings',
         className: 'inspector-tabpanel',
@@ -1019,6 +1116,7 @@ function renderStep3(leftPane, rightPane, stateManager, actions) {
             el('label', { className: 'field-label' }, '口パクフレーム構成', lipModeSelect),
         ),
         sequenceSettingsSection,
+        groundSettings,
         curAct.kind === 'sequence'
             ? null
             : el('div', { className: 'pane-section' },
