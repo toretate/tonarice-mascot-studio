@@ -24,6 +24,7 @@ from .constants import (
     DEFAULT_COMFYUI_QWEN21_VAE,
     DEFAULT_COMFYUI_SEETHROUGH_TIMEOUT_SEC,
     DEFAULT_COMFYUI_TIMEOUT_SEC,
+    DEFAULT_COMFYUI_VIDEO_TIMEOUT_SEC,
     DEFAULT_SEETHROUGH_DEPTH_MODEL,
     DEFAULT_SEETHROUGH_LAYERDIFF_MODEL,
 )
@@ -394,6 +395,354 @@ def load_and_patch_comfy_workflow(
     ]
     output_node_ids = save_nodes + preview_nodes
     return graph, output_node_ids
+
+
+_COMFY_RESOLUTION_ASPECT_MAP: dict[str, str] = {
+    "9:16": "9:16 (Portrait Widescreen)",
+    "16:9": "16:9 (Widescreen)",
+    "1:1": "1:1 (Square)",
+    "3:4": "3:4 (Portrait Standard)",
+    "4:3": "4:3 (Standard)",
+    "2:3": "2:3 (Portrait Photo)",
+    "3:2": "3:2 (Photo)",
+    "21:9": "21:9 (Ultrawide)",
+}
+
+_COMFY_VIDEO_EXTENSIONS = (".mp4", ".webm", ".mkv", ".mov", ".avi", ".m4v")
+
+
+def _is_node_referenced(graph: dict[str, Any], target_node_id: str) -> bool:
+    """グラフ内の他ノード入力から指定ノード ID が参照されているかを判定する。"""
+    for nid, node in graph.items():
+        if str(nid) == target_node_id or not isinstance(node, dict):
+            continue
+        inputs = node.get("inputs")
+        if not isinstance(inputs, dict):
+            continue
+        for val in inputs.values():
+            if isinstance(val, list) and len(val) >= 1 and str(val[0]) == target_node_id:
+                return True
+    return False
+
+
+def _patch_string_node_or_input(
+    graph: dict[str, Any],
+    node: dict[str, Any],
+    input_key: str,
+    text: str,
+) -> bool:
+    """指定入力が直接文字列なら上書きし、ノード参照なら接続先 Primitive 文字列ノードを上書きする。"""
+    inputs = node.get("inputs")
+    if not isinstance(inputs, dict) or input_key not in inputs:
+        return False
+    val = inputs[input_key]
+    if isinstance(val, list) and len(val) >= 1:
+        ref_node = graph.get(str(val[0]))
+        if isinstance(ref_node, dict) and isinstance(ref_node.get("inputs"), dict):
+            ref_inputs = ref_node["inputs"]
+            for candidate_key in ("value", "prompt", "text"):
+                if candidate_key in ref_inputs:
+                    ref_inputs[candidate_key] = text
+                    return True
+    inputs[input_key] = text
+    return True
+
+
+def _patch_duration_node(
+    graph: dict[str, Any],
+    video_node: dict[str, Any] | None,
+    duration_sec: float,
+) -> bool:
+    """MiniMax H3 ワークフローの秒数ノード（Float (Duration) 等）を上書きする。"""
+    # 1. video_node.inputs.length -> ComfyMathExpression.values.a -> PrimitiveFloat.value のリンクを辿る
+    if isinstance(video_node, dict) and isinstance(video_node.get("inputs"), dict):
+        length_val = video_node["inputs"].get("length")
+        visited: set[str] = set()
+        queue: list[str] = []
+        if isinstance(length_val, list) and len(length_val) >= 1:
+            queue.append(str(length_val[0]))
+        while queue:
+            cur_id = queue.pop(0)
+            if cur_id in visited:
+                continue
+            visited.add(cur_id)
+            cur_node = graph.get(cur_id)
+            if not isinstance(cur_node, dict) or not isinstance(cur_node.get("inputs"), dict):
+                continue
+            ctype = str(cur_node.get("class_type", ""))
+            cur_inputs = cur_node["inputs"]
+            if ctype in ("PrimitiveFloat", "PrimitiveInt") and "value" in cur_inputs:
+                cur_inputs["value"] = float(duration_sec) if ctype == "PrimitiveFloat" else int(round(duration_sec))
+                return True
+            for v in cur_inputs.values():
+                if isinstance(v, list) and len(v) >= 1:
+                    queue.append(str(v[0]))
+
+    # 2. フォールバック: タイトルに duration を含む PrimitiveFloat / PrimitiveInt ノード
+    for node in graph.values():
+        if not isinstance(node, dict) or not isinstance(node.get("inputs"), dict):
+            continue
+        ctype = str(node.get("class_type", ""))
+        title = str(node.get("_meta", {}).get("title", "")).lower()
+        if ctype in ("PrimitiveFloat", "PrimitiveInt") and "duration" in title and "value" in node["inputs"]:
+            node["inputs"]["value"] = float(duration_sec) if ctype == "PrimitiveFloat" else int(round(duration_sec))
+            return True
+    return False
+
+
+def load_and_patch_comfy_video_workflow(
+    workflow_path: str | Path,
+    uploaded_images: list[str],
+    prompt_text: str | None = None,
+    *,
+    seed: int | None = None,
+    aspect_ratio: str | None = None,
+    megapixels: float | None = None,
+    duration_sec: float | None = None,
+    image_node_id: str | None = None,
+    prompt_node_id: str | None = None,
+    seed_node_id: str | None = None,
+) -> tuple[dict[str, Any], list[str]]:
+    """ComfyUI 動画生成 API ワークフロー（MiniMax H3 R2V 等）を読み込み、参照画像・プロンプト・解像度・秒数・シードを差し替える。"""
+    if not uploaded_images:
+        raise InvalidInputError("ComfyUI 動画ワークフローへ渡す参照画像が指定されていません。")
+
+    path = Path(workflow_path)
+    if not path.is_file():
+        raise InvalidInputError(f"ComfyUI ワークフロー JSON が見つかりません: {path}")
+
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise InvalidInputError(f"ComfyUI ワークフロー JSON の読み込みに失敗しました: {path}") from exc
+
+    if not isinstance(raw, dict):
+        raise InvalidInputError("ComfyUI ワークフロー JSON のルートはオブジェクトである必要があります。")
+
+    if isinstance(raw.get("nodes"), list):
+        raise InvalidInputError(
+            "UI 形式のワークフロー JSON は直接実行できません。"
+            "ComfyUI の API 形式（Save (API Format)）で出力した JSON を指定してください。"
+        )
+
+    graph = copy.deepcopy(raw)
+
+    # MiniMaxH3ReferenceToVideo / MiniMaxH3ImageToVideo ノードを探索
+    r2v_node: dict[str, Any] | None = None
+    i2v_node: dict[str, Any] | None = None
+    for node in graph.values():
+        if not isinstance(node, dict):
+            continue
+        ctype = node.get("class_type")
+        if ctype == "MiniMaxH3ReferenceToVideo" and r2v_node is None:
+            r2v_node = node
+        elif ctype == "MiniMaxH3ImageToVideo" and i2v_node is None:
+            i2v_node = node
+    video_cond_node = r2v_node or i2v_node
+
+    def _allocate_node_id(base: int = 9900) -> str:
+        cand = base
+        while str(cand) in graph:
+            cand += 1
+        return str(cand)
+
+    # 1. 参照画像・始点/終点フレームノードの差し替え
+    if image_node_id:
+        img_node = _resolve_node(graph, image_node_id, "画像入力")
+        img_node["inputs"]["image"] = uploaded_images[0]
+    elif i2v_node is not None and isinstance(i2v_node.get("inputs"), dict):
+        i2v_inputs = i2v_node["inputs"]
+        first_ref = i2v_inputs.get("first_frame")
+        first_nid = str(first_ref[0]) if isinstance(first_ref, list) and len(first_ref) >= 1 else None
+        if first_nid and isinstance(graph.get(first_nid), dict) and isinstance(graph[first_nid].get("inputs"), dict):
+            graph[first_nid]["inputs"]["image"] = uploaded_images[0]
+        else:
+            new_first_id = _allocate_node_id(9901)
+            graph[new_first_id] = {
+                "inputs": {"image": uploaded_images[0]},
+                "class_type": "LoadImage",
+                "_meta": {"title": "Load First Frame"},
+            }
+            i2v_inputs["first_frame"] = [new_first_id, 0]
+
+        last_ref = i2v_inputs.get("last_frame")
+        last_nid = str(last_ref[0]) if isinstance(last_ref, list) and len(last_ref) >= 1 else None
+        if len(uploaded_images) >= 2:
+            if last_nid and isinstance(graph.get(last_nid), dict) and isinstance(graph[last_nid].get("inputs"), dict):
+                graph[last_nid]["inputs"]["image"] = uploaded_images[1]
+            else:
+                new_last_id = _allocate_node_id(9902)
+                graph[new_last_id] = {
+                    "inputs": {"image": uploaded_images[1]},
+                    "class_type": "LoadImage",
+                    "_meta": {"title": "Load Last Frame"},
+                }
+                i2v_inputs["last_frame"] = [new_last_id, 0]
+        elif "last_frame" in i2v_inputs:
+            del i2v_inputs["last_frame"]
+    elif r2v_node is not None and isinstance(r2v_node.get("inputs"), dict):
+        r2v_inputs = r2v_node["inputs"]
+        ref_keys = sorted(
+            (k for k in r2v_inputs.keys() if k.startswith("ref_images.ref_image_")),
+            key=lambda k: int(k.rsplit("_", 1)[-1]) if k.rsplit("_", 1)[-1].isdigit() else 999,
+        )
+        if not ref_keys:
+            raise InvalidInputError("MiniMaxH3ReferenceToVideo ノードに ref_images 入力が見つかりません。")
+
+        orphan_candidates: list[str] = []
+        for idx, ref_key in enumerate(ref_keys):
+            ref_val = r2v_inputs.get(ref_key)
+            ref_nid = str(ref_val[0]) if isinstance(ref_val, list) and len(ref_val) >= 1 else None
+            if idx < len(uploaded_images):
+                if ref_nid and isinstance(graph.get(ref_nid), dict) and isinstance(graph[ref_nid].get("inputs"), dict):
+                    graph[ref_nid]["inputs"]["image"] = uploaded_images[idx]
+            else:
+                del r2v_inputs[ref_key]
+                if ref_nid:
+                    orphan_candidates.append(ref_nid)
+
+        for orphan_id in orphan_candidates:
+            orphan_node = graph.get(orphan_id)
+            if (
+                isinstance(orphan_node, dict)
+                and orphan_node.get("class_type") == "LoadImage"
+                and not _is_node_referenced(graph, orphan_id)
+            ):
+                del graph[orphan_id]
+    else:
+        patched_img = False
+        for node in graph.values():
+            if isinstance(node, dict) and node.get("class_type") == "LoadImage" and isinstance(node.get("inputs"), dict):
+                node["inputs"]["image"] = uploaded_images[0]
+                patched_img = True
+                break
+        if not patched_img:
+            raise InvalidInputError("ワークフロー内に LoadImage ノードが見つかりません。")
+
+    # 2. プロンプト差し替え
+    if prompt_text is not None:
+        if prompt_node_id:
+            p_node = _resolve_node(graph, prompt_node_id, "プロンプト")
+            p_inputs = p_node["inputs"]
+            for key in ("value", "prompt", "text"):
+                if key in p_inputs:
+                    p_inputs[key] = prompt_text
+                    break
+            else:
+                raise InvalidInputError(f"指定されたノード {prompt_node_id} に value / prompt / text 入力がありません。")
+        elif video_cond_node is not None and _patch_string_node_or_input(graph, video_cond_node, "prompt", prompt_text):
+            pass
+        else:
+            p_nid, p_key = _find_prompt_target_node(graph, None)
+            _resolve_node(graph, p_nid, "プロンプト")["inputs"][p_key] = prompt_text
+
+    # 3. 解像度・アスペクト比差し替え（ResolutionSelector）
+    if aspect_ratio or megapixels is not None:
+        mapped_ratio = _COMFY_RESOLUTION_ASPECT_MAP.get(aspect_ratio or "", aspect_ratio) if aspect_ratio else None
+        for node in graph.values():
+            if not isinstance(node, dict) or node.get("class_type") != "ResolutionSelector":
+                continue
+            inputs = node.get("inputs")
+            if not isinstance(inputs, dict):
+                continue
+            if mapped_ratio and "aspect_ratio" in inputs:
+                inputs["aspect_ratio"] = mapped_ratio
+            if megapixels is not None and "megapixels" in inputs:
+                inputs["megapixels"] = float(megapixels)
+
+    # 4. 秒数差し替え
+    if duration_sec is not None:
+        _patch_duration_node(graph, video_cond_node, float(duration_sec))
+
+    # 5. シード差し替え
+    resolved_seed = int(seed) if seed is not None else random.randint(0, 2**31 - 1)
+    if seed_node_id:
+        s_node = _resolve_node(graph, seed_node_id, "シード")
+        s_inputs = s_node["inputs"]
+        if "seed" in s_inputs:
+            s_inputs["seed"] = resolved_seed
+        elif "noise_seed" in s_inputs:
+            s_inputs["noise_seed"] = resolved_seed
+        else:
+            raise InvalidInputError(f"指定されたシードノード {seed_node_id} に seed / noise_seed 入力がありません。")
+    else:
+        for node in graph.values():
+            if not isinstance(node, dict) or not isinstance(node.get("inputs"), dict):
+                continue
+            if node.get("class_type") in ("KSampler", "KSamplerAdvanced", "RandomNoise"):
+                inputs = node["inputs"]
+                if "seed" in inputs:
+                    inputs["seed"] = resolved_seed
+                elif "noise_seed" in inputs:
+                    inputs["noise_seed"] = resolved_seed
+
+    # 6. 動画出力ノード候補一覧（SaveVideo / VHS_VideoCombine 優先）と未接続孤立ノードの除去
+    video_output_nodes = [
+        str(nid)
+        for nid, node in graph.items()
+        if isinstance(node, dict) and node.get("class_type") in ("SaveVideo", "VHS_VideoCombine")
+    ]
+    if video_output_nodes:
+        reachable: set[str] = set()
+        queue = list(video_output_nodes)
+        while queue:
+            cur = queue.pop(0)
+            if cur in reachable:
+                continue
+            node = graph.get(cur)
+            if not isinstance(node, dict):
+                continue
+            reachable.add(cur)
+            inputs = node.get("inputs")
+            if isinstance(inputs, dict):
+                for val in inputs.values():
+                    if isinstance(val, list) and len(val) >= 1:
+                        src_id = str(val[0])
+                        if src_id in graph and src_id not in reachable:
+                            queue.append(src_id)
+        for nid in list(graph.keys()):
+            if str(nid) not in reachable:
+                del graph[nid]
+
+    return graph, video_output_nodes
+
+
+def _extract_video_ref_from_history(
+    history_entry: dict[str, Any],
+    preferred_output_ids: list[str],
+) -> dict[str, Any] | None:
+    """履歴エントリの outputs から生成動画メタ情報（{filename, subfolder, type}）を抽出する。"""
+    outputs = history_entry.get("outputs")
+    if not isinstance(outputs, dict) or not outputs:
+        return None
+
+    def _find_in_node_output(node_out: Any, require_video_ext: bool) -> dict[str, Any] | None:
+        if not isinstance(node_out, dict):
+            return None
+        for key in ("videos", "gifs", "images"):
+            items = node_out.get(key)
+            if not isinstance(items, list):
+                continue
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                fname = str(item.get("filename", "")).strip()
+                if not fname:
+                    continue
+                if not require_video_ext or fname.lower().endswith(_COMFY_VIDEO_EXTENSIONS):
+                    return item
+        return None
+
+    for nid in preferred_output_ids:
+        found = _find_in_node_output(outputs.get(nid), require_video_ext=False)
+        if found is not None:
+            return found
+
+    for node_out in outputs.values():
+        found = _find_in_node_output(node_out, require_video_ext=True)
+        if found is not None:
+            return found
+    return None
 
 
 def _extract_image_ref_from_history(
@@ -974,3 +1323,181 @@ class ComfyUiClient:
             "psdRef": psd_ref,
         }
         return psd_bytes, metadata
+
+    def run_video_workflow(
+        self,
+        reference_png_list: list[bytes],
+        prompt_text: str,
+        *,
+        workflow_path: str | Path,
+        seed: int | None = None,
+        aspect_ratio: str | None = None,
+        megapixels: float | None = None,
+        duration_sec: float | None = None,
+        image_node_id: str | None = None,
+        prompt_node_id: str | None = None,
+        seed_node_id: str | None = None,
+        timeout_sec: float | None = None,
+    ) -> tuple[bytes, dict[str, Any]]:
+        """参照画像群を ComfyUI へアップロードし、動画生成ワークフロー（MiniMax H3 R2V 等）を実行して動画バイナリを返す。"""
+        if not reference_png_list:
+            raise InvalidInputError("ComfyUI 動画生成へ渡す参照画像が空です。")
+
+        effective_timeout = (
+            float(timeout_sec)
+            if timeout_sec is not None
+            else max(self.timeout_sec, DEFAULT_COMFYUI_VIDEO_TIMEOUT_SEC)
+        )
+        effective_model = Path(workflow_path).name
+
+        # 1. 参照画像アップロード
+        uploaded_refs: list[str] = []
+        for idx, png_bytes in enumerate(reference_png_list):
+            upload_filename = f"mascot_motion_ref{idx}_{uuid.uuid4().hex[:12]}.png"
+            upload_res = post_multipart_with_logging(
+                provider="comfyui",
+                label="ComfyUI",
+                model=effective_model,
+                url=f"{self.base_url}/upload/image",
+                headers={},
+                fields={"overwrite": "true"},
+                files=[("image", upload_filename, "image/png", png_bytes)],
+                api_key="",
+                timeout_sec=min(effective_timeout, 30.0),
+                multipart_transport=self.multipart_transport,
+            )
+            uploaded_name = str(upload_res.get("name", "")).strip()
+            if not uploaded_name:
+                raise CloudApiError("comfyui", "ComfyUI 画像アップロード応答にファイル名が含まれていません。")
+            subfolder = str(upload_res.get("subfolder", "")).strip()
+            uploaded_refs.append(f"{subfolder}/{uploaded_name}" if subfolder else uploaded_name)
+
+        # 2. ワークフロー差し替え
+        resolved_seed = int(seed) if seed is not None else random.randint(0, 2**31 - 1)
+        graph, preferred_outputs = load_and_patch_comfy_video_workflow(
+            workflow_path=workflow_path,
+            uploaded_images=uploaded_refs,
+            prompt_text=prompt_text,
+            seed=resolved_seed,
+            aspect_ratio=aspect_ratio,
+            megapixels=megapixels,
+            duration_sec=duration_sec,
+            image_node_id=image_node_id,
+            prompt_node_id=prompt_node_id,
+            seed_node_id=seed_node_id,
+        )
+
+        # 3. プロンプト投入
+        client_id = uuid.uuid4().hex
+        prompt_res = post_json_with_logging(
+            provider="comfyui",
+            label="ComfyUI",
+            model=effective_model,
+            url=f"{self.base_url}/prompt",
+            headers={"Content-Type": "application/json"},
+            payload={"prompt": graph, "client_id": client_id},
+            api_key="",
+            timeout_sec=min(effective_timeout, 30.0),
+            transport=self.json_transport,
+        )
+        node_errors = prompt_res.get("node_errors")
+        if isinstance(node_errors, dict) and node_errors:
+            summary = json.dumps(node_errors, ensure_ascii=False)[:260]
+            raise CloudApiError("comfyui", f"ComfyUI ノード検証エラーが発生しました: {summary}")
+        prompt_id = str(prompt_res.get("prompt_id", "")).strip()
+        if not prompt_id:
+            raise CloudApiError("comfyui", "ComfyUI /prompt 応答に prompt_id が含まれていません。")
+
+        # 4. 履歴ポーリング待機
+        deadline = time.monotonic() + effective_timeout
+        history_url = f"{self.base_url}/history/{urllib.parse.quote(prompt_id)}"
+        video_ref: dict[str, Any] | None = None
+
+        while True:
+            hist = get_json_with_logging(
+                provider="comfyui",
+                label="ComfyUI",
+                model=effective_model,
+                url=history_url,
+                headers={},
+                api_key="",
+                timeout_sec=min(effective_timeout, 30.0),
+                transport=self.get_json_transport,
+                quiet=True,
+            )
+            entry = hist.get(prompt_id) if isinstance(hist, dict) else None
+            if isinstance(entry, dict):
+                status_info = entry.get("status")
+                if isinstance(status_info, dict) and status_info.get("status_str") == "error":
+                    raise CloudApiError(
+                        "comfyui",
+                        "ComfyUI 動画ワークフローの実行中にエラーが発生しました。",
+                        details={"status": status_info},
+                    )
+                video_ref = _extract_video_ref_from_history(entry, preferred_outputs)
+                if video_ref is not None:
+                    break
+                if isinstance(status_info, dict) and bool(status_info.get("completed")):
+                    outputs_summary = json.dumps(entry.get("outputs", {}), ensure_ascii=False)[:320]
+                    raise CloudApiError(
+                        "comfyui",
+                        f"ComfyUI 動画ワークフローは完了しましたが動画出力が見つかりませんでした (outputs={outputs_summary})。",
+                    )
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                print("[cloud_http] ComfyUIとの接続タイムアウト", file=sys.stderr)
+                raise CloudApiError("comfyui", "ComfyUIとの接続タイムアウト", is_timeout=True)
+            self.sleep_fn(min(self.poll_interval_sec, max(0.01, remaining)))
+
+        # 5. 生成動画バイナリ取得
+        query = urllib.parse.urlencode(
+            {
+                "filename": str(video_ref.get("filename", "")),
+                "subfolder": str(video_ref.get("subfolder", "")),
+                "type": str(video_ref.get("type", "output")),
+            }
+        )
+        view_url = f"{self.base_url}/view?{query}"
+        video_bytes = get_bytes_with_logging(
+            provider="comfyui",
+            label="ComfyUI",
+            model=effective_model,
+            url=view_url,
+            headers={},
+            api_key="",
+            timeout_sec=min(effective_timeout, 120.0),
+            transport=self.get_bytes_transport,
+        )
+        if not video_bytes:
+            raise CloudApiError("comfyui", "ComfyUI から空の動画データが返却されました。")
+
+        metadata = {
+            "promptId": prompt_id,
+            "seed": resolved_seed,
+            "workflow": str(workflow_path),
+            "outputVideo": video_ref,
+        }
+        return video_bytes, metadata
+
+    def free_memory(self, *, unload_models: bool = True, free_memory: bool = True) -> bool:
+        """ComfyUI の /free API を呼び出し、推論済みモデルと RAM/VRAM キャッシュを解放する（ベストエフォート）。"""
+        try:
+            post_json_with_logging(
+                provider="comfyui",
+                label="ComfyUI",
+                model="free",
+                url=f"{self.base_url}/free",
+                headers={"Content-Type": "application/json"},
+                payload={
+                    "unload_models": bool(unload_models),
+                    "free_memory": bool(free_memory),
+                },
+                api_key="",
+                timeout_sec=10.0,
+                transport=self.json_transport,
+            )
+            return True
+        except Exception as exc:
+            print(f"[comfyui] /free 解放スキップ: {exc}", file=sys.stderr, flush=True)
+            return False

@@ -19,7 +19,7 @@ export const DEFAULT_HOST = '127.0.0.1';
 export const DEFAULT_PORT = 4173;
 export const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
 export const MAX_JSON_BYTES = 4 * 1024 * 1024;
-export const JOB_TIMEOUT_MS = 10 * 60 * 1000;
+export const JOB_TIMEOUT_MS = 15 * 60 * 1000;
 export const RIG_VERSION = 'tonarice_slot_rig_v1';
 
 export const MASCOT_ID_PATTERN = /^[a-zA-Z0-9_-]{1,64}$/;

@@ -1,6 +1,15 @@
-import { ACTION_PRESET_GROUPS, createActionSlot } from './action-presets.js';
+import { ACTION_PRESET_GROUPS, MOTION_ACTION_PRESET_LIST, createActionSlot } from './action-presets.js';
+import { getExportSlotRigZipUrl, getExportVideoKitUrl } from './api.js';
 import { EMOTION_PRESETS } from './emotion-presets.js';
-import { DEFAULT_EMOTION_SLOTS, getLipSyncFrames, normalizeFaceRect } from './state.js';
+import {
+    DEFAULT_EMOTION_SLOTS,
+    getActionMotionConfig,
+    getActionSavedPrompt,
+    getLipSyncFrames,
+    normalizeFaceRect,
+    setActionMotionConfig,
+    setActionSavedPrompt,
+} from './state.js';
 import { drawRegionThumbnail } from './stage-renderer.js';
 
 const BASIC_EMOTION_IDS = new Set(['joy', 'anger', 'sadness', 'surprise', 'embarrassment']);
@@ -682,9 +691,11 @@ function renderStep3(leftPane, rightPane, stateManager, actions) {
                             },
                         },
                             el('span', {}, label),
-                            aid !== 'idle' && (!a?.baseRegion || a.baseRegion === 'base')
-                                ? el('span', { className: 'slot-item-meta' }, 'ポーズ未作成')
-                                : null,
+                            a?.kind === 'sequence'
+                                ? el('span', { className: 'slot-item-meta' }, `連番 ${a.sequence?.frames?.length || 0}コマ`)
+                                : (aid !== 'idle' && (!a?.baseRegion || a.baseRegion === 'base')
+                                    ? el('span', { className: 'slot-item-meta' }, 'ポーズ未作成')
+                                    : null),
                         ),
                     );
                 }),
@@ -706,10 +717,77 @@ function renderStep3(leftPane, rightPane, stateManager, actions) {
                         stateManager.notify('select-action');
                         return;
                     }
+                    state.actionInspectorTab = 'generate';
                     registerAction(preset.id, preset.label, preset.motion);
-                    actions.announce(`「${preset.label}」を追加しました。右側からポーズを生成できます。`);
+                    actions.announce(`「${preset.label}」を追加しました。右の「生成・取込」タブからポーズを生成できます。`);
                 },
             }, 'プリセットを追加'),
+        ),
+        el('div', { className: 'pane-section' },
+            el('div', { className: 'divider' }),
+            el('label', { className: 'pane-heading', for: 'motion-preset-select' }, '動的モーションのプリセット'),
+            (() => {
+                const motionSelect = el('select', { id: 'motion-preset-select' },
+                    ...MOTION_ACTION_PRESET_LIST.map(({ id, label: presetLabel }) => {
+                        const registered = Object.hasOwn(acts, id) ? '（登録済み）' : '';
+                        return el('option', { value: id }, `${presetLabel} (${id})${registered}`);
+                    }),
+                );
+                motionSelect.value = (MOTION_ACTION_PRESET_LIST.find(({ id }) => !Object.hasOwn(acts, id)) || MOTION_ACTION_PRESET_LIST[0]).id;
+                return el('div', { className: 'pane-section' },
+                    motionSelect,
+                    el('button', {
+                        id: 'add-motion-preset-btn',
+                        type: 'button',
+                        className: 'btn-quiet',
+                        onClick: () => {
+                            const preset = MOTION_ACTION_PRESET_LIST.find(({ id }) => id === motionSelect.value);
+                            if (!preset) return;
+                            if (Object.hasOwn(acts, preset.id)) {
+                                state.selectedAction = preset.id;
+                                state.actionInspectorTab = 'generate';
+                                stateManager.notify('select-action');
+                                return;
+                            }
+                            state.actionInspectorTab = 'generate';
+                            registerAction(preset.id, preset.label, preset.motion);
+                            actions.announce(`動的モーション「${preset.label}」を追加しました。右の「生成・取込」タブから生成または動画取込できます。`);
+                        },
+                    }, '動的モーションを追加'),
+                    (() => {
+                        const missingMotions = MOTION_ACTION_PRESET_LIST.filter(({ id }) => !Object.hasOwn(acts, id));
+                        return el('button', {
+                            id: 'select-all-motion-presets-btn',
+                            type: 'button',
+                            className: 'btn-quiet',
+                            onClick: () => {
+                                for (const preset of missingMotions) {
+                                    Object.defineProperty(acts, preset.id, {
+                                        value: createActionSlot(preset.label, preset.motion),
+                                        configurable: true,
+                                        enumerable: true,
+                                        writable: true,
+                                    });
+                                }
+                                if (missingMotions.length > 0) {
+                                    state.dirty = true;
+                                }
+                                state.checkedActionIds = new Set(MOTION_ACTION_PRESET_LIST.map(({ id }) => id));
+                                state.selectedAction = MOTION_ACTION_PRESET_LIST[0].id;
+                                state.actionInspectorTab = 'generate';
+                                stateManager.notify('add-action');
+                                actions.announce(
+                                    missingMotions.length > 0
+                                        ? `動的モーション ${MOTION_ACTION_PRESET_LIST.length} 種を登録・チェック選択しました。右の「生成・取込」タブから順次一括生成できます。`
+                                        : `動的モーション ${MOTION_ACTION_PRESET_LIST.length} 種をチェック選択しました。右の「生成・取込」タブから順次一括生成できます。`,
+                                );
+                            },
+                        }, missingMotions.length > 0
+                            ? `全 ${MOTION_ACTION_PRESET_LIST.length} 種を追加＆チェック選択`
+                            : `動的プリセット ${MOTION_ACTION_PRESET_LIST.length} 種をチェック選択`);
+                    })(),
+                );
+            })(),
         ),
         el('div', { className: 'pane-section' },
             el('div', { className: 'divider' }),
@@ -832,38 +910,136 @@ function renderStep3(leftPane, rightPane, stateManager, actions) {
                 },
             }));
 
-    rightPane.append(
+    const activeInspectorTab = state.actionInspectorTab === 'generate' ? 'generate' : 'settings';
+    const switchInspectorTab = (tabKey, focusTab = false) => {
+        if (state.actionInspectorTab === tabKey) return;
+        state.actionInspectorTab = tabKey;
+        stateManager.notify('action-inspector-tab');
+        if (focusTab) {
+            document.getElementById(`action-tab-${tabKey}`)?.focus({ preventScroll: true });
+        }
+    };
+    const inspectorTabDefs = [
+        { key: 'settings', label: '設定' },
+        { key: 'generate', label: '生成・取込' },
+    ];
+    const inspectorTabBar = el('div', {
+        className: 'inspector-tabs',
+        role: 'tablist',
+        'aria-label': 'アクション右ペイン切替',
+    }, ...inspectorTabDefs.map(({ key, label }, index) => {
+        const selected = activeInspectorTab === key;
+        return el('button', {
+            id: `action-tab-${key}`,
+            type: 'button',
+            role: 'tab',
+            className: 'inspector-tab',
+            'aria-selected': String(selected),
+            'aria-controls': `action-panel-${key}`,
+            tabindex: selected ? '0' : '-1',
+            onClick: () => switchInspectorTab(key),
+            onKeydown: (event) => {
+                const nextIdx = {
+                    ArrowLeft: (index + inspectorTabDefs.length - 1) % inspectorTabDefs.length,
+                    ArrowRight: (index + 1) % inspectorTabDefs.length,
+                    Home: 0,
+                    End: inspectorTabDefs.length - 1,
+                }[event.key];
+                if (nextIdx === undefined) return;
+                event.preventDefault();
+                switchInspectorTab(inspectorTabDefs[nextIdx].key, true);
+            },
+        }, label);
+    }));
+
+    const sequenceSettingsSection = curAct.kind === 'sequence' && curAct.sequence
+        ? (() => {
+            const seqLoopSelect = el('select', {
+                id: 'sequence-loop-select',
+                onChange: (e) => {
+                    curAct.sequence.loop = e.target.value;
+                    state.dirty = true;
+                    stateManager.notify('sequence-setting');
+                },
+            },
+                el('option', { value: 'cycle' }, '連続ループ (cycle)'),
+                el('option', { value: 'oneshot' }, '1 回再生して待機へ戻る (oneshot)'),
+                el('option', { value: 'pingpong' }, '往復再生 (pingpong)'),
+            );
+            seqLoopSelect.value = curAct.sequence.loop || 'cycle';
+            return el('div', { className: 'pane-section' },
+                el('div', { className: 'divider' }),
+                el('h2', { className: 'pane-heading' }, '動的モーション再生設定'),
+                el('p', { className: 'sub-note' }, `連番フレーム数: ${curAct.sequence.frames?.length || 0} コマ / シート: ${curAct.sequence.sheetImage || '-'}`),
+                el('div', { className: 'field-grid' },
+                    el('label', { className: 'field-label' }, '再生 FPS',
+                        el('input', {
+                            type: 'number',
+                            min: '1',
+                            max: '30',
+                            value: curAct.sequence.fps || 10,
+                            onChange: (e) => {
+                                const v = Math.max(1, Math.min(30, Math.round(e.target.valueAsNumber || 10)));
+                                curAct.sequence.fps = v;
+                                state.dirty = true;
+                                stateManager.notify('sequence-setting');
+                            },
+                        })),
+                    el('label', { className: 'field-label' }, 'ループ方式', seqLoopSelect),
+                ),
+            );
+        })()
+        : null;
+
+    const actionHeader = el('div', { className: 'pane-section inspector-action-header' },
+        el('h2', { className: 'pane-heading' }, `${actionId} : 設定`),
+        el('label', { className: 'field-label' }, 'アクション表示名',
+            el('input', {
+                id: 'action-label-input',
+                type: 'text',
+                value: curAct.label || actionId,
+                disabled: !Object.hasOwn(acts, actionId),
+                onChange: (e) => {
+                    curAct.label = e.target.value.trim() || actionId;
+                    state.dirty = true;
+                    stateManager.notify('action-label');
+                },
+            })),
+    );
+
+    const settingsPanel = el('div', {
+        id: 'action-panel-settings',
+        className: 'inspector-tabpanel',
+        role: 'tabpanel',
+        'aria-labelledby': 'action-tab-settings',
+    },
         el('div', { className: 'pane-section' },
-            el('h2', { className: 'pane-heading' }, `${curAct.label || state.selectedAction} 設定`),
-            el('label', { className: 'field-label' }, 'アクション表示名',
-                el('input', {
-                    type: 'text',
-                    value: curAct.label || state.selectedAction,
-                    onChange: (e) => {
-                        curAct.label = e.target.value.trim() || state.selectedAction;
-                        state.dirty = true;
-                        stateManager.notify('action-label');
-                    },
-                })),
+            el('h2', { className: 'pane-heading' }, 'プレビュー・口パク設定'),
             el('label', { className: 'field-label' }, 'プレビューする感情', emotionSelect),
             el('label', { className: 'field-label' }, '口パクフレーム構成', lipModeSelect),
-            el('h3', { className: 'pane-heading' }, '顔の位置・倍率・角度'),
-            faceField('左右 (px)', 'x', 0, -1024, 1024, 1),
-            faceField('上下 (px)', 'y', 0, -1280, 1280, 1),
-            faceField('倍率 (1.00 = 等倍)', 'scale', 1, 0.25, 4, 0.01),
-            faceField('角度 (deg)', 'rotation', 0, -45, 45, 0.5),
-            el('button', {
-                type: 'button',
-                className: 'btn-quiet',
-                disabled: state.busy || !Object.hasOwn(acts, actionId),
-                onClick: () => {
-                    if (!curAct.faceTransform) return;
-                    delete curAct.faceTransform;
-                    state.dirty = true;
-                    stateManager.notify('action-face-reset');
-                },
-            }, '顔の位置・倍率・角度をリセット'),
         ),
+        sequenceSettingsSection,
+        curAct.kind === 'sequence'
+            ? null
+            : el('div', { className: 'pane-section' },
+                el('div', { className: 'divider' }),
+                el('h3', { className: 'pane-heading' }, '顔の位置・倍率・角度'),
+                faceField('左右 (px)', 'x', 0, -1024, 1024, 1),
+                faceField('上下 (px)', 'y', 0, -1280, 1280, 1),
+                faceField('倍率 (1.00 = 等倍)', 'scale', 1, 0.25, 4, 0.01),
+                faceField('角度 (deg)', 'rotation', 0, -45, 45, 0.5),
+                el('button', {
+                    type: 'button',
+                    className: 'btn-quiet',
+                    disabled: state.busy || !Object.hasOwn(acts, actionId),
+                    onClick: () => {
+                        if (!curAct.faceTransform) return;
+                        delete curAct.faceTransform;
+                        state.dirty = true;
+                        stateManager.notify('action-face-reset');
+                    },
+                }, '顔の位置・倍率・角度をリセット'),
+            ),
         el('div', { className: 'pane-section' },
             el('div', { className: 'divider' }),
             el('h2', { className: 'pane-heading' }, '2D メッシュ揺れ・オニオン'),
@@ -884,8 +1060,15 @@ function renderStep3(leftPane, rightPane, stateManager, actions) {
             slider('呼吸振幅 (breathAmp)', 'breathAmp', '0', '2.5', '0.05'),
             slider('周期係数 (freq)', 'freq', '0.3', '2.5', '0.05'),
         ),
+    );
+
+    const generatePanel = el('div', {
+        id: 'action-panel-generate',
+        className: 'inspector-tabpanel',
+        role: 'tabpanel',
+        'aria-labelledby': 'action-tab-generate',
+    },
         el('div', { className: 'pane-section' },
-            el('div', { className: 'divider' }),
             el('h2', { className: 'pane-heading' }, 'ベース差し替え / AI ポーズ生成'),
             el('label', { className: 'file-btn btn-block' }, uploadActionInput, 'のっぺらぼうアクション PNG を差し替え'),
             (() => {
@@ -897,16 +1080,32 @@ function renderStep3(leftPane, rightPane, stateManager, actions) {
                     el('option', { value: 'local' }, 'ローカル合成 (テスト用)'),
                 );
                 actProv.value = state.aiProvider || 'gemini';
+                const savedPosePrompt = getActionSavedPrompt(m, actionId, 'pose') || promptDrafts.get(actionId) || '';
                 return el('div', { className: 'pane-section' },
                     el('label', { className: 'field-label' }, '生成エンジン', actProv),
-                    el('label', { className: 'field-label' }, 'ポーズ生成プロンプト',
-                        el('textarea', {
-                            id: 'action-prompt-input',
-                            rows: '2',
-                            placeholder: '例: raise left arm happily to wave at viewer',
-                            value: promptDrafts.get(actionId) || '',
-                            onInput: (e) => { promptDrafts.set(actionId, e.target.value); },
-                        })),
+                    el('div', { className: 'field-label-row' },
+                        el('label', { className: 'field-label', for: 'action-prompt-input' }, 'ポーズ生成プロンプト（保存対応）'),
+                        el('button', {
+                            id: 'open-pose-prompt-dialog-btn',
+                            type: 'button',
+                            className: 'btn-quiet btn-compact',
+                            disabled: state.busy || !Object.hasOwn(acts, actionId),
+                            onClick: () => actions.openPromptDialog({ mode: 'pose', actionId }),
+                        }, '詳細・AI相談'),
+                    ),
+                    el('textarea', {
+                        id: 'action-prompt-input',
+                        rows: '2',
+                        maxlength: '8000',
+                        placeholder: '例: raise left arm happily to wave at viewer',
+                        value: savedPosePrompt,
+                        onInput: (e) => {
+                            promptDrafts.set(actionId, e.target.value);
+                            setActionSavedPrompt(m, actionId, 'pose', e.target.value);
+                            state.dirty = true;
+                            stateManager.notify('prompt-input');
+                        },
+                    }),
                     el('button', {
                         id: 'ai-generate-action-btn',
                         type: 'button',
@@ -922,7 +1121,7 @@ function renderStep3(leftPane, rightPane, stateManager, actions) {
                                 kind: 'generate-action',
                                 actionId,
                                 label: curAct.label || actionId,
-                                prompt: promptDrafts.get(actionId) || '',
+                                prompt: getActionSavedPrompt(m, actionId, 'pose') || promptDrafts.get(actionId) || '',
                                 mouthSet: 'auto',
                                 provider,
                             });
@@ -945,6 +1144,292 @@ function renderStep3(leftPane, rightPane, stateManager, actions) {
                 );
             })(),
         ),
+        (() => {
+            const canServerBase = !state.busy && state.rigSource === 'server' && Boolean(state.selectedMascotId);
+            const canServer = canServerBase && actionId !== 'idle';
+            const canBatchMotion = canServerBase && checkedIds.length > 0;
+            const cacheInfo = state.cachedMotionSources?.[actionId] || {};
+            const hasCache = Boolean(cacheInfo.hasVideo || cacheInfo.hasGrid);
+            const checkedCachedIds = checkedIds.filter((id) => Boolean(
+                state.cachedMotionSources?.[id]?.hasVideo || state.cachedMotionSources?.[id]?.hasGrid,
+            ));
+            const motionProv = el('select', {
+                id: 'motion-provider-select',
+                onChange: (e) => {
+                    state.motionProvider = e.target.value;
+                    stateManager.notify('motion-provider');
+                },
+            },
+                el('option', { value: 'comfyui' }, 'ComfyUI (MiniMax H3 R2V・参照動画 / 無料)'),
+                el('option', { value: 'comfyui-i2v' }, 'ComfyUI (MiniMax H3 I2V/FL2V・ポーズ間補間 / 無料)'),
+                el('option', { value: 'gemini-omni' }, 'Gemini Omni 動画生成（Paid API / 9:16 推奨）'),
+                el('option', { value: 'gemini' }, 'Gemini 4×2 シート一括生成（高速試作）'),
+                el('option', { value: 'local' }, 'ローカル合成（テスト用・無料）'),
+            );
+            motionProv.value = state.motionProvider || 'gemini-omni';
+            const isComfyR2v = motionProv.value === 'comfyui';
+            const isComfyI2v = motionProv.value === 'comfyui-i2v';
+            const isComfyMotion = isComfyR2v || isComfyI2v;
+
+            const staticPoseEntries = Object.entries(acts).filter(([, a]) => a?.kind !== 'sequence');
+            const mcfg = getActionMotionConfig(m, actionId);
+            const startPoseSelect = el('select', {
+                id: 'motion-start-pose-select',
+                onChange: (e) => {
+                    state.motionStartActionId = e.target.value;
+                    setActionMotionConfig(m, actionId, { startActionId: e.target.value });
+                    state.dirty = true;
+                    stateManager.notify('motion-pose-config');
+                },
+            }, ...staticPoseEntries.map(([id, a]) => el('option', { value: id }, `${a?.label || id} (${id})`)));
+            startPoseSelect.value = staticPoseEntries.some(([id]) => id === mcfg.startActionId)
+                ? mcfg.startActionId
+                : (staticPoseEntries[0]?.[0] || 'idle');
+
+            const endPoseSelect = el('select', {
+                id: 'motion-end-pose-select',
+                onChange: (e) => {
+                    state.motionEndActionId = e.target.value;
+                    setActionMotionConfig(m, actionId, { endActionId: e.target.value });
+                    state.dirty = true;
+                    stateManager.notify('motion-pose-config');
+                },
+            },
+                el('option', { value: '' }, '指定なし（I2V: 始点から自由に発展）'),
+                el('option', { value: 'same' }, '始点と同じ（FL2V: 元のポーズへ戻る）'),
+                ...staticPoseEntries.map(([id, a]) => el('option', { value: id }, `FL2V 終点: ${a?.label || id} (${id})`)),
+            );
+            endPoseSelect.value = mcfg.endActionId || '';
+
+            const resSelect = el('select', {
+                id: 'motion-resolution-select',
+                onChange: (e) => { state.motionVideoResolution = e.target.value; },
+            },
+                el('option', { value: '720p' }, isComfyMotion ? '標準（WF既定 0.4MP・推奨）' : '720p（推奨・~$0.07/秒）'),
+                el('option', { value: '1080p' }, isComfyMotion ? '高精細（0.8MP・VRAM 多）' : '1080p（高精細・~$0.104/秒）'),
+                el('option', { value: '360p' }, isComfyMotion ? '軽量（0.25MP・高速試作）' : '360p（軽量ドラフト・~$0.023/秒）'),
+            );
+            resSelect.value = state.motionVideoResolution || '720p';
+
+            const ratioSelect = el('select', {
+                id: 'motion-ratio-select',
+                onChange: (e) => { state.motionVideoAspectRatio = e.target.value; },
+            },
+                el('option', { value: '9:16' }, '9:16 縦長（全身高精細・推奨）'),
+                el('option', { value: '16:9' }, '16:9 横長'),
+            );
+            ratioSelect.value = state.motionVideoAspectRatio || '9:16';
+
+            const extractSelect = el('select', {
+                id: 'motion-extract-mode-select',
+                onChange: (e) => { state.motionVideoExtractMode = e.target.value; },
+            },
+                el('option', { value: 'auto' }, '自動判定（walk=ループ / その他・ポーズ遷移=動作区間）'),
+                el('option', { value: 'loop' }, '1 周期ループ自動検出'),
+                el('option', { value: 'oneshot' }, '動作区間を等間隔抽出'),
+            );
+            extractSelect.value = state.motionVideoExtractMode || 'auto';
+
+            const videoUploadInput = el('input', {
+                type: 'file',
+                accept: 'video/mp4,video/webm,video/quicktime,.mp4,.webm,.mov,.mkv',
+                onChange: (e) => {
+                    const f = e.target.files?.[0];
+                    e.target.value = '';
+                    if (f) {
+                        actions.importMotionVideoFile(f, {
+                            actionId,
+                            label: curAct.label || actionId,
+                            videoFrames: state.motionVideoFrames,
+                            videoExtractMode: state.motionVideoExtractMode,
+                            startSec: state.motionStartSec,
+                            endSec: state.motionEndSec,
+                        });
+                    }
+                },
+            });
+
+            return el('div', { className: 'pane-section' },
+                el('div', { className: 'divider' }),
+                el('h2', { className: 'pane-heading' }, '動的モーション（パラパラアニメ）'),
+                el('p', { className: 'sub-note' }, isComfyI2v
+                    ? 'ローカル ComfyUI（API_video_minimax_h3_i2v.json）で始点ポーズから発展（I2V）、または始点→終点ポーズ間を滑らかに補間（FL2V・例: 立つ→座る）します。'
+                    : isComfyR2v
+                        ? 'ローカル ComfyUI（API_video_minimax_h3_r2v.json / <Picture 1> 参照）で無料生成します。生成動画はローカル保存され、コマ数や区間を何度でも再抽出できます。'
+                        : '歩く・くるっと回転・ジャンプ等を専用シートへ分離保存します。生成動画はローカル保存され、再調整時は API 再課金なしで再生成できます。'),
+                el('label', { className: 'field-label' }, '生成方式', motionProv),
+                isComfyI2v
+                    ? el('div', { className: 'field-grid' },
+                        el('label', { className: 'field-label' }, '始点ポーズ (Picture 1)', startPoseSelect),
+                        el('label', { className: 'field-label' }, '終点ポーズ (Picture 2・任意)', endPoseSelect),
+                    )
+                    : null,
+                el('div', { className: 'field-label-row' },
+                    el('label', { className: 'field-label', for: 'motion-prompt-input' }, '動的モーション生成プロンプト（保存対応）'),
+                    el('button', {
+                        id: 'open-motion-prompt-dialog-btn',
+                        type: 'button',
+                        className: 'btn-quiet btn-compact',
+                        disabled: state.busy || !Object.hasOwn(acts, actionId),
+                        onClick: () => actions.openPromptDialog({ mode: 'motion', actionId }),
+                    }, '詳細・AI相談'),
+                ),
+                el('textarea', {
+                    id: 'motion-prompt-input',
+                    rows: '3',
+                    maxlength: '8000',
+                    placeholder: ['walk', 'spin', 'jump'].includes(actionId)
+                        ? '空欄時はプリセット既定プロンプトを使用（右の「詳細・AI相談」で既定文の読込や LLM 相談ができます）'
+                        : '例: 杖を振って光の魔法を放つ（右の「詳細・AI相談」で Cloud/ローカル LLM と英語プロンプトを作成できます）',
+                    value: getActionSavedPrompt(m, actionId, 'motion'),
+                    onInput: (e) => {
+                        setActionSavedPrompt(m, actionId, 'motion', e.target.value);
+                        state.dirty = true;
+                        stateManager.notify('prompt-input');
+                    },
+                }),
+                el('div', { className: 'field-grid' },
+                    el('label', { className: 'field-label' }, '比率', ratioSelect),
+                    el('label', { className: 'field-label' }, '解像度', resSelect),
+                ),
+                el('div', { className: 'field-grid' },
+                    el('label', { className: 'field-label' }, '抽出コマ数',
+                        el('input', {
+                            type: 'number',
+                            min: '4',
+                            max: '24',
+                            value: state.motionVideoFrames || 12,
+                            onChange: (e) => { state.motionVideoFrames = Math.max(4, Math.min(24, Math.round(e.target.valueAsNumber || 12))); },
+                        })),
+                    el('label', { className: 'field-label' }, isComfyMotion ? '秒数 (2〜15・空=5s)' : '秒数 (3〜10・空=自動)',
+                        el('input', {
+                            type: 'number',
+                            min: isComfyMotion ? '2' : '3',
+                            max: isComfyMotion ? '15' : '10',
+                            placeholder: isComfyMotion ? '既定 (5s)' : '自動 (3〜4s)',
+                            value: state.motionVideoDuration || '',
+                            onChange: (e) => { state.motionVideoDuration = e.target.value.trim(); },
+                        })),
+                ),
+                el('label', { className: 'field-label' }, '動画フレーム抽出方式', extractSelect),
+                el('div', { className: 'field-grid' },
+                    el('label', { className: 'field-label' }, '開始秒 (任意)',
+                        el('input', {
+                            type: 'number',
+                            min: '0',
+                            step: '0.1',
+                            placeholder: '0.0',
+                            value: state.motionStartSec || '',
+                            onChange: (e) => { state.motionStartSec = e.target.value.trim(); },
+                        })),
+                    el('label', { className: 'field-label' }, '終了秒 (任意)',
+                        el('input', {
+                            type: 'number',
+                            min: '0.1',
+                            step: '0.1',
+                            placeholder: '末尾',
+                            value: state.motionEndSec || '',
+                            onChange: (e) => { state.motionEndSec = e.target.value.trim(); },
+                        })),
+                ),
+                el('button', {
+                    id: 'ai-generate-motion-btn',
+                    type: 'button',
+                    className: 'btn-primary btn-block',
+                    disabled: !(canBatchMotion || canServer),
+                    onClick: () => {
+                        const commonParams = {
+                            provider: motionProv.value,
+                            videoAspectRatio: ratioSelect.value,
+                            videoResolution: resSelect.value,
+                            videoDuration: state.motionVideoDuration || undefined,
+                            videoFrames: state.motionVideoFrames || 12,
+                            videoExtractMode: extractSelect.value,
+                            startSec: state.motionStartSec || undefined,
+                            endSec: state.motionEndSec || undefined,
+                            reuseRaw: false,
+                        };
+                        if (checkedIds.length > 0) {
+                            actions.startMotionActionsBatch({
+                                actionIds: checkedIds,
+                                ...commonParams,
+                            });
+                            return;
+                        }
+                        actions.startAiJob({
+                            kind: 'generate-motion-action',
+                            actionId,
+                            label: curAct.label || actionId,
+                            prompt: getActionSavedPrompt(m, actionId, 'motion') || '',
+                            ...(isComfyI2v
+                                ? {
+                                    startActionId: startPoseSelect.value || 'idle',
+                                    endActionId: endPoseSelect.value || '',
+                                }
+                                : {}),
+                            ...commonParams,
+                        });
+                    },
+                }, checkedIds.length > 0
+                    ? `選択中のモーション（${checkedIds.length}件）を順に動的生成`
+                    : `「${curAct.label || actionId}」を動的モーション生成`),
+                el('button', {
+                    id: 'ai-reuse-motion-btn',
+                    type: 'button',
+                    className: 'btn-quiet btn-block',
+                    disabled: checkedIds.length > 0
+                        ? (!canServerBase || checkedCachedIds.length === 0)
+                        : (!canServer || !hasCache),
+                    onClick: () => {
+                        if (checkedIds.length > 0) {
+                            actions.startMotionActionsBatch({
+                                actionIds: checkedCachedIds,
+                                provider: motionProv.value,
+                                videoFrames: state.motionVideoFrames || 12,
+                                videoExtractMode: extractSelect.value,
+                                startSec: state.motionStartSec || undefined,
+                                endSec: state.motionEndSec || undefined,
+                                reuseRaw: true,
+                            });
+                            return;
+                        }
+                        actions.startAiJob({
+                            kind: 'generate-motion-action',
+                            actionId,
+                            label: curAct.label || actionId,
+                            provider: cacheInfo.hasVideo
+                                ? (isComfyMotion ? motionProv.value : 'gemini-omni')
+                                : 'gemini',
+                            videoFrames: state.motionVideoFrames || 12,
+                            videoExtractMode: extractSelect.value,
+                            startSec: state.motionStartSec || undefined,
+                            endSec: state.motionEndSec || undefined,
+                            reuseRaw: true,
+                        });
+                    },
+                }, checkedIds.length > 0
+                    ? (checkedCachedIds.length > 0
+                        ? `選択中の保存済み動画から順に再生成（${checkedCachedIds.length}件・API 不要）`
+                        : '選択中に保存済みローカル動画がありません')
+                    : (hasCache
+                        ? `保存済み${cacheInfo.hasVideo ? 'ローカル動画' : '生シート'}から再生成（API 不要）`
+                        : '保存済みローカル動画から再生成（未保存）')),
+                el('label', { className: `file-btn btn-block ${!canServer ? 'disabled' : ''}` }, videoUploadInput, '自作動画 / Google Flow 動画から取り込み (MP4/WebM)'),
+                state.selectedMascotId && state.rigSource === 'server'
+                    ? el('a', {
+                        className: 'file-btn btn-block',
+                        href: getExportVideoKitUrl(state.selectedMascotId, ['walk', 'spin', 'jump'], ratioSelect.value),
+                        download: `${state.selectedMascotId}_video_kit.zip`,
+                    }, '外部ツール用プロンプト＆立ち絵キット (ZIP) を保存')
+                    : null,
+            );
+        })(),
+    );
+
+    rightPane.append(
+        actionHeader,
+        inspectorTabBar,
+        activeInspectorTab === 'generate' ? generatePanel : settingsPanel,
     );
 }
 
@@ -994,10 +1479,13 @@ function renderStep4(leftPane, rightPane, stateManager, actions, sheetDialog) {
     const lipFrames = getLipSyncFrames(m).join(' → ');
     const sizeObj = m.sheetSize || m.atlasSize || {};
     const sheetScale = m.sheetScale ?? m.atlasScale ?? 1;
+    const sheetEntries = m.sheets && typeof m.sheets === 'object' ? Object.entries(m.sheets) : [];
+    const sequenceActionCount = actionEntries.filter(([, act]) => act?.kind === 'sequence').length;
     rightPane.append(
         el('div', { className: 'pane-section' },
             el('h2', { className: 'pane-heading' }, 'アセット仕様サマリ'),
-            el('p', { className: 'sub-note' }, `パーツシート: ${sizeObj.width || '?'}×${sizeObj.height || '?'} (scale=${sheetScale})`),
+            el('p', { className: 'sub-note' }, `主シート: ${sizeObj.width || '?'}×${sizeObj.height || '?'} (scale=${sheetScale})`),
+            el('p', { className: 'sub-note' }, `シート総数: ${Math.max(1, sheetEntries.length)} 枚 / 動的アクション: ${sequenceActionCount} 件`),
             el('p', { className: 'sub-note' }, `リージョン総数: ${Object.keys(m.regions || {}).length}`),
             el('p', { className: 'sub-note' }, `口パク順序: ${lipFrames}`),
             el('button', {
@@ -1005,34 +1493,42 @@ function renderStep4(leftPane, rightPane, stateManager, actions, sheetDialog) {
                 type: 'button',
                 className: 'btn-quiet btn-block',
                 onClick: () => sheetDialog.open(state),
-            }, 'パーツシート確認'),
+            }, 'パーツシート確認（複数シート切替）'),
         ),
         el('div', { className: 'pane-section' },
             el('div', { className: 'divider' }),
-            el('h2', { className: 'pane-heading' }, 'Publish＆ダウンロード'),
+            el('h2', { className: 'pane-heading' }, 'Publish＆ZIP 配布パッケージ'),
             el('button', {
                 type: 'button',
                 className: 'btn-primary btn-block',
                 disabled: state.busy || !state.selectedMascotId,
                 onClick: () => actions.publishRig(),
             }, 'サーバーのマスコットへ保存 / Publish'),
+            state.selectedMascotId && state.rigSource === 'server'
+                ? el('a', {
+                    id: 'export-zip-btn',
+                    className: 'file-btn btn-block',
+                    href: getExportSlotRigZipUrl(state.selectedMascotId),
+                    download: `${state.selectedMascotId}_slot_rig.zip`,
+                }, 'ZIP パッケージを Export（全シート一括）')
+                : null,
             el('button', {
                 type: 'button',
                 className: 'btn-quiet btn-block',
                 onClick: () => downloadBlob(new Blob([JSON.stringify(m, null, 4)], { type: 'application/json' }), 'slot_rig.json'),
-            }, 'slot_rig.json をダウンロード'),
+            }, 'slot_rig.json のみダウンロード（互換）'),
             state.sheetBlob
                 ? el('button', {
                     type: 'button',
                     className: 'btn-quiet btn-block',
                     onClick: () => downloadBlob(state.sheetBlob, 'character_sheet.png'),
-                }, 'character_sheet.png をダウンロード')
+                }, 'character_sheet.png のみダウンロード（互換）')
                 : state.sheetImageUrl
                     ? el('a', {
                         className: 'file-btn btn-block',
                         href: state.sheetImageUrl,
                         download: 'character_sheet.png',
-                    }, 'character_sheet.png をダウンロード')
+                    }, 'character_sheet.png のみダウンロード（互換）')
                     : null,
         ),
     );

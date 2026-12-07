@@ -1278,8 +1278,11 @@ def generate_slot_action(
 
     default_label, default_desc = ACTION_PROMPTS.get(clean_act, (clean_act, f"perform action: {clean_act}"))
     existing_act = manifest.get("actions", {}).get(clean_act, {})
+    existing_prompts = dict(existing_act.get("prompts")) if isinstance(existing_act.get("prompts"), dict) else {}
     resolved_label = (label or existing_act.get("label") or default_label).strip()
-    user_desc = prompt.strip() or default_desc
+    saved_pose_prompt = str(existing_prompts.get("pose") or "").strip()
+    effective_custom_prompt = prompt.strip() or saved_pose_prompt
+    user_desc = effective_custom_prompt or default_desc
 
     actions_dir = rig_dir / "actions"
     actions_dir.mkdir(parents=True, exist_ok=True)
@@ -1355,6 +1358,10 @@ def generate_slot_action(
         ),
         "alignMetrics": act_metrics,
     }
+    if effective_custom_prompt:
+        existing_prompts["pose"] = effective_custom_prompt
+    if existing_prompts:
+        action_entry["prompts"] = existing_prompts
     if merged_ft is not None:
         action_entry["faceTransform"] = merged_ft
     else:

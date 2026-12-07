@@ -26,26 +26,30 @@
 3. **元ポーズ向き維持のまま随時生成・差し替えるアクションスロット (`actions`)**
    - 「手を振る (`wave`)」「喜びバンザイ (`cheer`)」等のアクションが必要になった際、元の `base`（および同じ 3/4 向き・画風）を参照してアクション用ベース画像を生成する。
    - SIFT + ECC により頭部ベゼル／静止領域で `1024×1280` キャンバスへ整列したのち、**顔領域を元の `head_noface` で画素ロック上書き**し、`actions/<action_id>/base` として登録する。これによりどのアクションへ切り替えても全感情の目・口スロットが 1px ズレなくそのまま動作する。
-4. **1 枚 RGBA パーツシート パッキング (`character_sheet.png` + `slot_rig.json`)**
-   - `base`、各アクションベース、全感情の目・口パッチを `pack_regions_to_atlas` で 2 の累乗サイズ（`auto_fit` では2048×2048等倍、4096×4096等倍の順に試し、収まらない場合は4096×4096で94〜48%へ段階的に縮小）へパッキングし、`character_sheet.png` と座標マニフェスト `slot_rig.json` の 2 ファイルのみを出力する。
+4. **複数枚 RGBA パーツシート パッキング（マルチページ／役割別シート ＋ 後方互換単一シート）**
+   - `base`、各アクションベース、全感情の目・口パッチは、`pack_regions_to_atlas` により標準ページ上限 `2048×2048`（必要時のみ `4096×4096`）へパッキングする。
+   - 従来の単一シート構成では `4096×4096` 超過時に `sheetScale` を段階縮小して 1 枚へ押し込んでいたが、画質劣化やテクスチャ上限（モバイル環境での `4096` 超制限）・メモリ増大を防ぐため、**標準ページサイズを超えた場合は縮小ではなく自動で次シートページを追加し、等倍（`scale = 1.0`）を維持する複数シート方式を正式方針**とする。
+   - 動的モーションアクション（`walk` / `spin` / `jump` 等の連番フレーム）はアクション専用シート（`actions/<actionId>_sheet.png`）へ分離して遅延ロード可能とする。
+   - 従来の単一 `character_sheet.png` 構成（`sheetImage` のみ）も後方互換として引き続き読み込み・描画できる。
 
 ---
 
 ## 3. ファイル契約・データ構造
 
-- `character_sheet.png`: RGBA パック済みパーツシート画像（最大 `2048×2048`）
+- `character_sheet.png`（主シート）および役割別・ページ別シート PNG 群（例: `actions_sheet_0.png`, `actions/<actionId>_sheet.png`。各シート標準最大 `2048×2048`、必要時 `4096×4096`）
 - `slot_rig.json`:
   - `format`: `"tonarice_slot_rig_v1"`
-  - `sheetImage`: `"character_sheet.png"`
-  - `sheetSize`: `{width, height}`
-  - `sheetScale`: パッキング時の自動スケール倍率（`0.64〜1.0`）
+  - `sheetImage`: `"character_sheet.png"`（主シート互換フィールド）
+  - `sheetSize`: `{width, height}`（主シート互換フィールド）
+  - `sheetScale`: 主シートのスケール倍率（複数シート方式の標準は `1.0`）
+  - `sheets`: `{ [sheetId]: { image, width, height, scale?, role?, hash? } }`（名前付きシートマップ。省略時は `{ "main": { image: sheetImage, ... } }` として扱う）
   - `canvas`: 描画論理キャンバスサイズ（`{width: 1024, height: 1280}`）
   - `faceRect`: `{x, y, width, height}`
   - `groundAnchor`: 接地足元アンカー `{x, y}`
   - `emotions`: `{normal, joy, anger, sad, surprised}` ごとの `eye_open`, `eye_close`, `mouth_close`, `mouth_open2`, `mouth_open` リージョンキー
   - `lipSyncDefault`: `{"includeClose": false, "frames": ["open2", "open"]}`（自動口パク既定設定）
-  - `actions`: `{idle, wave, cheer, ...}` ごとの `label`, `baseRegion`, `mouthSet`（`auto` または特定感情キーを動作ごとに選択・保存可能）, `motion`, `alignMetrics`
-  - `regions`: 全リージョンごとの `sheet: {x, y, w, h}` と `canvasPos: {x, y, w, h}`
+  - `actions`: `{idle, wave, cheer, ...}` ごとの `label`, `baseRegion`, `mouthSet`（`auto` または特定感情キーを動作ごとに選択・保存可能）, `motion`, `alignMetrics`（および `kind: "sequence"` 時は `sequence` 定義）
+  - `regions`: 全リージョンごとの `sheetId?`（省略時は `"main"` / ルート `sheetImage`）、`sheet: {x, y, w, h}`、`canvasPos: {x, y, w, h}`
 
 ---
 
@@ -67,7 +71,7 @@
 - **Step 1（ベース準備）**: マスコット選択／新規作成、立ち絵取り込み・切り抜き保存（`/api/mascots/browser-outfit`）、最小スロットリグ初期化（`/api/mascot-studio/init-rig`）、ローカルバンドル読込（`slot_rig.json`＋`character_sheet.png`）、`faceRect`／`groundAnchor` のステージドラッグ＆数値調整。
 - **Step 2（表情スロット）**: 感情一覧の選択・追加、顔ズーム（220% 中心表示）、5 パーツサムネイル（`eye_open`, `eye_close`, `mouth_close`, `mouth_open2`, `mouth_open`）、ステージドラッグ／ナッジによる `canvasPos.x/y` 調整、個別 PNG 差し替え、口パク派生（`mouthOpen2`/`mouthClose`）再合成。
 - **Step 3（アクション）**: アクション一覧・新規枠追加、選択中のポーズを保ったまま感情を切り替えるプレビュー（目・口とも指定感情に追従）、口パクフレーム切替（2 コマ標準 `open2 ↔ open` ／ 3 コマ任意）、オニオンスキン比較、2D メッシュ揺れ・ホップ・呼吸・周期パラメータ調整、アクションベース PNG 差し替え。
-- **Step 4（テスト＆出力）**: 感情×アクション切替テスト、ズーム／背景／瞬き／口パク／自動巡回、ネイティブ `<dialog>` によるパーツシート画像・JSON 確認、サーバーへの Publish（`mascots/users/<userId>/<mascotId>/slot_rig/`）および個別ファイルダウンロード（`slot_rig.json` / `character_sheet.png`）。
+- **Step 4（テスト＆出力）**: 感情×アクション切替テスト、ズーム／背景／瞬き／口パク／自動巡回、ネイティブ `<dialog>` によるパーツシート画像・JSON 確認、サーバーへの Publish（`mascots/users/<userId>/<mascotId>/slot_rig/` または `outfits/<outfitId>/slot_rig/`）、および配布用 **ZIP パッケージ（`slot_rig.json` ＋ 全参照シート PNG 一式）の Export**（個別ファイル確認・単体取得はデバッグ用途として併記）。
 
 Step 2 の表情スロットでは、[マスコット表情仕様書](../../../docs/specs/マスコット表情仕様書.md) §1.1・§4.2 に準拠した28種類のプリセットを、個別・基本5種・全28種で追加できる。登録済みスロットは保持し、任意のIDとラベルも入力できる。
 
@@ -269,3 +273,54 @@ DAW / MIDI シーケンサー（ピアノロール）形式でプロンプトタ
   - 第 2 段階として制作スタジオ側の拡張機能として 8.5 節の MIDI シーケンサー型 UI を導入し、複数衣装・表情・アクションをタグマトリクス上で一括生成・テイク選定して既存抽出パイプラインへ流せる構成とする。
 - **Tonarice 本体・衣装管理 UI（`MascotOutfitSettngs.vue` 等）**:
   - 衣装一覧のカード表示（サムネイル・衣装名・適用中バッジ・スロットリグ有無バッジ）、ワンクリック切替、衣装の新規追加／複製（既存リグやベース画像の引き継ぎオプション付き）、削除・並び替えを備える設計とする。
+
+---
+
+## 9. 複数シート・ZIP パッケージ配布仕様（正式方針）
+
+単一シート（`slot_rig.json` ＋ `character_sheet.png` 各 1 枚）による初期構成から発展し、画質・GPU メモリ上限・編集速度・動的モーション対応を両立するため、**複数シート方式＋ZIP パッケージによる Export / Import** を正式方針とする。
+
+### 9.1 複数シート構成と読み込み戦略
+
+- **シートの役割分担とページ分割**:
+  1. **主シート（`main` -> `character_sheet.png`）**: `base` と全感情の目・口・赤面パッチを格納する。起動・リグ読込時に最優先で即時ロードする。
+  2. **静止アクションシート（`actions_0`, `actions_1`, ... -> `actions_sheet_0.png`, ...）**: 会話ポーズ等の `actions/<id>/base` を格納する。1 ページあたり標準 `2048×2048`（必要時 `4096×4096`）を超過したら縮小せず自動で次ページを追加し、等倍（`scale = 1.0`）を保つ。
+  3. **動的モーション専用シート（`<actionId>` -> `actions/<actionId>_sheet.png`）**: `kind: "sequence"` の連番フレームを格納し、アクション再生時またはバックグラウンドのプリフェッチで遅延ロードする。
+- **レンダラー側の管理とチラつき防止**:
+  - レンダラーはシート画像を `Map<sheetId, CanvasImageSource>` として保持し、リージョン描画時は `region.sheetId`（省略時は `"main"`）から対象シートを引く。
+  - シーケンスアクション等では `sequence.sheetId` または `sequence.sheetImage` からシートを解決する。
+  - 遅延ロード対象のシートが未ロードのあいだに切り替えが要求された場合、非同期ロード完了までは直前の表示ポーズ（または `idle`）を維持し、画面の一時消失やチラつきを防ぐ。
+
+### 9.2 ZIP パッケージ構造（配布フォーマット）
+
+ファイル配布は `mascot-editor` から Export した 1 つの ZIP ファイル（例: `<mascotId>_slot_rig.zip`）を単位とする。
+
+```text
+<mascotId>_slot_rig.zip
+├── slot_rig.json
+├── character_sheet.png
+├── actions_sheet_0.png            # 必要時のみ
+└── actions/
+    ├── walk_sheet.png             # 動的モーション利用時のみ
+    └── jump_sheet.png
+```
+
+- ZIP ルート直下に `slot_rig.json` を配置し、`sheets` マップ（および `sheetImage` / `actions[id].sequence.sheetImage`）が参照するすべての PNG をマニフェスト記載の相対パス通りに格納する。
+- 制作途中の中間キャッシュ（`ai_raw/`, `actions/*_raw.png`, `parts/` 等）は配布 ZIP には含めない。
+
+### 9.3 `mascot-editor` 側 Export 仕様
+
+- Step 4 の配布出力アクションを「ZIP パッケージを Export」とし、`slot_rig.json` と全参照シート PNG（`main`・静止アクションページ・動的アクションシート）をまとめて 1 つの ZIP としてダウンロードできるようにする。
+- `mascot-editor` のローカル読込（Step 1）でも ZIP パッケージの直接読み込みを標準サポートし、従来の `slot_rig.json` ＋ `character_sheet.png` 個別読込も後方互換として残す。
+
+### 9.4 Tonarice 本体側 Import 仕様
+
+- マスコット／衣装管理 UI およびサーバー API へ ZIP ファイルをアップロードすることで、リグ一式を取り込めるようにする。
+- **必須セキュリティ・整合性検証**:
+  1. **パストラバーサル防止（Zip Slip 対策）**: `..`、先頭 `/`、Windows ドライブレター（`C:` 等）、バックスラッシュ `\` を含むエントリ名を即時拒否する。
+  2. **Zip Bomb 対策**: ZIP 内のエントリ数上限、展開後合計サイズ上限、および異常な圧縮比を検知して拒否する。
+  3. **ファイル種別・参照整合性検証**: ルートの `slot_rig.json` と PNG ファイルのみを許可し、すべての PNG にマジックバイト検証を行う。また `slot_rig.json` の `sheetImage` / `sheets` / `sequence.sheetImage` が指す画像がすべて ZIP 内に実在することを検証する（未参照・余剰な不正ファイルは配置しない）。
+- **取り込み後のリグデータ整備**:
+  1. 検証済みエントリをマスコットストレージ配下の一時ステージングディレクトリへ展開する。
+  2. 対象衣装の `outfits/<outfitId>/slot_rig/`（またはレガシー構成の `slot_rig/`）へ原子的に差し替え反映し、旧構成で残っていた不要シート PNG をクリーンアップする。
+  3. `mascot_config.json` 内の該当衣装 `assets.outfits[i].slotRig`（および互換構成時はルート `slotRig`）について、`format`, `manifestPath`, `sheetImagePath`（主シート互換）、`updatedAt` を整備・同期する。

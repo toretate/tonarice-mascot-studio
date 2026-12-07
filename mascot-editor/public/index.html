@@ -31,8 +31,8 @@
         </nav>
 
         <div class="topbar-group topbar-actions">
-            <button id="import-bundle-btn" type="button" class="btn-quiet" title="slot_rig.json と character_sheet.png をローカルから読み込み">バンドル読込</button>
-            <input id="bundle-input" type="file" multiple accept=".json,.png" hidden>
+            <button id="import-bundle-btn" type="button" class="btn-quiet" title="ZIP パッケージ、または slot_rig.json + character_sheet.png を読み込み">ZIP / バンドル読込</button>
+            <input id="bundle-input" type="file" multiple accept=".zip,.json,.png" hidden>
             <span id="dirty-badge" class="dirty-badge" hidden>未保存</span>
             <button id="save-rig-btn" type="button" class="btn-primary" disabled>リグ保存</button>
         </div>
@@ -104,9 +104,12 @@
                     <h1 id="sheet-dialog-title">パーツシート確認</h1>
                     <p id="sheet-dialog-meta" class="dialog-meta"></p>
                 </div>
-                <form method="dialog">
-                    <button type="submit" class="btn-quiet" autofocus>閉じる</button>
-                </form>
+                <div class="row-inline">
+                    <select id="sheet-select" aria-label="表示するシート" hidden></select>
+                    <form method="dialog">
+                        <button type="submit" class="btn-quiet" autofocus>閉じる</button>
+                    </form>
+                </div>
             </header>
             <div class="dialog-body">
                 <div class="sheet-canvas-wrap">
@@ -115,6 +118,78 @@
                 </div>
                 <pre id="sheet-json-view" class="sheet-json-view" tabindex="0"></pre>
             </div>
+        </div>
+    </dialog>
+
+    <dialog id="prompt-dialog" closedby="any" aria-labelledby="prompt-dialog-title">
+        <div class="dialog-shell prompt-dialog-shell">
+            <header class="dialog-header">
+                <div>
+                    <h1 id="prompt-dialog-title">プロンプト詳細設定・AI 相談</h1>
+                    <p id="prompt-dialog-meta" class="dialog-meta"></p>
+                </div>
+                <form method="dialog">
+                    <button type="submit" class="btn-quiet">閉じる</button>
+                </form>
+            </header>
+            <div class="prompt-dialog-body">
+                <section class="prompt-assist-pane" aria-label="AI 相談設定">
+                    <h2 class="pane-heading">AI に相談して作成・改善（Cloud AI / ローカル LLM）</h2>
+                    <label class="field-label">
+                        相談先 AI / LLM
+                        <select id="prompt-llm-provider">
+                            <option value="gemini">Cloud AI: Gemini (gemini-2.5-flash)</option>
+                            <option value="openai">Cloud AI: OpenAI (gpt-4o-mini)</option>
+                            <option value="openrouter">Cloud AI: OpenRouter</option>
+                            <option value="lmstudio">ローカル LLM: LM Studio (127.0.0.1:1234)</option>
+                            <option value="ollama">ローカル LLM: Ollama (127.0.0.1:11434)</option>
+                        </select>
+                    </label>
+                    <div class="field-grid">
+                        <label class="field-label">
+                            モデル名（空=既定 / 自動検出）
+                            <input id="prompt-llm-model" type="text" placeholder="空欄で既定モデル" maxlength="100">
+                        </label>
+                        <label id="prompt-llm-url-wrap" class="field-label" hidden>
+                            ローカル接続先 URL（任意）
+                            <input id="prompt-llm-url" type="text" placeholder="http://127.0.0.1:1234" maxlength="200">
+                        </label>
+                    </div>
+                    <label class="field-label">
+                        動きイメージ・改善要望（日本語 OK・アクション毎に保存）
+                        <textarea id="prompt-idea-input" rows="4" placeholder="例: 杖をくるっと回してキラキラした光の魔法を放ち、最後に可愛く元の立ち姿に戻る。背景は真っ白のまま。"></textarea>
+                    </label>
+                    <div class="row-inline">
+                        <button id="prompt-assist-run-btn" type="button" class="btn-primary">AI に相談してプロンプト作成・改善</button>
+                        <button id="prompt-load-preset-btn" type="button" class="btn-quiet" hidden>プリセット既定文を読み込む</button>
+                    </div>
+                    <p id="prompt-assist-status" class="sub-note" role="status" aria-live="polite"></p>
+                    <div id="prompt-assist-advice" class="prompt-advice-box" hidden>
+                        <p id="prompt-assist-notes" class="prompt-advice-text"></p>
+                        <div id="prompt-assist-rec-row" class="row-inline" hidden>
+                            <span id="prompt-assist-rec-meta" class="sub-note"></span>
+                            <button id="prompt-apply-rec-btn" type="button" class="btn-quiet">推奨設定を反映</button>
+                        </div>
+                    </div>
+                </section>
+
+                <section class="prompt-editor-pane" aria-label="プロンプト本文編集">
+                    <div class="field-label-row">
+                        <h2 class="pane-heading">保存されるプロンプト本文（アクション毎）</h2>
+                        <span id="prompt-char-count" class="sub-note">0 文字</span>
+                    </div>
+                    <p class="sub-note">この内容は <code>slot_rig.json</code> の該当アクションへ保存され、再生成や微調整で再利用されます。</p>
+                    <textarea id="prompt-body-input" class="prompt-body-textarea" rows="13" maxlength="8000" placeholder="ここに生成用プロンプトを入力するか、左側の AI 相談で自動生成できます。"></textarea>
+                </section>
+            </div>
+            <footer class="prompt-dialog-footer">
+                <button id="prompt-clear-btn" type="button" class="btn-quiet">クリア</button>
+                <div class="row-inline">
+                    <button id="prompt-cancel-btn" type="button" class="btn-quiet">キャンセル</button>
+                    <button id="prompt-apply-btn" type="button" class="btn-quiet">適用（未保存）</button>
+                    <button id="prompt-apply-save-btn" type="button" class="btn-primary">適用してリグ保存</button>
+                </div>
+            </footer>
         </div>
     </dialog>
 </body>

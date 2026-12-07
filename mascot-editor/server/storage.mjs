@@ -17,6 +17,11 @@ import {
     isValidRegionName,
     resolveContainedPath,
 } from './config.mjs';
+import {
+    buildSlotRigZipBuffer,
+    collectManifestSheetPaths,
+    parseAndValidateSlotRigZip,
+} from './zip-package.mjs';
 
 /**
  * クエリ文字列・フラグメントを取り除いた純粋な URL パス部分を返す。
@@ -293,7 +298,7 @@ export function createLocalMascotStorage(workspaceDir = DEFAULT_WORKSPACE_DIR) {
         atomicWriteFileSync(paths.mascotConfigPath, JSON.stringify(updated, null, 4));
     }
 
-    /** 現在の slot_rig 状態をクライアント返却用ペイロードへ整形する。 */
+    /** 現在の slot_rig 状態をクライアント返却用ペイロードへ整形する（複数シート URL マップ＆動画キャッシュ情報含む）。 */
     function readSlotRigPayload(mascotId) {
         const paths = resolveMascotPaths(mascotId);
         if (!fs.existsSync(paths.manifestPath)) {
@@ -303,7 +308,9 @@ export function createLocalMascotStorage(workspaceDir = DEFAULT_WORKSPACE_DIR) {
                 mascotId,
                 manifest: null,
                 sheetImageUrl: null,
+                sheetUrls: {},
                 manifestUrl: null,
+                cachedMotionSources: {},
             };
         }
         const manifest = JSON.parse(fs.readFileSync(paths.manifestPath, 'utf8'));
@@ -311,14 +318,145 @@ export function createLocalMascotStorage(workspaceDir = DEFAULT_WORKSPACE_DIR) {
             ? Math.trunc(fs.statSync(paths.sheetImagePath).mtimeMs)
             : Date.now();
 
+        const sheetUrls = {};
+        const addSheetUrl = (sheetId, relPath) => {
+            if (!sheetId || typeof relPath !== 'string' || !relPath.trim()) return;
+            const cleanRel = relPath.trim().replace(/^\/+/, '');
+            const abs = resolveContainedPath(paths.rigDir, cleanRel);
+            if (!abs || !fs.existsSync(abs)) return;
+            const fileVer = Math.trunc(fs.statSync(abs).mtimeMs);
+            sheetUrls[sheetId] = `${paths.publicPrefix}/slot_rig/${cleanRel}?v=${fileVer}`;
+        };
+
+        addSheetUrl('main', String(manifest?.sheetImage || 'character_sheet.png'));
+        if (manifest?.sheets && typeof manifest.sheets === 'object' && !Array.isArray(manifest.sheets)) {
+            for (const [sid, info] of Object.entries(manifest.sheets)) {
+                if (info && typeof info === 'object') {
+                    addSheetUrl(sid, info.image);
+                }
+            }
+        }
+        if (manifest?.actions && typeof manifest.actions === 'object' && !Array.isArray(manifest.actions)) {
+            for (const [aid, act] of Object.entries(manifest.actions)) {
+                if (act && typeof act === 'object' && act.sequence && typeof act.sequence === 'object') {
+                    const sid = String(act.sequence.sheetId || aid);
+                    addSheetUrl(sid, act.sequence.sheetImage);
+                }
+            }
+        }
+
+        // ローカル保存済みの動的モーション動画／生シート有無を収集（API 再課金なしの再生成 UI 向け）
+        const cachedMotionSources = {};
+        const motionCacheDir = path.join(paths.rigDir, 'ai_raw', 'motion');
+        if (fs.existsSync(motionCacheDir)) {
+            for (const entry of fs.readdirSync(motionCacheDir, { withFileTypes: true })) {
+                if (!entry.isFile()) continue;
+                const videoMatch = entry.name.match(/^([a-zA-Z0-9_-]+)_video\.(mp4|webm|mov|mkv|avi|m4v)$/i);
+                if (videoMatch) {
+                    const aid = videoMatch[1];
+                    cachedMotionSources[aid] = { ...(cachedMotionSources[aid] || {}), hasVideo: true };
+                    continue;
+                }
+                const gridMatch = entry.name.match(/^([a-zA-Z0-9_-]+)_grid_raw\.png$/i);
+                if (gridMatch) {
+                    const aid = gridMatch[1];
+                    cachedMotionSources[aid] = { ...(cachedMotionSources[aid] || {}), hasGrid: true };
+                }
+            }
+        }
+
         return {
             success: true,
             exists: true,
             mascotId,
             manifest,
-            sheetImageUrl: `${paths.sheetImageBaseUrl}?v=${version}`,
+            sheetImageUrl: sheetUrls.main || `${paths.sheetImageBaseUrl}?v=${version}`,
+            sheetUrls,
             manifestUrl: `${paths.manifestUrl}?v=${version}`,
+            cachedMotionSources,
         };
+    }
+
+    /** 現在の slot_rig 一式（slot_rig.json と全参照シート PNG）を ZIP バイナリとして Export する。 */
+    function exportSlotRigZip(mascotId) {
+        const paths = resolveMascotPaths(mascotId);
+        if (!fs.existsSync(paths.manifestPath)) {
+            throw new HttpError(404, 'エクスポート対象のスロットリグがまだ作成されていません。');
+        }
+        const manifest = validateSlotRigManifest(JSON.parse(fs.readFileSync(paths.manifestPath, 'utf8')));
+        const buffer = buildSlotRigZipBuffer(paths.rigDir, manifest);
+        return {
+            filename: `${mascotId}_slot_rig.zip`,
+            buffer,
+            sheetCount: collectManifestSheetPaths(manifest).length,
+        };
+    }
+
+    /** 配布用 ZIP パッケージを検証・ステージング展開し、slot_rig/ へ反映・旧シート掃除する。 */
+    function importSlotRigZip(mascotId, zipBuffer) {
+        const paths = resolveMascotPaths(mascotId);
+        if (!fs.existsSync(paths.mascotConfigPath)) {
+            throw new HttpError(404, '指定したマスコットが見つかりません。');
+        }
+        const { manifest, sheetFiles } = parseAndValidateSlotRigZip(zipBuffer, validateSlotRigManifest);
+        const normalizedManifest = {
+            ...manifest,
+            format: String(manifest.format || RIG_VERSION),
+            sheetImage: String(manifest.sheetImage || 'character_sheet.png'),
+        };
+
+        fs.mkdirSync(paths.rigDir, { recursive: true });
+        const stagingDir = path.join(paths.rigDir, `.import_staging_${crypto.randomUUID()}`);
+        try {
+            fs.mkdirSync(stagingDir, { recursive: true });
+            for (const [relPath, pngBuf] of sheetFiles.entries()) {
+                const stagedFile = resolveContainedPath(stagingDir, relPath);
+                if (!stagedFile) {
+                    throw new HttpError(400, `不正な展開パスです: ${relPath}`);
+                }
+                fs.mkdirSync(path.dirname(stagedFile), { recursive: true });
+                fs.writeFileSync(stagedFile, pngBuf);
+            }
+            fs.writeFileSync(
+                path.join(stagingDir, 'slot_rig.json'),
+                JSON.stringify(normalizedManifest, null, 4),
+                'utf8',
+            );
+
+            // ステージング検証完了後に本番 slot_rig/ へ各シートとマニフェストを反映する
+            const keepRelSet = new Set(sheetFiles.keys());
+            for (const [relPath, pngBuf] of sheetFiles.entries()) {
+                const targetFile = resolveContainedPath(paths.rigDir, relPath);
+                if (!targetFile) {
+                    throw new HttpError(400, `不正な保存先パスです: ${relPath}`);
+                }
+                atomicWriteFileSync(targetFile, pngBuf);
+            }
+            atomicWriteFileSync(paths.manifestPath, JSON.stringify(normalizedManifest, null, 4));
+
+            // 旧構成の未参照シート PNG を掃除する（ai_raw/ はキャッシュとして維持）
+            for (const entry of fs.readdirSync(paths.rigDir, { withFileTypes: true })) {
+                if (entry.isFile() && entry.name.toLowerCase().endsWith('.png') && !keepRelSet.has(entry.name)) {
+                    if (entry.name !== 'orig_standing.png') {
+                        fs.rmSync(path.join(paths.rigDir, entry.name), { force: true });
+                    }
+                }
+            }
+            const actionsDir = path.join(paths.rigDir, 'actions');
+            if (fs.existsSync(actionsDir)) {
+                for (const entry of fs.readdirSync(actionsDir, { withFileTypes: true })) {
+                    const rel = `actions/${entry.name}`;
+                    if (entry.isFile() && entry.name.toLowerCase().endsWith('.png') && !keepRelSet.has(rel)) {
+                        fs.rmSync(path.join(actionsDir, entry.name), { force: true });
+                    }
+                }
+            }
+            fs.rmSync(path.join(paths.rigDir, 'parts'), { recursive: true, force: true });
+            syncMascotConfigSlotRig(mascotId, normalizedManifest);
+            return readSlotRigPayload(mascotId);
+        } finally {
+            fs.rmSync(stagingDir, { recursive: true, force: true });
+        }
     }
 
     /** slot_rig.json を保存し、mascot_config.json を同期する。 */
@@ -402,6 +540,8 @@ export function createLocalMascotStorage(workspaceDir = DEFAULT_WORKSPACE_DIR) {
         readSlotRigPayload,
         saveSlotRigManifest,
         importSlotRigBundle,
+        exportSlotRigZip,
+        importSlotRigZip,
         resolveStandingImageForBase,
     };
 }

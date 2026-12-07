@@ -95,10 +95,34 @@ def load_rig_manifest(rig_dir: Path) -> dict[str, Any]:
 
 
 def _load_raw_regions(rig_dir: Path, manifest: dict[str, Any]) -> dict[str, tuple[np.ndarray, dict[str, int]]]:
-    """parts/ キャッシュ（または既存アトラスからの復元）より全リージョン BGRA を読み込む。"""
+    """parts/ キャッシュ（または既存単一／複数シートからの復元）より全リージョン BGRA を読み込む。"""
     regions = manifest.get("regions", {})
-    atlas_bgra: np.ndarray | None = None
+    sheets_meta = manifest.get("sheets") if isinstance(manifest.get("sheets"), dict) else {}
+    default_sheet_rel = str(manifest.get("sheetImage") or manifest.get("atlasImage") or "character_sheet.png")
+    loaded_sheets: dict[str, np.ndarray] = {}
     raw_regions: dict[str, tuple[np.ndarray, dict[str, int]]] = {}
+
+    def _resolve_sheet_bgra(sheet_id: str) -> np.ndarray:
+        if sheet_id in loaded_sheets:
+            return loaded_sheets[sheet_id]
+        sheet_entry = sheets_meta.get(sheet_id) if isinstance(sheets_meta, dict) else None
+        rel_path = (
+            str(sheet_entry.get("image") or default_sheet_rel)
+            if isinstance(sheet_entry, dict)
+            else default_sheet_rel
+        )
+        # パストラバーサル防止のため rig_dir 配下であることを検証
+        rig_root = rig_dir.resolve()
+        sheet_path = (rig_root / rel_path).resolve()
+        try:
+            sheet_path.relative_to(rig_root)
+        except ValueError as exc:
+            raise SecurityPathError(f"パーツシートパスが許可範囲外です: {rel_path}") from exc
+        if not sheet_path.is_file():
+            raise InvalidInputError(f"パーツシート画像が見つかりません: {sheet_path}")
+        bgra = load_validated_rgba(sheet_path).bgra
+        loaded_sheets[sheet_id] = bgra
+        return bgra
 
     for rname, meta in regions.items():
         clean_name = validate_region_name(str(rname))
@@ -116,14 +140,9 @@ def _load_raw_regions(rig_dir: Path, manifest: dict[str, Any]) -> dict[str, tupl
             raw_regions[clean_name] = (patch, cbox)
             continue
 
-        # キャッシュ未生成の既存リグ（demo 等）は character_sheet.png から切り出して復元する
-        if atlas_bgra is None:
-            sheet_name = Path(str(manifest.get("sheetImage") or manifest.get("atlasImage") or "character_sheet.png")).name
-            sheet_path = rig_dir / sheet_name
-            if not sheet_path.is_file():
-                raise InvalidInputError(f"パーツシート画像が見つかりません: {sheet_path}")
-            atlas_bgra = load_validated_rgba(sheet_path).bgra
-
+        # キャッシュ未生成の既存リグは該当シートから切り出して復元する
+        sheet_id = str(meta.get("sheetId") or "main")
+        atlas_bgra = _resolve_sheet_bgra(sheet_id)
         abox = meta.get("sheet") or meta.get("atlas") or {}
         ax, ay = int(abox.get("x", 0)), int(abox.get("y", 0))
         aw, ah = int(abox.get("w", 0)), int(abox.get("h", 0))
@@ -138,31 +157,15 @@ def _load_raw_regions(rig_dir: Path, manifest: dict[str, Any]) -> dict[str, tupl
     return raw_regions
 
 
-def repack_slot_rig(
-    rig_dir: Path,
-    manifest: dict[str, Any],
-    raw_regions: dict[str, tuple[np.ndarray, dict[str, int]]],
-    *,
-    auto_fit: bool = True,
-    atlas_scale: float | None = None,
-) -> dict[str, Any]:
-    """全リージョンをパーツシートへ再パッキングし、画像と JSON を原子保存する。"""
-    rig_dir.mkdir(parents=True, exist_ok=True)
-    if atlas_scale is not None:
-        trials = [(2048, float(atlas_scale))]
-    elif auto_fit:
-        trials = [(2048, 1.0), (4096, 1.0), *((4096, scale) for scale in DEFAULT_SCALE_LADDER)]
-    else:
-        trials = [(2048, 1.0)]
-
-    atlas_bgra: np.ndarray | None = None
-    atlas_placements: dict[str, dict[str, int]] | None = None
-    chosen_scale = 1.0
+def _pack_single_page_with_trials(
+    region_subset: dict[str, tuple[np.ndarray, dict[str, int]]],
+    trials: list[tuple[int, float]],
+) -> tuple[np.ndarray, dict[str, dict[str, int]], float]:
+    """指定リージョン群を候補サイズ・スケール順で単一シートへパッキングする。"""
     last_err: Exception | None = None
-
     for max_size, sc in trials:
         packed_inputs: dict[str, np.ndarray] = {}
-        for rname, (arr, _cbox) in raw_regions.items():
+        for rname, (arr, _cbox) in region_subset.items():
             if abs(sc - 1.0) > 1e-4:
                 nh_r = max(4, int(round(arr.shape[0] * sc)))
                 nw_r = max(4, int(round(arr.shape[1] * sc)))
@@ -171,28 +174,215 @@ def repack_slot_rig(
                 packed_inputs[rname] = arr
         try:
             atlas_bgra, atlas_placements = pack_regions_to_atlas(packed_inputs, pad=2, max_size=max_size)
-            chosen_scale = float(sc)
-            break
+            return atlas_bgra, atlas_placements, float(sc)
         except ValueError as exc:
             last_err = exc
+    raise InvalidInputError(str(last_err or "パーツシートのパッキングに失敗しました。"))
 
-    if atlas_bgra is None or atlas_placements is None:
-        raise InvalidInputError(str(last_err or "パーツシートのパッキングに失敗しました。"))
 
+def _pack_regions_into_multi_pages(
+    region_subset: dict[str, tuple[np.ndarray, dict[str, int]]],
+    *,
+    page_max_size: int = 2048,
+) -> list[tuple[np.ndarray, dict[str, dict[str, int]], float]]:
+    """指定リージョン群を等倍 (scale=1.0) を保ちながら page_max_size 単位で複数ページへ自動分割パッキングする。"""
+    if not region_subset:
+        return []
+
+    # 面積の大きいパッチから順にページへ貪欲詰めしてページ数を最小化する
+    ordered_names = sorted(
+        region_subset.keys(),
+        key=lambda k: (region_subset[k][0].shape[0] * region_subset[k][0].shape[1], region_subset[k][0].shape[0]),
+        reverse=True,
+    )
+    pages: list[tuple[np.ndarray, dict[str, dict[str, int]], float]] = []
+    remaining = list(ordered_names)
+
+    while remaining:
+        current_batch: dict[str, np.ndarray] = {}
+        best_atlas: np.ndarray | None = None
+        best_placements: dict[str, dict[str, int]] | None = None
+        next_remaining: list[str] = []
+
+        for rname in remaining:
+            arr = region_subset[rname][0]
+            trial_batch = {**current_batch, rname: arr}
+            try:
+                atlas_bgra, placements = pack_regions_to_atlas(trial_batch, pad=2, max_size=page_max_size)
+                current_batch = trial_batch
+                best_atlas = atlas_bgra
+                best_placements = placements
+            except ValueError:
+                next_remaining.append(rname)
+
+        if best_atlas is None or best_placements is None:
+            # 単体で page_max_size を超える巨大パッチがある場合は 4096 等倍へフォールバック
+            first_name = remaining[0]
+            atlas_bgra, placements, sc = _pack_single_page_with_trials(
+                {first_name: region_subset[first_name]},
+                [(4096, 1.0), *((4096, s) for s in DEFAULT_SCALE_LADDER)],
+            )
+            pages.append((atlas_bgra, placements, sc))
+            remaining = remaining[1:]
+            continue
+
+        pages.append((best_atlas, best_placements, 1.0))
+        remaining = next_remaining
+
+    return pages
+
+
+def _collect_existing_sequence_sheets(rig_dir: Path, manifest: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """既存の動的モーション（kind=sequence）専用シート定義を sheets マップ向けに収集する。"""
+    seq_sheets: dict[str, dict[str, Any]] = {}
+    actions = manifest.get("actions")
+    if not isinstance(actions, dict):
+        return seq_sheets
+    rig_root = rig_dir.resolve()
+    for aid, act in actions.items():
+        if not isinstance(act, dict) or act.get("kind") != "sequence":
+            continue
+        seq = act.get("sequence")
+        if not isinstance(seq, dict):
+            continue
+        rel_img = str(seq.get("sheetImage") or "").strip().replace("\\", "/")
+        if not rel_img:
+            continue
+        candidate = (rig_root / rel_img).resolve()
+        try:
+            candidate.relative_to(rig_root)
+        except ValueError:
+            continue
+        if not candidate.is_file():
+            continue
+        sheet_id = str(seq.get("sheetId") or aid)
+        size_obj = seq.get("sheetSize") if isinstance(seq.get("sheetSize"), dict) else {}
+        seq_sheets[sheet_id] = {
+            "image": rel_img,
+            "width": int(size_obj.get("width", 0)),
+            "height": int(size_obj.get("height", 0)),
+            "scale": float(seq.get("sheetScale", 1.0)),
+            "role": "sequence",
+        }
+    return seq_sheets
+
+
+def repack_slot_rig(
+    rig_dir: Path,
+    manifest: dict[str, Any],
+    raw_regions: dict[str, tuple[np.ndarray, dict[str, int]]],
+    *,
+    auto_fit: bool = True,
+    atlas_scale: float | None = None,
+    page_max_size: int = 2048,
+) -> dict[str, Any]:
+    """全リージョンを単一または複数パーツシートへ等倍優先で再パッキングし、画像と JSON を原子保存する。"""
+    rig_dir.mkdir(parents=True, exist_ok=True)
     # 劣化防止のため、未保存キャッシュも含めて parts/ へ保持する
     for rname, (arr, _cbox) in raw_regions.items():
         cache_file = _parts_cache_path(rig_dir, rname)
         if not cache_file.is_file():
             save_png_atomic(cache_file, arr)
 
-    ah, aw = atlas_bgra.shape[:2]
-    sheet_image_name = "character_sheet.png"
-    save_png_atomic(rig_dir / sheet_image_name, atlas_bgra)
+    action_regions = {k: v for k, v in raw_regions.items() if k.startswith("actions/")}
+    main_regions = {k: v for k, v in raw_regions.items() if not k.startswith("actions/")}
+
+    sheets_meta: dict[str, dict[str, Any]] = {}
+    region_sheet_assignments: dict[str, tuple[str, dict[str, int]]] = {}
+    used_action_sheet_files: set[str] = set()
+
+    # 1. 明示スケール未指定かつ全リージョンが 2048x2048 等倍に収まるなら main 1 枚へ集約
+    packed_single_main = False
+    if atlas_scale is None and auto_fit:
+        try:
+            atlas_bgra, placements, chosen_scale = _pack_single_page_with_trials(raw_regions, [(page_max_size, 1.0)])
+            sheet_image_name = "character_sheet.png"
+            save_png_atomic(rig_dir / sheet_image_name, atlas_bgra)
+            ah, aw = atlas_bgra.shape[:2]
+            sheets_meta["main"] = {
+                "image": sheet_image_name,
+                "width": int(aw),
+                "height": int(ah),
+                "scale": float(chosen_scale),
+                "role": "base_emotions",
+            }
+            for rname, ap in placements.items():
+                region_sheet_assignments[rname] = ("main", ap)
+            packed_single_main = True
+        except InvalidInputError:
+            packed_single_main = False
+
+    if not packed_single_main:
+        if atlas_scale is None and auto_fit and action_regions and main_regions:
+            # 2. 複数シート方式: main (base+感情) と actions_0, actions_1, ... (静止アクション) へ分離して等倍維持
+            main_trials = [(page_max_size, 1.0), (4096, 1.0), *((4096, sc) for sc in DEFAULT_SCALE_LADDER)]
+            main_atlas, main_placements, main_scale = _pack_single_page_with_trials(main_regions, main_trials)
+            sheet_image_name = "character_sheet.png"
+            save_png_atomic(rig_dir / sheet_image_name, main_atlas)
+            ah, aw = main_atlas.shape[:2]
+            sheets_meta["main"] = {
+                "image": sheet_image_name,
+                "width": int(aw),
+                "height": int(ah),
+                "scale": float(main_scale),
+                "role": "base_emotions",
+            }
+            for rname, ap in main_placements.items():
+                region_sheet_assignments[rname] = ("main", ap)
+
+            action_pages = _pack_regions_into_multi_pages(action_regions, page_max_size=page_max_size)
+            for page_idx, (page_atlas, page_placements, page_scale) in enumerate(action_pages):
+                page_id = f"actions_{page_idx}"
+                page_file = f"actions_sheet_{page_idx}.png"
+                used_action_sheet_files.add(page_file)
+                save_png_atomic(rig_dir / page_file, page_atlas)
+                ph, pw = page_atlas.shape[:2]
+                sheets_meta[page_id] = {
+                    "image": page_file,
+                    "width": int(pw),
+                    "height": int(ph),
+                    "scale": float(page_scale),
+                    "role": "static_actions",
+                }
+                for rname, ap in page_placements.items():
+                    region_sheet_assignments[rname] = (page_id, ap)
+            chosen_scale = main_scale
+        else:
+            # 3. 単一ページ試行（明示 atlas_scale 指定時または静止アクション分離対象外）
+            if atlas_scale is not None:
+                trials = [(page_max_size, float(atlas_scale))]
+            elif auto_fit:
+                trials = [(page_max_size, 1.0), (4096, 1.0), *((4096, sc) for sc in DEFAULT_SCALE_LADDER)]
+            else:
+                trials = [(page_max_size, 1.0)]
+            atlas_bgra, placements, chosen_scale = _pack_single_page_with_trials(raw_regions, trials)
+            sheet_image_name = "character_sheet.png"
+            save_png_atomic(rig_dir / sheet_image_name, atlas_bgra)
+            ah, aw = atlas_bgra.shape[:2]
+            sheets_meta["main"] = {
+                "image": sheet_image_name,
+                "width": int(aw),
+                "height": int(ah),
+                "scale": float(chosen_scale),
+                "role": "base_emotions",
+            }
+            for rname, ap in placements.items():
+                region_sheet_assignments[rname] = ("main", ap)
+
+    # 不要になった旧 actions_sheet_*.png を掃除する
+    for old_page in rig_dir.glob("actions_sheet_*.png"):
+        if old_page.name not in used_action_sheet_files:
+            old_page.unlink(missing_ok=True)
+
+    # 既存の動的モーション（sequence）専用シートを sheets マップへ引き継ぐ
+    for seq_sid, seq_info in _collect_existing_sequence_sheets(rig_dir, manifest).items():
+        if seq_sid not in sheets_meta:
+            sheets_meta[seq_sid] = seq_info
 
     regions_meta: dict[str, Any] = {}
     for rname, (_arr, cbox) in raw_regions.items():
-        ap = atlas_placements[rname]
-        regions_meta[rname] = {
+        sid, ap = region_sheet_assignments[rname]
+        entry: dict[str, Any] = {
             "sheet": {"x": int(ap["x"]), "y": int(ap["y"]), "w": int(ap["w"]), "h": int(ap["h"])},
             "canvasPos": {
                 "x": int(cbox["x"]),
@@ -201,7 +391,11 @@ def repack_slot_rig(
                 "h": int(cbox["h"]),
             },
         }
+        if sid != "main" or len(sheets_meta) > 1:
+            entry["sheetId"] = sid
+        regions_meta[rname] = entry
 
+    main_info = sheets_meta["main"]
     updated = dict(manifest)
     updated.pop("atlasImage", None)
     updated.pop("atlasFile", None)
@@ -209,9 +403,10 @@ def repack_slot_rig(
     updated.pop("atlasScale", None)
     updated["schemaVersion"] = int(manifest.get("schemaVersion", 1))
     updated["format"] = "tonarice_slot_rig_v1"
-    updated["sheetImage"] = sheet_image_name
-    updated["sheetSize"] = {"width": int(aw), "height": int(ah)}
+    updated["sheetImage"] = str(main_info["image"])
+    updated["sheetSize"] = {"width": int(main_info["width"]), "height": int(main_info["height"])}
     updated["sheetScale"] = float(chosen_scale)
+    updated["sheets"] = sheets_meta
     updated["regions"] = regions_meta
     if "lipSyncDefault" not in updated:
         updated["lipSyncDefault"] = {"includeClose": False, "frames": ["open2", "open"]}

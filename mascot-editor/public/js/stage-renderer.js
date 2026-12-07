@@ -122,16 +122,57 @@ export class StageRenderer {
         ctx.restore();
     }
 
-    #drawRegionToLogical(tctx, sheetImg, manifest, regionName, alpha = 1.0) {
+    #resolveSheetImage(state, sheetId = 'main') {
+        if (state?.sheetImages instanceof Map) {
+            const hit = state.sheetImages.get(sheetId);
+            if (hit) return hit;
+        }
+        return state?.sheetImage || null;
+    }
+
+    #drawRegionToLogical(tctx, sheetImgOrState, manifest, regionName, alpha = 1.0) {
         if (!regionName) return;
         const reg = manifest.regions?.[regionName];
         if (!reg) return;
         const a = reg.sheet;
         const c = reg.canvasPos;
         if (!a || !c) return;
+        const sheetId = reg.sheetId || 'main';
+        const sheetImg = sheetImgOrState && typeof sheetImgOrState === 'object' && 'sheetImages' in sheetImgOrState
+            ? this.#resolveSheetImage(sheetImgOrState, sheetId)
+            : sheetImgOrState;
+        if (!sheetImg) return;
         tctx.save();
         tctx.globalAlpha = alpha;
         tctx.drawImage(sheetImg, a.x, a.y, a.w, a.h, c.x, c.y, c.w, c.h);
+        tctx.restore();
+    }
+
+    #resolveSequenceFrameIndex(seq, sec) {
+        const frames = seq?.frames || [];
+        const total = frames.length;
+        if (total <= 1) return 0;
+        const fps = Math.max(1, Number(seq?.fps) || 10);
+        const rawIdx = Math.floor(Math.max(0, sec) * fps);
+        const loopMode = seq?.loop || 'cycle';
+        if (loopMode === 'oneshot') {
+            return Math.min(total - 1, rawIdx % (total + Math.max(2, Math.round(fps * 0.4))));
+        }
+        if (loopMode === 'pingpong') {
+            const span = (total - 1) * 2;
+            const pos = rawIdx % span;
+            return pos < total ? pos : span - pos;
+        }
+        return rawIdx % total;
+    }
+
+    #drawSequenceFrame(tctx, sheetImg, frame, alpha = 1.0) {
+        if (!sheetImg || !frame?.sheet || !frame?.canvasPos) return;
+        const s = frame.sheet;
+        const c = frame.canvasPos;
+        tctx.save();
+        tctx.globalAlpha = alpha;
+        tctx.drawImage(sheetImg, s.x, s.y, s.w, s.h, c.x, c.y, c.w, c.h);
         tctx.restore();
     }
 
@@ -175,11 +216,11 @@ export class StageRenderer {
     }
 
     #drawFace(ctx, state, emotion, eyeClosed, mouthKey) {
-        this.#drawRegionToLogical(ctx, state.sheetImage, state.manifest, emotion.face_tint);
+        this.#drawRegionToLogical(ctx, state, state.manifest, emotion.face_tint);
         const eyeReg = eyeClosed ? emotion.eye_close : emotion.eye_open;
-        this.#drawRegionToLogical(ctx, state.sheetImage, state.manifest, eyeReg || emotion.eye_open, 1.0);
+        this.#drawRegionToLogical(ctx, state, state.manifest, eyeReg || emotion.eye_open, 1.0);
         const mouthReg = emotion[mouthKey] || emotion.mouth_open || emotion.mouth_close;
-        this.#drawRegionToLogical(ctx, state.sheetImage, state.manifest, mouthReg, 1.0);
+        this.#drawRegionToLogical(ctx, state, state.manifest, mouthReg, 1.0);
     }
 
     renderEmotionPreview(ctx, emotionId, now) {
@@ -202,7 +243,7 @@ export class StageRenderer {
 
         ctx.save();
         ctx.setTransform(scale, 0, 0, scale, width / 2 - cx * scale, height / 2 - cy * scale);
-        this.#drawRegionToLogical(ctx, sheetImage, manifest, 'base');
+        this.#drawRegionToLogical(ctx, state, manifest, 'base');
         this.#drawFace(ctx, state, emotion, eyeClosed, mouthKey);
         ctx.restore();
     }
@@ -223,36 +264,50 @@ export class StageRenderer {
         const actionDef = manifest.actions?.[actId] || { baseRegion: 'base' };
         const emoDef = manifest.emotions?.[emoId] || {};
 
-        // オニオンスキン (Step 3 比較用に待機ポーズを半透明背面描画)
-        if (state.onionSkin && actId !== 'idle' && manifest.actions?.idle?.baseRegion) {
-            this.#drawRegionToLogical(octx, state.sheetImage, manifest, manifest.actions.idle.baseRegion, state.onionOpacity);
-        }
+        const seq = actionDef.kind === 'sequence' ? actionDef.sequence : null;
+        const seqFrames = Array.isArray(seq?.frames) ? seq.frames : [];
+        const seqSheetId = seq?.sheetId || actId;
+        const seqImg = seq ? this.#resolveSheetImage(state, seqSheetId) : null;
 
-        this.#drawRegionToLogical(octx, state.sheetImage, manifest, actionDef.baseRegion || 'base', 1.0);
-        const face = normalizeFaceRect(manifest.faceRect);
-        const { x = 0, y = 0, scale: faceScale = 1, rotation: faceRotation = 0 } = actionDef.faceTransform || {};
-        const offsetX = Number.isFinite(x) ? x : 0;
-        const offsetY = Number.isFinite(y) ? y : 0;
-        const factor = face && Number.isFinite(faceScale) && faceScale > 0 ? faceScale : 1;
-        const rotationDeg = face && Number.isFinite(faceRotation) ? faceRotation : 0;
-        const centerX = face ? face.x + face.width / 2 : 0;
-        const centerY = face ? face.y + face.height / 2 : 0;
-        if (offsetX || offsetY || factor !== 1 || rotationDeg !== 0) {
-            const rad = (rotationDeg * Math.PI) / 180;
-            const cos = rotationDeg === 0 ? 1 : Math.cos(rad);
-            const sin = rotationDeg === 0 ? 0 : Math.sin(rad);
-            const a = factor * cos;
-            const b = factor * sin;
-            const c = rotationDeg === 0 ? 0 : -factor * sin;
-            const d = factor * cos;
-            const e = offsetX + centerX - (a * centerX + c * centerY);
-            const f = offsetY + centerY - (b * centerX + d * centerY);
-            octx.save();
-            octx.transform(a, b, c, d, e, f);
-            this.#drawFace(octx, state, emoDef, eyeClosed, mouthKey);
-            octx.restore();
+        if (seq && seqFrames.length > 0 && seqImg && seqImg !== state.sheetImage) {
+            const idx = this.#resolveSequenceFrameIndex(seq, sec);
+            if (state.onionSkin && seqFrames.length > 1) {
+                const prevIdx = (idx - 1 + seqFrames.length) % seqFrames.length;
+                this.#drawSequenceFrame(octx, seqImg, seqFrames[prevIdx], state.onionOpacity);
+            }
+            this.#drawSequenceFrame(octx, seqImg, seqFrames[idx], 1.0);
         } else {
-            this.#drawFace(octx, state, emoDef, eyeClosed, mouthKey);
+            // オニオンスキン (Step 3 比較用に待機ポーズを半透明背面描画)
+            if (state.onionSkin && actId !== 'idle' && manifest.actions?.idle?.baseRegion) {
+                this.#drawRegionToLogical(octx, state, manifest, manifest.actions.idle.baseRegion, state.onionOpacity);
+            }
+
+            this.#drawRegionToLogical(octx, state, manifest, actionDef.baseRegion || 'base', 1.0);
+            const face = normalizeFaceRect(manifest.faceRect);
+            const { x = 0, y = 0, scale: faceScale = 1, rotation: faceRotation = 0 } = actionDef.faceTransform || {};
+            const offsetX = Number.isFinite(x) ? x : 0;
+            const offsetY = Number.isFinite(y) ? y : 0;
+            const factor = face && Number.isFinite(faceScale) && faceScale > 0 ? faceScale : 1;
+            const rotationDeg = face && Number.isFinite(faceRotation) ? faceRotation : 0;
+            const centerX = face ? face.x + face.width / 2 : 0;
+            const centerY = face ? face.y + face.height / 2 : 0;
+            if (offsetX || offsetY || factor !== 1 || rotationDeg !== 0) {
+                const rad = (rotationDeg * Math.PI) / 180;
+                const cos = rotationDeg === 0 ? 1 : Math.cos(rad);
+                const sin = rotationDeg === 0 ? 0 : Math.sin(rad);
+                const a = factor * cos;
+                const b = factor * sin;
+                const c = rotationDeg === 0 ? 0 : -factor * sin;
+                const d = factor * cos;
+                const e = offsetX + centerX - (a * centerX + c * centerY);
+                const f = offsetY + centerY - (b * centerX + d * centerY);
+                octx.save();
+                octx.transform(a, b, c, d, e, f);
+                this.#drawFace(octx, state, emoDef, eyeClosed, mouthKey);
+                octx.restore();
+            } else {
+                this.#drawFace(octx, state, emoDef, eyeClosed, mouthKey);
+            }
         }
 
         // 表示倍率とフォーカスの計算（220% は faceRect 中心にフォーカス）

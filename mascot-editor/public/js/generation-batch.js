@@ -1,4 +1,4 @@
-import { getMissingEmotionIds } from './state.js';
+import { getActionMotionConfig, getActionSavedPrompt, getMissingEmotionIds } from './state.js';
 
 const waitBetweenJobs = () => new Promise((resolve) => setTimeout(resolve, 600));
 
@@ -32,8 +32,72 @@ export function runActionGenerationBatch(stateManager, { provider, actionIds }, 
                     label: actions[actionId]?.label || actionId,
                     provider,
                     mouthSet: 'auto',
-                    prompt: stateManager.state.actionPromptDrafts.get(actionId) || '',
+                    prompt: getActionSavedPrompt(manifest, actionId, 'pose') || stateManager.state.actionPromptDrafts.get(actionId) || '',
                 }));
+        },
+    }, dependencies);
+}
+
+export function runMotionActionGenerationBatch(
+    stateManager,
+    {
+        provider,
+        actionIds,
+        videoAspectRatio,
+        videoResolution,
+        videoDuration,
+        videoFrames,
+        videoExtractMode,
+        startSec,
+        endSec,
+        reuseRaw = false,
+    },
+    dependencies,
+) {
+    return runGenerationBatch(stateManager, {
+        kind: 'generate-motion-action',
+        emptyMessage: reuseRaw
+            ? '保存済みローカル動画・生シートがある選択中モーションはありません。'
+            : '選択中のモーションはありません。',
+        getRequests(manifest) {
+            const actions = manifest?.actions || {};
+            const cached = stateManager.state.cachedMotionSources || {};
+            const ids = [...new Set(actionIds)].filter((id) => id !== 'idle' && Object.hasOwn(actions, id));
+            const targetIds = reuseRaw
+                ? ids.filter((id) => Boolean(cached[id]?.hasVideo || cached[id]?.hasGrid))
+                : ids;
+            return targetIds.map((actionId) => {
+                const cacheInfo = cached[actionId] || {};
+                const resolvedProvider = reuseRaw
+                    ? (cacheInfo.hasVideo ? (provider === 'comfyui' || provider === 'comfyui-i2v' ? provider : 'gemini-omni') : 'gemini')
+                    : provider;
+                const mcfg = getActionMotionConfig(manifest, actionId);
+                return {
+                    kind: 'generate-motion-action',
+                    actionId,
+                    label: actions[actionId]?.label || actionId,
+                    provider: resolvedProvider,
+                    ...(reuseRaw
+                        ? {}
+                        : {
+                            prompt: getActionSavedPrompt(manifest, actionId, 'motion') || stateManager.state.actionPromptDrafts.get(actionId) || '',
+                            videoAspectRatio,
+                            videoResolution,
+                            videoDuration,
+                            ...(resolvedProvider === 'comfyui-i2v'
+                                ? {
+                                    startActionId: mcfg.startActionId,
+                                    endActionId: mcfg.endActionId,
+                                }
+                                : {}),
+                        }),
+                    videoFrames,
+                    videoExtractMode,
+                    startSec,
+                    endSec,
+                    reuseRaw: Boolean(reuseRaw),
+                };
+            });
         },
     }, dependencies);
 }

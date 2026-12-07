@@ -99,7 +99,7 @@ def default_post_json(
     with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
         status = int(getattr(resp, "status", 200))
         raw = resp.read().decode("utf-8")
-        return status, json.loads(raw)
+        return status, (json.loads(raw) if raw.strip() else {})
 
 
 def _encode_multipart_body(
@@ -143,7 +143,7 @@ def default_post_multipart(
     with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
         status = int(getattr(resp, "status", 200))
         raw = resp.read().decode("utf-8")
-        return status, json.loads(raw)
+        return status, (json.loads(raw) if raw.strip() else {})
 
 
 def default_get_json(
@@ -156,7 +156,7 @@ def default_get_json(
     with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
         status = int(getattr(resp, "status", 200))
         raw = resp.read().decode("utf-8")
-        return status, json.loads(raw)
+        return status, (json.loads(raw) if raw.strip() else {})
 
 
 def default_get_bytes(

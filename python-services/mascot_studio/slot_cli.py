@@ -10,12 +10,22 @@ from typing import Any
 
 from .constants import EXIT_ERROR, EXIT_OK
 from .errors import InvalidInputError, StudioError
+from .prompt_assistant import (
+    SUPPORTED_PROMPT_LLM_PROVIDERS,
+    SUPPORTED_PROMPT_MODES,
+    assist_action_prompt,
+)
 from .slot_ai_pipeline import (
     generate_slot_action,
     generate_slot_emotion,
     generate_slot_noface_base,
     reextract_slot_actions,
     reextract_slot_emotions,
+)
+from .slot_motion_pipeline import (
+    export_slot_video_kit,
+    generate_slot_motion_action,
+    import_slot_motion_video,
 )
 from .slot_rig_editor import (
     _load_raw_regions,
@@ -102,6 +112,63 @@ def _build_parser() -> argparse.ArgumentParser:
     p_reextract_act.add_argument("--rig-dir", required=True, help="slot_rig ディレクトリ")
     p_reextract_act.add_argument("--action", action="append", help="対象アクション ID（複数指定可。省略時は idle 以外のすべて）")
 
+    p_gma = sub.add_parser("generate-motion-action", help="動的モーション (sequence) を生成またはローカルキャッシュから再生成する")
+    p_gma.add_argument("--rig-dir", required=True, help="slot_rig ディレクトリ")
+    p_gma.add_argument("--action", required=True, help="対象アクション ID（例: walk, spin, jump）")
+    p_gma.add_argument("--label", default="", help="アクション表示ラベル")
+    p_gma.add_argument("--prompt", default="", help="追加指示プロンプト")
+    p_gma.add_argument("--provider", default="gemini-omni", choices=["gemini-omni", "comfyui", "comfyui-i2v", "gemini", "local"], help="生成プロバイダ")
+    p_gma.add_argument("--model", default=None, help="モデル名")
+    p_gma.add_argument("--env-file", default=None, help="API キー・接続先参照用 .env パス")
+    p_gma.add_argument("--comfy-url", default=None, help="ComfyUI ベース URL（省略時は COMFYUI_BASE_URL または http://127.0.0.1:8188）")
+    p_gma.add_argument("--comfy-workflow", default=None, help="ComfyUI 動画 API ワークフロー JSON パス")
+    p_gma.add_argument("--start-action", default=None, help="I2V/FL2V の始点ポーズアクション ID（既定: idle）")
+    p_gma.add_argument("--end-action", default=None, help="FL2V の終点ポーズアクション ID（空=I2V / same=始点と同じ / 任意ポーズ ID）")
+    p_gma.add_argument("--reuse-raw", action="store_true", help="保存済みローカル動画・生シートから API 再課金なしで再生成する")
+    p_gma.add_argument("--video-frames", type=int, default=12, help="動画から抽出するコマ数（既定: 12）")
+    p_gma.add_argument("--video-aspect-ratio", default="9:16", choices=["9:16", "16:9"], help="動画アスペクト比")
+    p_gma.add_argument("--video-resolution", default="720p", choices=["360p", "720p", "1080p", "4k"], help="動画解像度")
+    p_gma.add_argument("--video-duration", type=int, default=None, help="動画秒数（3〜10 秒）")
+    p_gma.add_argument("--video-extract-mode", default="auto", choices=["auto", "loop", "oneshot"], help="抽出方式")
+    p_gma.add_argument("--start-sec", type=float, default=None, help="動画切り出し開始秒")
+    p_gma.add_argument("--end-sec", type=float, default=None, help="動画切り出し終了秒")
+    p_gma.add_argument("--fps", type=int, default=None, help="再生 FPS 上書き")
+    p_gma.add_argument("--loop", default=None, choices=["cycle", "oneshot", "pingpong"], help="ループモード上書き")
+
+    p_imv = sub.add_parser("import-motion-video", help="外部ツール生成動画やユーザー自作動画を sequence アクションへ取り込む")
+    p_imv.add_argument("--rig-dir", required=True, help="slot_rig ディレクトリ")
+    p_imv.add_argument("--action", required=True, help="対象アクション ID")
+    p_imv.add_argument("--video", required=True, help="入力動画ファイルパス")
+    p_imv.add_argument("--label", default="", help="アクション表示ラベル")
+    p_imv.add_argument("--video-frames", type=int, default=12, help="抽出するコマ数（既定: 12）")
+    p_imv.add_argument("--video-extract-mode", default="auto", choices=["auto", "loop", "oneshot"], help="抽出方式")
+    p_imv.add_argument("--start-sec", type=float, default=None, help="切り出し開始秒")
+    p_imv.add_argument("--end-sec", type=float, default=None, help="切り出し終了秒")
+    p_imv.add_argument("--fps", type=int, default=None, help="再生 FPS 上書き")
+    p_imv.add_argument("--loop", default=None, choices=["cycle", "oneshot", "pingpong"], help="ループモード上書き")
+
+    p_kit = sub.add_parser("export-video-kit", help="Google Flow / Gemini Web 手動生成用のリファレンス画像とプロンプト集を書き出す")
+    p_kit.add_argument("--rig-dir", required=True, help="slot_rig ディレクトリ")
+    p_kit.add_argument("--out-dir", required=True, help="出力先ディレクトリ")
+    p_kit.add_argument("--actions", default="walk,spin,jump", help="対象アクション ID（カンマ区切り）")
+    p_kit.add_argument("--aspect-ratio", default="9:16", choices=["9:16", "16:9"], help="リファレンス画像のアスペクト比")
+
+    p_assist = sub.add_parser("assist-prompt", help="Cloud AI またはローカル LLM に相談してアクション／モーション用プロンプトを作成・改善する")
+    p_assist.add_argument("--mode", default="motion", choices=list(SUPPORTED_PROMPT_MODES), help="プロンプト種別 (motion / pose)")
+    p_assist.add_argument("--action", required=True, help="対象アクション ID")
+    p_assist.add_argument("--label", default="", help="アクション表示名（日本語）")
+    p_assist.add_argument("--idea", default="", help="動きイメージ・改善要望")
+    p_assist.add_argument("--current-prompt", default="", help="現在のプロンプト（改善ベース）")
+    p_assist.add_argument("--target-engine", default="comfyui", help="生成エンジン (comfyui / gemini-omni / gemini / local)")
+    p_assist.add_argument("--duration", type=int, default=None, help="動画秒数")
+    p_assist.add_argument("--character-name", default="", help="マスコット名")
+    p_assist.add_argument("--start-label", default="", help="I2V/FL2V 始点ポーズ名（任意）")
+    p_assist.add_argument("--end-label", default="", help="FL2V 終点ポーズ名（指定時は FL2VA 形式で出力）")
+    p_assist.add_argument("--llm-provider", default="gemini", choices=list(SUPPORTED_PROMPT_LLM_PROVIDERS), help="相談先 LLM プロバイダ")
+    p_assist.add_argument("--llm-model", default=None, help="相談先モデル名（任意）")
+    p_assist.add_argument("--llm-base-url", default=None, help="ローカル LLM ベース URL（任意）")
+    p_assist.add_argument("--env-file", default=None, help="API キー・接続先参照用 .env パス")
+
     return parser
 
 
@@ -114,8 +181,8 @@ def main(argv: list[str] | None = None) -> int:
         return int(exc.code) if isinstance(exc.code, int) and exc.code != 0 else 2
 
     try:
-        rig_dir = Path(args.rig_dir)
         cmd = args.command
+        rig_dir = Path(args.rig_dir) if hasattr(args, "rig_dir") and args.rig_dir else Path(".")
         result: dict[str, Any]
 
         if cmd == "init":
@@ -190,6 +257,72 @@ def main(argv: list[str] | None = None) -> int:
                 env_file=args.env_file,
             )
             result = {**res, "command": "generate-action"}
+        elif cmd == "generate-motion-action":
+            res = generate_slot_motion_action(
+                rig_dir,
+                action_id=args.action,
+                label=args.label,
+                prompt=args.prompt,
+                provider=args.provider,
+                model=args.model,
+                env_file=args.env_file,
+                comfy_url=args.comfy_url,
+                comfy_workflow=args.comfy_workflow,
+                start_action_id=args.start_action,
+                end_action_id=args.end_action,
+                reuse_raw=bool(args.reuse_raw),
+                video_frames=int(args.video_frames),
+                video_aspect_ratio=args.video_aspect_ratio,
+                video_resolution=args.video_resolution,
+                video_duration=args.video_duration,
+                video_extract_mode=args.video_extract_mode,
+                start_sec=args.start_sec,
+                end_sec=args.end_sec,
+                fps_override=args.fps,
+                loop_override=args.loop,
+            )
+            result = {**res, "command": "generate-motion-action"}
+        elif cmd == "import-motion-video":
+            res = import_slot_motion_video(
+                rig_dir,
+                action_id=args.action,
+                video_path=Path(args.video),
+                label=args.label,
+                video_frames=int(args.video_frames),
+                video_extract_mode=args.video_extract_mode,
+                start_sec=args.start_sec,
+                end_sec=args.end_sec,
+                fps_override=args.fps,
+                loop_override=args.loop,
+            )
+            result = {**res, "command": "import-motion-video"}
+        elif cmd == "export-video-kit":
+            action_list = [a.strip() for a in str(args.actions).split(",") if a.strip()]
+            res = export_slot_video_kit(
+                rig_dir,
+                out_dir=Path(args.out_dir),
+                actions=action_list,
+                aspect_ratio=args.aspect_ratio,
+            )
+            result = {**res, "command": "export-video-kit"}
+        elif cmd == "assist-prompt":
+            res = assist_action_prompt(
+                mode=args.mode,
+                action_id=args.action,
+                label=args.label,
+                idea=args.idea,
+                current_prompt=args.current_prompt,
+                target_engine=args.target_engine,
+                duration_sec=args.duration,
+                character_name=args.character_name,
+                start_label=args.start_label,
+                end_label=args.end_label,
+                llm_provider=args.llm_provider,
+                llm_model=args.llm_model,
+                llm_base_url=args.llm_base_url,
+                env_file=args.env_file,
+            )
+            result = {**res, "command": "assist-prompt"}
         else:
             raise InvalidInputError(f"未定義のコマンドです: {cmd}")
 

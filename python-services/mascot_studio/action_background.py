@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from collections.abc import Callable
 from functools import lru_cache, partial
 from pathlib import Path
@@ -28,14 +29,19 @@ def _load_session(model_path: Path) -> ort.InferenceSession:
     import onnxruntime as ort
 
     options = ort.SessionOptions()
-    options.intra_op_num_threads = min(6, os.cpu_count() or 1)
+    options.intra_op_num_threads = min(4, os.cpu_count() or 1)
     options.log_severity_level = 3
+    # 動画生成直後など空き RAM が少ない環境での OOM を防ぐため、CPU メモリアリーナ事前確保を無効化する
+    options.enable_cpu_mem_arena = False
+    options.enable_mem_pattern = False
     try:
         return ort.InferenceSession(
             str(model_path), sess_options=options, providers=["CPUExecutionProvider"]
         )
     except Exception as exc:
-        raise StudioError("TOONOUT_LOAD_ERROR", "ToonOut モデルの読み込みに失敗しました。") from exc
+        detail = str(exc).strip().splitlines()[0][:180] if str(exc).strip() else type(exc).__name__
+        print(f"[toonout] モデル読込失敗: {detail}", file=sys.stderr, flush=True)
+        raise StudioError("TOONOUT_LOAD_ERROR", f"ToonOut モデルの読み込みに失敗しました: {detail}") from exc
 
 
 def load_toonout_remover() -> Callable[[np.ndarray], np.ndarray]:
@@ -56,7 +62,9 @@ def _apply_toonout(bgr: np.ndarray, *, session: ort.InferenceSession) -> np.ndar
     try:
         mask = session.run(["mask"], {"image": tensor})[0]
     except Exception as exc:
-        raise StudioError("TOONOUT_INFERENCE_ERROR", "ToonOut の背景除去に失敗しました。") from exc
+        detail = str(exc).strip().splitlines()[0][:180] if str(exc).strip() else type(exc).__name__
+        print(f"[toonout] 推論失敗: {detail}", file=sys.stderr, flush=True)
+        raise StudioError("TOONOUT_INFERENCE_ERROR", f"ToonOut の背景除去に失敗しました: {detail}") from exc
     if mask.shape != (1, 1, *_SIZE) or not np.isfinite(mask).all():
         raise StudioError("TOONOUT_INFERENCE_ERROR", "ToonOut の透過マスクが不正です。")
     mask_image = Image.fromarray((np.clip(mask[0, 0], 0.0, 1.0) * 255).astype(np.uint8))

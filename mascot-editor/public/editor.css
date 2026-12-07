@@ -157,6 +157,58 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 }
 
 .pane-section { display: flex; flex-direction: column; gap: 0.5rem; }
+.inspector-action-header {
+    padding-bottom: 0.55rem;
+    border-bottom: 1px solid var(--border);
+    flex: none;
+}
+.field-label-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.45rem;
+}
+.btn-compact {
+    padding: 0.2rem 0.52rem;
+    font-size: 0.74rem;
+    flex: none;
+    white-space: nowrap;
+}
+.inspector-tabs {
+    position: sticky;
+    top: 0;
+    z-index: 2;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0.25rem;
+    padding: 0.2rem;
+    border: 1px solid var(--border);
+    border-radius: 0.55rem;
+    background: var(--panel-alt);
+    flex: none;
+}
+.inspector-tab {
+    border: 1px solid transparent;
+    border-radius: 0.42rem;
+    background: transparent;
+    color: var(--muted);
+    padding: 0.42rem 0.55rem;
+    font-size: 0.82rem;
+    font-weight: 700;
+    text-align: center;
+}
+.inspector-tab:hover { color: var(--text); }
+.inspector-tab[aria-selected="true"] {
+    background: var(--panel);
+    color: var(--accent);
+    border-color: var(--accent-border);
+    box-shadow: 0 1px 2px rgba(29, 32, 48, 0.06);
+}
+.inspector-tabpanel {
+    display: flex;
+    flex-direction: column;
+    gap: 0.85rem;
+}
 .pane-heading {
     margin: 0;
     font-size: 0.92rem;
@@ -446,6 +498,54 @@ dialog::backdrop {
     max-height: 62vh;
 }
 
+.prompt-dialog-shell { width: min(94vw, 62rem); }
+.prompt-dialog-body {
+    padding: 1rem 1.15rem;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr);
+    gap: 1.1rem;
+    overflow: auto;
+}
+.prompt-assist-pane, .prompt-editor-pane {
+    display: flex;
+    flex-direction: column;
+    gap: 0.65rem;
+    min-width: 0;
+}
+.prompt-advice-box {
+    padding: 0.65rem 0.75rem;
+    border: 1px solid var(--accent-border);
+    border-radius: 0.5rem;
+    background: var(--accent-soft);
+    display: flex;
+    flex-direction: column;
+    gap: 0.45rem;
+}
+.prompt-advice-text {
+    margin: 0;
+    font-size: 0.8rem;
+    line-height: 1.5;
+    white-space: pre-wrap;
+}
+.prompt-body-textarea {
+    width: 100%;
+    flex: 1 1 auto;
+    min-height: 16rem;
+    font-family: Consolas, "Courier New", monospace;
+    font-size: 0.82rem;
+    line-height: 1.5;
+    resize: vertical;
+}
+.prompt-dialog-footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+    padding: 0.75rem 1.15rem;
+    border-top: 1px solid var(--border);
+    flex-wrap: wrap;
+}
+
 @media (max-width: 1120px) {
     .studio-workspace {
         grid-template-columns: 15rem minmax(0, 1fr);
@@ -459,4 +559,5 @@ dialog::backdrop {
 @media (max-width: 760px) {
     .studio-workspace { grid-template-columns: 1fr; }
     .dialog-body { grid-template-columns: 1fr; }
+    .prompt-dialog-body { grid-template-columns: 1fr; }
 }

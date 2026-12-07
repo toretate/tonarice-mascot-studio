@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 from pathlib import Path
 
 import cv2
@@ -200,3 +201,38 @@ def test_repack_slot_rig_2048に収まらない多数リージョンを4096パ�
     assert result["sheetScale"] == 1.0
     assert len(result["regions"]) == 126
     assert result["regions"]["action0/base"]["sheet"]["h"] == 1230
+
+
+def test_repack_slot_rig_静止アクションが2048を超える場合actions複数シートへ等倍分割し復元できる(tmp_path: Path) -> None:
+    """actions/<id>/base が多数あって 2048x2048 に収まらない場合、actions_0 / actions_1 へ等倍自動分割され parts 削除後も復元できる。"""
+    from mascot_studio.slot_rig_editor import _load_raw_regions
+
+    full_body = np.full((1200, 680, 4), 255, dtype=np.uint8)
+    face_part = np.full((64, 96, 4), 255, dtype=np.uint8)
+    raw_regions = {
+        "base": (full_body.copy(), {"x": 170, "y": 50, "w": 680, "h": 1200}),
+        "normal/eyeOpen": (face_part.copy(), {"x": 460, "y": 240, "w": 96, "h": 64}),
+    }
+    for i in range(5):
+        raw_regions[f"actions/act{i}/base"] = (full_body.copy(), {"x": 170, "y": 50, "w": 680, "h": 1200})
+
+    result = repack_slot_rig(tmp_path, {"regions": {}, "emotions": {}, "actions": {}}, raw_regions)
+
+    sheets = result.get("sheets") or {}
+    assert "main" in sheets
+    assert "actions_0" in sheets
+    assert "actions_1" in sheets
+    assert sheets["main"]["scale"] == 1.0
+    assert sheets["actions_0"]["scale"] == 1.0
+    assert (tmp_path / "character_sheet.png").is_file()
+    assert (tmp_path / "actions_sheet_0.png").is_file()
+    assert (tmp_path / "actions_sheet_1.png").is_file()
+    assert result["regions"]["base"]["sheetId"] == "main"
+    assert result["regions"]["actions/act0/base"]["sheetId"].startswith("actions_")
+
+    # parts キャッシュを消しても複数シート PNG から全リージョンを復元できる
+    shutil.rmtree(tmp_path / "parts", ignore_errors=True)
+    restored = _load_raw_regions(tmp_path, result)
+    assert set(restored.keys()) == set(raw_regions.keys())
+    assert restored["actions/act4/base"][0].shape == (1200, 680, 4)
+

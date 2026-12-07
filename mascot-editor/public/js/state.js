@@ -45,6 +45,89 @@ export function normalizeFaceRect(faceRect) {
     return { x, y, width, height };
 }
 
+/** アクションに永続保存されたプロンプト本文（mode: 'pose' | 'motion'）を取得する。 */
+export function getActionSavedPrompt(manifest, actionId, mode = 'motion') {
+    const act = manifest?.actions && Object.hasOwn(manifest.actions, actionId) ? manifest.actions[actionId] : null;
+    if (!act || typeof act !== 'object') return '';
+    const key = mode === 'pose' ? 'pose' : 'motion';
+    const raw = act.prompts && typeof act.prompts === 'object' ? act.prompts[key] : '';
+    return typeof raw === 'string' ? raw : '';
+}
+
+/** アクションにプロンプト本文（mode: 'pose' | 'motion'）を保存する。 */
+export function setActionSavedPrompt(manifest, actionId, mode, value) {
+    if (!manifest?.actions || !Object.hasOwn(manifest.actions, actionId)) return;
+    const act = manifest.actions[actionId];
+    if (!act || typeof act !== 'object') return;
+    const key = mode === 'pose' ? 'pose' : 'motion';
+    const text = typeof value === 'string' ? value : '';
+    const nextPrompts = { ...(act.prompts && typeof act.prompts === 'object' ? act.prompts : {}) };
+    if (text.trim()) {
+        nextPrompts[key] = text;
+    } else {
+        delete nextPrompts[key];
+    }
+    if (Object.keys(nextPrompts).length > 0) {
+        act.prompts = nextPrompts;
+    } else {
+        delete act.prompts;
+    }
+}
+
+/** アクションに永続保存された動きイメージ／相談メモ（mode: 'pose' | 'motion'）を取得する。 */
+export function getActionSavedIdea(manifest, actionId, mode = 'motion') {
+    const act = manifest?.actions && Object.hasOwn(manifest.actions, actionId) ? manifest.actions[actionId] : null;
+    if (!act || typeof act !== 'object') return '';
+    const key = mode === 'pose' ? 'poseIdea' : 'motionIdea';
+    const raw = act.prompts && typeof act.prompts === 'object' ? act.prompts[key] : '';
+    return typeof raw === 'string' ? raw : '';
+}
+
+/** アクションに動きイメージ／相談メモ（mode: 'pose' | 'motion'）を保存する。 */
+export function setActionSavedIdea(manifest, actionId, mode, value) {
+    if (!manifest?.actions || !Object.hasOwn(manifest.actions, actionId)) return;
+    const act = manifest.actions[actionId];
+    if (!act || typeof act !== 'object') return;
+    const key = mode === 'pose' ? 'poseIdea' : 'motionIdea';
+    const text = typeof value === 'string' ? value : '';
+    const nextPrompts = { ...(act.prompts && typeof act.prompts === 'object' ? act.prompts : {}) };
+    if (text.trim()) {
+        nextPrompts[key] = text;
+    } else {
+        delete nextPrompts[key];
+    }
+    if (Object.keys(nextPrompts).length > 0) {
+        act.prompts = nextPrompts;
+    } else {
+        delete act.prompts;
+    }
+}
+
+/** アクションに保存された I2V/FL2V 始点・終点ポーズ設定を取得する。 */
+export function getActionMotionConfig(manifest, actionId) {
+    const act = manifest?.actions && Object.hasOwn(manifest.actions, actionId) ? manifest.actions[actionId] : null;
+    const cfg = act?.motionConfig && typeof act.motionConfig === 'object' ? act.motionConfig : {};
+    return {
+        startActionId: typeof cfg.startActionId === 'string' && cfg.startActionId.trim() ? cfg.startActionId.trim() : 'idle',
+        endActionId: typeof cfg.endActionId === 'string' ? cfg.endActionId.trim() : '',
+    };
+}
+
+/** アクションの I2V/FL2V 始点・終点ポーズ設定を保存する。 */
+export function setActionMotionConfig(manifest, actionId, patch) {
+    if (!manifest?.actions || !Object.hasOwn(manifest.actions, actionId)) return;
+    const act = manifest.actions[actionId];
+    if (!act || typeof act !== 'object') return;
+    const prev = getActionMotionConfig(manifest, actionId);
+    const next = {
+        startActionId: typeof patch?.startActionId === 'string' && patch.startActionId.trim()
+            ? patch.startActionId.trim()
+            : prev.startActionId,
+        endActionId: typeof patch?.endActionId === 'string' ? patch.endActionId.trim() : prev.endActionId,
+    };
+    act.motionConfig = next;
+}
+
 /** エディタ全体の状態オブジェクトと購読機構を生成する。 */
 export function createEditorState() {
     const state = {
@@ -69,7 +152,10 @@ export function createEditorState() {
         manifest: null,
         sheetImage: null,
         sheetImageUrl: '',
+        sheetImages: new Map(),
+        sheetUrls: {},
         sheetBlob: null,
+        cachedMotionSources: {},
 
         // 選択中スロット
         selectedEmotion: 'normal',
@@ -77,6 +163,7 @@ export function createEditorState() {
         selectedPartKind: 'eye_open',
         selectedAction: 'idle',
         checkedActionIds: new Set(),
+        actionInspectorTab: 'settings', // 'settings' | 'generate'
 
         // プレビュー再生制御
         zoomPreset: 1.0,
@@ -93,6 +180,19 @@ export function createEditorState() {
 
         // Milestone 2 AI 生成設定＆非同期ジョブ状態
         aiProvider: 'gemini',
+        motionProvider: 'gemini-omni',
+        motionVideoAspectRatio: '9:16',
+        motionVideoResolution: '720p',
+        motionVideoDuration: '',
+        motionVideoFrames: 12,
+        motionVideoExtractMode: 'auto',
+        motionStartSec: '',
+        motionEndSec: '',
+        motionStartActionId: 'idle',
+        motionEndActionId: '',
+        promptLlmProvider: 'gemini',
+        promptLlmModel: '',
+        promptLlmBaseUrl: '',
         characterStyle: 'auto',
         emotionPromptDraft: '',
         actionPromptDrafts: new Map(),

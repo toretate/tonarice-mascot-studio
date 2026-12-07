@@ -10,8 +10,20 @@ import path from 'node:path';
 import test from 'node:test';
 import zlib from 'node:zlib';
 import { ACTION_PRESET_GROUPS, createActionSlot } from '../public/js/action-presets.js';
-import { runActionGenerationBatch, runEmotionGenerationBatch } from '../public/js/generation-batch.js';
-import { createEditorState, getMissingEmotionIds, isEmotionMissingParts } from '../public/js/state.js';
+import {
+    runActionGenerationBatch,
+    runEmotionGenerationBatch,
+    runMotionActionGenerationBatch,
+} from '../public/js/generation-batch.js';
+import {
+    createEditorState,
+    getActionSavedIdea,
+    getActionSavedPrompt,
+    getMissingEmotionIds,
+    isEmotionMissingParts,
+    setActionSavedIdea,
+    setActionSavedPrompt,
+} from '../public/js/state.js';
 import { EMOTION_PRESETS } from '../public/js/emotion-presets.js';
 import { StageRenderer } from '../public/js/stage-renderer.js';
 import { createStandaloneServer } from '../server/app.mjs';
@@ -250,6 +262,113 @@ test('runActionGenerationBatch 選んだポーズを順に生成し各ポーズ�
     ]);
     assert.equal(state.busy, false);
     assert.equal(state.batchQueue, null);
+});
+
+test('runMotionActionGenerationBatch 選んだ複数モーションを順に生成し1件失敗しても残りを完走する', async () => {
+    const manager = createEditorState();
+    const { state } = manager;
+    Object.assign(state, {
+        manifest: {
+            actions: {
+                idle: { label: '待機' },
+                walk: { label: '歩く（右向き）' },
+                spin: { label: '回転する' },
+                jump: { label: 'ジャンプする' },
+            },
+        },
+        selectedMascotId: 'test-mascot',
+        rigSource: 'server',
+        dirty: true,
+    });
+    state.actionPromptDrafts.set('spin', '元気にくるっと回転');
+
+    const calls = [];
+    const requests = [];
+    const messages = [];
+    await runMotionActionGenerationBatch(manager, {
+        provider: 'comfyui',
+        actionIds: ['idle', 'walk', 'spin', 'jump', 'spin'],
+        videoAspectRatio: '9:16',
+        videoResolution: '720p',
+        videoDuration: '5',
+        videoFrames: 12,
+        videoExtractMode: 'auto',
+    }, {
+        announce: (msg) => messages.push(msg),
+        saveRig: async () => { calls.push('save'); },
+        startJob: async (request) => {
+            assert.equal(state.batchQueue.kind, 'generate-motion-action');
+            assert.equal(state.batchQueue.currentId, request.actionId);
+            requests.push(request);
+            calls.push(`start:${request.actionId}`);
+        },
+        pollJob: async () => {
+            const id = state.batchQueue.currentId;
+            calls.push(`poll:${id}`);
+            if (id === 'spin') {
+                state.activeJob = { error: '一時エラー' };
+                return 'failed';
+            }
+            return 'succeeded';
+        },
+    });
+
+    assert.deepEqual(calls, [
+        'save',
+        'start:walk', 'poll:walk',
+        'start:spin', 'poll:spin',
+        'start:jump', 'poll:jump',
+    ]);
+    assert.equal(requests.length, 3);
+    assert.equal(requests[0].provider, 'comfyui');
+    assert.equal(requests[1].prompt, '元気にくるっと回転');
+    assert.equal(requests[2].videoFrames, 12);
+    assert.match(messages.at(-1), /完了 2\/3 件、失敗 1 件（spin）/);
+    assert.equal(state.busy, false);
+    assert.equal(state.batchQueue, null);
+});
+
+test('runMotionActionGenerationBatch 保存済みキャッシュからの一括再生成でキャッシュ有無に応じて絞り込む', async () => {
+    const manager = createEditorState();
+    const { state } = manager;
+    Object.assign(state, {
+        manifest: {
+            actions: {
+                walk: { label: '歩く' },
+                spin: { label: '回転' },
+                jump: { label: 'ジャンプ' },
+            },
+        },
+        cachedMotionSources: {
+            walk: { hasVideo: true, hasGrid: false },
+            spin: { hasVideo: false, hasGrid: true },
+            jump: { hasVideo: false, hasGrid: false },
+        },
+        selectedMascotId: 'test-mascot',
+        rigSource: 'server',
+    });
+
+    const requests = [];
+    await runMotionActionGenerationBatch(manager, {
+        provider: 'comfyui',
+        actionIds: ['walk', 'spin', 'jump'],
+        videoFrames: 12,
+        videoExtractMode: 'auto',
+        reuseRaw: true,
+    }, {
+        announce: () => {},
+        saveRig: async () => {},
+        startJob: async (request) => { requests.push(request); },
+        pollJob: async () => 'succeeded',
+    });
+
+    assert.deepEqual(
+        requests.map((r) => ({ id: r.actionId, provider: r.provider, reuseRaw: r.reuseRaw })),
+        [
+            { id: 'walk', provider: 'comfyui', reuseRaw: true },
+            { id: 'spin', provider: 'gemini', reuseRaw: true },
+        ],
+    );
 });
 
 function createBatchTestState(emotions) {
@@ -804,4 +923,256 @@ test('jobs_保存済み画像の再抽出を受け付け不正な感情IDを拒�
         const stateRes = await fetch(`${baseUrl}/api/mascot-studio/jobs/${job.id}`);
         assert.equal((await stateRes.json()).job.status, 'succeeded');
     }
+});
+
+test('zipExportImport_複数シートと動的モーションをZIPでExportし別マスコットへ安全にImportでき不正ZIPを拒否する', async (t) => {
+    const { buildZipBuffer } = await import('../server/zip-package.mjs');
+    const { baseUrl, storage } = await startTestServer(t);
+    const png = createTestCharacterPng();
+
+    const createMascot = async (name) => {
+        const form = new FormData();
+        form.append('operationId', crypto.randomUUID());
+        form.append('name', name);
+        form.append('image', new Blob([png], { type: 'image/png' }), 'stand.png');
+        const res = await fetch(`${baseUrl}/api/mascots/browser-outfit`, { method: 'POST', body: form });
+        assert.equal(res.status, 200);
+        return (await res.json()).mascotId;
+    };
+
+    const srcId = await createMascot('ZIP書き出し元');
+    const dstId = await createMascot('ZIP取り込み先');
+    const srcPaths = storage.resolveMascotPaths(srcId);
+    fs.mkdirSync(path.join(srcPaths.rigDir, 'actions'), { recursive: true });
+    fs.mkdirSync(path.join(srcPaths.rigDir, 'ai_raw', 'motion'), { recursive: true });
+
+    const multiManifest = {
+        schemaVersion: 1,
+        format: 'tonarice_slot_rig_v1',
+        name: 'シロちゃん',
+        canvas: { width: 1024, height: 1280 },
+        sheetImage: 'character_sheet.png',
+        sheetSize: { width: 2048, height: 2048 },
+        sheetScale: 1.0,
+        sheets: {
+            main: { image: 'character_sheet.png', width: 2048, height: 2048, scale: 1.0, role: 'base_emotions' },
+            actions_0: { image: 'actions_sheet_0.png', width: 2048, height: 2048, scale: 1.0, role: 'static_actions' },
+            spin: { image: 'actions/spin_sheet.png', width: 2048, height: 2048, scale: 1.0, role: 'sequence' },
+        },
+        emotions: { normal: { label: '通常' } },
+        actions: {
+            idle: { label: '待機', baseRegion: 'base' },
+            wave: { label: '手を振る', baseRegion: 'actions/wave/base' },
+            spin: {
+                label: '回転する',
+                kind: 'sequence',
+                sequence: {
+                    sheetId: 'spin',
+                    sheetImage: 'actions/spin_sheet.png',
+                    sheetSize: { width: 2048, height: 2048 },
+                    fps: 12,
+                    loop: 'cycle',
+                    frames: [{ id: 'spin_00', sheet: { x: 0, y: 0, w: 64, h: 64 }, canvasPos: { x: 0, y: 0, w: 64, h: 64 }, headTopY: 20, footBottomY: 1200 }],
+                },
+            },
+        },
+        regions: {
+            base: { sheetId: 'main', sheet: { x: 0, y: 0, w: 64, h: 64 }, canvasPos: { x: 0, y: 0, w: 64, h: 64 } },
+            'actions/wave/base': { sheetId: 'actions_0', sheet: { x: 0, y: 0, w: 64, h: 64 }, canvasPos: { x: 0, y: 0, w: 64, h: 64 } },
+        },
+    };
+    fs.writeFileSync(srcPaths.manifestPath, JSON.stringify(multiManifest, null, 4));
+    fs.writeFileSync(path.join(srcPaths.rigDir, 'character_sheet.png'), png);
+    fs.writeFileSync(path.join(srcPaths.rigDir, 'actions_sheet_0.png'), png);
+    fs.writeFileSync(path.join(srcPaths.rigDir, 'actions', 'spin_sheet.png'), png);
+    // ai_raw は ZIP へ含まれないことを確認するダミー
+    fs.writeFileSync(path.join(srcPaths.rigDir, 'ai_raw', 'motion', 'spin_video.mp4'), Buffer.from('dummy-mp4'));
+
+    // Export ZIP
+    const exportRes = await fetch(`${baseUrl}/api/mascot-studio/export-zip?mascotId=${srcId}`);
+    assert.equal(exportRes.status, 200);
+    assert.equal(exportRes.headers.get('content-type'), 'application/zip');
+    const zipBuf = Buffer.from(await exportRes.arrayBuffer());
+    assert.ok(zipBuf.length > 100);
+
+    // 別マスコットへ Import ZIP
+    const impForm = new FormData();
+    impForm.append('mascotId', dstId);
+    impForm.append('zip', new Blob([zipBuf], { type: 'application/zip' }), 'export.zip');
+    const impRes = await fetch(`${baseUrl}/api/mascot-studio/import-zip`, { method: 'POST', body: impForm });
+    assert.equal(impRes.status, 200);
+    const impPayload = await impRes.json();
+    assert.equal(impPayload.exists, true);
+    assert.ok(impPayload.sheetUrls.main);
+    assert.ok(impPayload.sheetUrls.actions_0);
+    assert.ok(impPayload.sheetUrls.spin);
+
+    const dstPaths = storage.resolveMascotPaths(dstId);
+    assert.equal(fs.existsSync(path.join(dstPaths.rigDir, 'actions_sheet_0.png')), true);
+    assert.equal(fs.existsSync(path.join(dstPaths.rigDir, 'actions', 'spin_sheet.png')), true);
+    assert.equal(fs.existsSync(path.join(dstPaths.rigDir, 'ai_raw', 'motion', 'spin_video.mp4')), false);
+
+    // 不正 ZIP（参照 PNG 欠落・PNG 偽装）を 400 で拒否する
+    const badPngZip = buildZipBuffer([
+        { name: 'slot_rig.json', data: Buffer.from(JSON.stringify(multiManifest), 'utf8'), compress: true },
+        { name: 'character_sheet.png', data: Buffer.from('NOT-A-PNG'), compress: false },
+        { name: 'actions_sheet_0.png', data: png, compress: false },
+        { name: 'actions/spin_sheet.png', data: png, compress: false },
+    ]);
+    const badForm = new FormData();
+    badForm.append('mascotId', dstId);
+    badForm.append('zip', new Blob([badPngZip], { type: 'application/zip' }), 'bad.zip');
+    const badRes = await fetch(`${baseUrl}/api/mascot-studio/import-zip`, { method: 'POST', body: badForm });
+    assert.equal(badRes.status, 400);
+});
+
+test('motionJobs_動的モーション生成とローカルキャッシュ再生成と外部動画取込のCLI引数を正しく組み立てる', async (t) => {
+    const calls = [];
+    const { baseUrl, storage } = await startTestServer(t, {
+        jobRunner: (args, callbacks) => {
+            calls.push({ args, callbacks });
+            return { cancel: () => {} };
+        },
+    });
+    const png = createTestCharacterPng();
+    const form = new FormData();
+    form.append('operationId', crypto.randomUUID());
+    form.append('name', '動的テスト');
+    form.append('image', new Blob([png], { type: 'image/png' }), 'stand.png');
+    const { mascotId } = await (await fetch(`${baseUrl}/api/mascots/browser-outfit`, { method: 'POST', body: form })).json();
+    const paths = storage.resolveMascotPaths(mascotId);
+    fs.mkdirSync(paths.rigDir, { recursive: true });
+    fs.writeFileSync(paths.manifestPath, JSON.stringify({
+        canvas: { width: 1024, height: 1280 },
+        sheetImage: 'character_sheet.png',
+        emotions: {},
+        actions: { idle: { label: '待機', baseRegion: 'base' } },
+        regions: {},
+    }));
+    fs.writeFileSync(path.join(paths.rigDir, 'character_sheet.png'), png);
+
+    // 1. generate-motion-action (gemini-omni + reuseRaw)
+    const genRes = await fetch(`${baseUrl}/api/mascot-studio/jobs`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+            mascotId,
+            kind: 'generate-motion-action',
+            actionId: 'spin',
+            provider: 'gemini-omni',
+            videoAspectRatio: '9:16',
+            videoResolution: '720p',
+            videoDuration: 3,
+            videoFrames: 12,
+            reuseRaw: true,
+        }),
+    });
+    assert.equal(genRes.status, 202);
+    const genCall = calls.at(-1);
+    assert.equal(genCall.args[0], 'generate-motion-action');
+    assert.ok(genCall.args.includes('--reuse-raw'));
+    assert.ok(genCall.args.includes('gemini-omni'));
+    genCall.callbacks.onComplete(0, JSON.stringify({ success: true }), '');
+
+    // 1b. generate-motion-action (comfyui MiniMax H3 R2V)
+    const comfyRes = await fetch(`${baseUrl}/api/mascot-studio/jobs`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+            mascotId,
+            kind: 'generate-motion-action',
+            actionId: 'spin',
+            provider: 'comfyui',
+            videoAspectRatio: '9:16',
+            videoResolution: '720p',
+            videoDuration: 5,
+            videoFrames: 12,
+        }),
+    });
+    assert.equal(comfyRes.status, 202);
+    const comfyCall = calls.at(-1);
+    assert.equal(comfyCall.args[0], 'generate-motion-action');
+    assert.ok(comfyCall.args.includes('comfyui'));
+    assert.ok(comfyCall.args.includes('--video-duration'));
+    assert.ok(comfyCall.args.includes('5'));
+    comfyCall.callbacks.onComplete(0, JSON.stringify({ success: true }), '');
+
+    // 1c. generate-motion-action (comfyui-i2v FL2V: 立つ -> 座る)
+    const i2vRes = await fetch(`${baseUrl}/api/mascot-studio/jobs`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+            mascotId,
+            kind: 'generate-motion-action',
+            actionId: 'stand_to_sit',
+            provider: 'comfyui-i2v',
+            startActionId: 'idle',
+            endActionId: 'sit',
+            videoAspectRatio: '9:16',
+            videoResolution: '720p',
+            videoDuration: 5,
+            videoFrames: 12,
+        }),
+    });
+    assert.equal(i2vRes.status, 202);
+    const i2vCall = calls.at(-1);
+    assert.ok(i2vCall.args.includes('comfyui-i2v'));
+    assert.ok(i2vCall.args.includes('--start-action'));
+    assert.ok(i2vCall.args.includes('idle'));
+    assert.ok(i2vCall.args.includes('--end-action'));
+    assert.ok(i2vCall.args.includes('sit'));
+    i2vCall.callbacks.onComplete(0, JSON.stringify({ success: true }), '');
+
+    // 2. import-motion-video (ユーザー自作動画アップロード)
+    const vForm = new FormData();
+    vForm.append('mascotId', mascotId);
+    vForm.append('actionId', 'walk');
+    vForm.append('videoFrames', '10');
+    vForm.append('video', new Blob([Buffer.from('fake-mp4-bytes')], { type: 'video/mp4' }), 'my_walk.mp4');
+    const impRes = await fetch(`${baseUrl}/api/mascot-studio/import-motion-video`, { method: 'POST', body: vForm });
+    assert.equal(impRes.status, 202);
+    const impCall = calls.at(-1);
+    assert.equal(impCall.args[0], 'import-motion-video');
+    assert.equal(fs.existsSync(path.join(paths.rigDir, 'ai_raw', 'motion', 'walk_video.mp4')), true);
+    impCall.callbacks.onComplete(0, JSON.stringify({ success: true }), '');
+
+    // cachedMotionSources が GET /api/mascot-studio/slot-rig に反映される
+    const rigRes = await fetch(`${baseUrl}/api/mascot-studio/slot-rig?mascotId=${mascotId}`);
+    const rigData = await rigRes.json();
+    assert.equal(rigData.cachedMotionSources.walk.hasVideo, true);
+});
+
+test('assistPrompt_アクション毎プロンプト保存ヘルパーとAI相談APIのバリデーションが動作する', async (t) => {
+    // 1. アクション毎プロンプト保存ヘルパー
+    const manifest = { actions: { cast_magic: { label: '魔法を使う' } } };
+    setActionSavedPrompt(manifest, 'cast_magic', 'motion', 'Use <Picture 1> to cast magic.');
+    setActionSavedIdea(manifest, 'cast_magic', 'motion', '杖を振って光の魔法を放つ');
+    setActionSavedPrompt(manifest, 'cast_magic', 'pose', 'hold wand forward');
+    assert.equal(getActionSavedPrompt(manifest, 'cast_magic', 'motion'), 'Use <Picture 1> to cast magic.');
+    assert.equal(getActionSavedIdea(manifest, 'cast_magic', 'motion'), '杖を振って光の魔法を放つ');
+    assert.equal(getActionSavedPrompt(manifest, 'cast_magic', 'pose'), 'hold wand forward');
+
+    // 2. POST /api/mascot-studio/assist-prompt の不正値拒否
+    const { baseUrl } = await startTestServer(t);
+    const badProviderRes = await fetch(`${baseUrl}/api/mascot-studio/assist-prompt`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+            mode: 'motion',
+            actionId: 'cast_magic',
+            llmProvider: 'unknown-llm',
+        }),
+    });
+    assert.equal(badProviderRes.status, 400);
+
+    const badActionRes = await fetch(`${baseUrl}/api/mascot-studio/assist-prompt`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+            mode: 'motion',
+            actionId: '../evil',
+            llmProvider: 'lmstudio',
+        }),
+    });
+    assert.equal(badActionRes.status, 400);
 });

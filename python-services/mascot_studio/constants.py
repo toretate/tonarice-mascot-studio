@@ -41,11 +41,14 @@ DEFAULT_CLOUD_IMAGE_TIMEOUT_SEC = 90.0
 # ComfyUI ローカル生成プロバイダの既定設定
 DEFAULT_COMFYUI_BASE_URL = "http://127.0.0.1:8188"
 DEFAULT_COMFYUI_TIMEOUT_SEC = 180.0
+DEFAULT_COMFYUI_VIDEO_TIMEOUT_SEC = 900.0
 DEFAULT_COMFYUI_POLL_INTERVAL_SEC = 0.75
 DEFAULT_COMFYUI_QWEN21_UNET = "qwen_image_2.1_int8_convrot.safetensors"
 DEFAULT_COMFYUI_QWEN21_CLIP = "qwen3vl_8b_int8_convrot.safetensors"
 DEFAULT_COMFYUI_QWEN21_VAE = "qwen_image_2.1_vae_bf16.safetensors"
 DEFAULT_COMFYUI_QWEN21_LORA = r"qwen_21\p_qwen_image_2.1_8step_v0.1.safetensors"
+DEFAULT_COMFYUI_MINIMAX_H3_WORKFLOW = "aiservice/image/comfy_workflows/API_video_minimax_h3_r2v.json"
+DEFAULT_COMFYUI_MINIMAX_H3_I2V_WORKFLOW = "aiservice/image/comfy_workflows/API_video_minimax_h3_i2v.json"
 DEFAULT_COMFYUI_SEETHROUGH_TIMEOUT_SEC = 720.0
 DEFAULT_SEETHROUGH_LAYERDIFF_MODEL = "layerdifforg/seethroughv0.0.2_layerdiff3d"
 DEFAULT_SEETHROUGH_DEPTH_MODEL = "layerdifforg/seethroughv0.0.1_marigold"

@@ -1,10 +1,13 @@
 import {
+    assistActionPrompt,
     cancelStudioJob,
     decodeImageFromUrl,
     fetchMascots,
     fetchSlotRig,
     fetchStudioJob,
+    importMotionVideo,
     importSlotRigBundle,
+    importSlotRigZip,
     initSlotRigFromMascot,
     readLocalBundleFiles,
     resynthesizeMouth,
@@ -13,8 +16,13 @@ import {
     startStudioJob,
     uploadSlotPart,
 } from './js/api.js';
-import { runActionGenerationBatch, runEmotionGenerationBatch } from './js/generation-batch.js';
+import {
+    runActionGenerationBatch,
+    runEmotionGenerationBatch,
+    runMotionActionGenerationBatch,
+} from './js/generation-batch.js';
 import { createEmotionGalleryView } from './js/emotion-gallery.js';
+import { setupPromptDialog } from './js/prompt-dialog.js';
 import { setupSheetDialog } from './js/sheet-dialog.js';
 import { renderStudioPanels } from './js/panels.js';
 import { StageRenderer } from './js/stage-renderer.js';
@@ -134,9 +142,10 @@ function syncToolbarAndShell() {
         jobBanner.classList.remove('is-error');
         const id = queue.currentId;
         const index = queue.completed + queue.failedIds.length + 1;
+        const detail = job?.progressText ? ` — ${job.progressText}` : '';
         jobBannerText.textContent = queue.cancelled
             ? '一括生成をキャンセルしています…'
-            : id ? `一括生成 (${index}/${queue.total}): ${queue.currentLabel} (${id}) を生成中…`
+            : id ? `一括生成 (${index}/${queue.total}): ${queue.currentLabel} (${id}) を生成中…${detail}`
                 : `一括生成 (${index - 1}/${queue.total}): 次の項目を準備しています…`;
         retryPollBtn.hidden = closeJobBtn.hidden = true;
         cancelJobBtn.hidden = false;
@@ -168,15 +177,42 @@ async function applyServerRigPayload(payload) {
         state.manifest = null;
         state.sheetImage = null;
         state.sheetImageUrl = '';
+        state.sheetImages = new Map();
+        state.sheetUrls = {};
+        state.cachedMotionSources = {};
         state.sheetBlob = null;
         return false;
     }
-    const sheetImg = await decodeImageFromUrl(payload.sheetImageUrl);
+    const sheetUrls = payload.sheetUrls && typeof payload.sheetUrls === 'object'
+        ? { main: payload.sheetImageUrl, ...payload.sheetUrls }
+        : { main: payload.sheetImageUrl };
+    const decodedEntries = await Promise.all(
+        Object.entries(sheetUrls).map(async ([sid, url]) => {
+            try {
+                const img = await decodeImageFromUrl(url);
+                return [sid, img];
+            } catch {
+                return [sid, null];
+            }
+        }),
+    );
+    const sheetMap = new Map();
+    for (const [sid, img] of decodedEntries) {
+        if (img) sheetMap.set(sid, img);
+    }
+    const sheetImg = sheetMap.get('main') || await decodeImageFromUrl(payload.sheetImageUrl);
+    sheetMap.set('main', sheetImg);
+
     state.rigLoaded = true;
     state.rigSource = 'server';
     state.manifest = payload.manifest;
     state.sheetImage = sheetImg;
     state.sheetImageUrl = payload.sheetImageUrl;
+    state.sheetImages = sheetMap;
+    state.sheetUrls = sheetUrls;
+    state.cachedMotionSources = payload.cachedMotionSources && typeof payload.cachedMotionSources === 'object'
+        ? payload.cachedMotionSources
+        : {};
     state.sheetBlob = null;
     state.dirty = false;
     const emotions = payload.manifest.emotions || {};
@@ -375,6 +411,30 @@ const actions = {
 
     async loadLocalBundle(fileList) {
         if (state.busy) return;
+        const files = Array.from(fileList || []);
+        const zipFile = files.find((f) => f.name.toLowerCase().endsWith('.zip') || f.type === 'application/zip');
+        if (zipFile) {
+            if (!state.selectedMascotId) {
+                announce('ZIP パッケージを取り込む対象マスコットを上部のセレクトボックスで選択してください。', true);
+                return;
+            }
+            state.busy = true;
+            stateManager.notify('busy');
+            announce(`ZIP パッケージ (${zipFile.name}) を検証・展開しています…`);
+            try {
+                const payload = await importSlotRigZip(state.selectedMascotId, zipFile, handleAuthRequired);
+                await applyServerRigPayload(payload);
+                state.stageMode = 'rig';
+                announce(`ZIP パッケージ (${zipFile.name}) を取り込みました。`);
+            } catch (err) {
+                announce(err.message, true);
+            } finally {
+                state.busy = false;
+                stateManager.notify('bundle-loaded');
+            }
+            return;
+        }
+
         state.busy = true;
         stateManager.notify('busy');
         try {
@@ -387,6 +447,9 @@ const actions = {
             state.checkedEmotionIds.clear();
             state.checkedActionIds.clear();
             state.sheetImage = bundle.sheetImage;
+            state.sheetImages = new Map([['main', bundle.sheetImage]]);
+            state.sheetUrls = {};
+            state.cachedMotionSources = {};
             state.sheetBlob = bundle.sheetBlob;
             state.sheetImageUrl = '';
             state.stageMode = 'rig';
@@ -401,6 +464,40 @@ const actions = {
         } finally {
             state.busy = false;
             stateManager.notify('bundle-loaded');
+        }
+    },
+
+    async importMotionVideoFile(file, { actionId, label, videoFrames, videoExtractMode, startSec, endSec }) {
+        if (!state.selectedMascotId || state.rigSource !== 'server' || state.busy) return;
+        state.busy = true;
+        state.retryPollJobId = null;
+        stateManager.notify('busy');
+        try {
+            if (state.dirty) {
+                await saveSlotRig(state.selectedMascotId, state.manifest, handleAuthRequired);
+                state.dirty = false;
+            }
+            const fd = new FormData();
+            fd.set('mascotId', state.selectedMascotId);
+            fd.set('actionId', actionId);
+            if (label) fd.set('label', label);
+            if (videoFrames) fd.set('videoFrames', String(videoFrames));
+            if (videoExtractMode) fd.set('videoExtractMode', String(videoExtractMode));
+            if (startSec) fd.set('startSec', String(startSec));
+            if (endSec) fd.set('endSec', String(endSec));
+            fd.set('video', file, file.name);
+            const started = await importMotionVideo(fd, handleAuthRequired);
+            state.activeJob = started.job;
+        } catch (err) {
+            state.busy = false;
+            announce(err.message, true);
+            stateManager.notify('job-finished');
+            return;
+        }
+        try {
+            await actions.pollActiveJob(state.activeJob.id, 'import-motion-video');
+        } catch (err) {
+            announce(err.message, true);
         }
     },
 
@@ -491,6 +588,18 @@ const actions = {
         return actions.startGenerationBatch(runActionGenerationBatch, options);
     },
 
+    startMotionActionsBatch(options) {
+        return actions.startGenerationBatch(runMotionActionGenerationBatch, options);
+    },
+
+    openPromptDialog(options) {
+        promptDialog.open(options);
+    },
+
+    assistPrompt(payload) {
+        return assistActionPrompt(payload, handleAuthRequired);
+    },
+
     startGenerationBatch(runBatch, options) {
         return runBatch(stateManager, options, {
             announce,
@@ -530,7 +639,7 @@ const actions = {
         state.retryPollJobId = null;
         stateManager.notify('busy');
         try {
-            if (['generate-emotion', 'reextract-emotions', 'generate-action', 'reextract-actions'].includes(jobRequest.kind) && state.dirty && state.rigSource === 'server') {
+            if (['generate-emotion', 'reextract-emotions', 'generate-action', 'generate-motion-action', 'reextract-actions'].includes(jobRequest.kind) && state.dirty && state.rigSource === 'server') {
                 await saveSlotRig(state.selectedMascotId, state.manifest, handleAuthRequired);
                 state.dirty = false;
             }
@@ -580,6 +689,8 @@ const actions = {
         }
     },
 };
+
+const promptDialog = setupPromptDialog(stateManager, actions);
 
 async function onSelectMascot({ keepCropMode = false } = {}) {
     if (state.selectedMascotId !== mascotSelect.value) {
@@ -672,7 +783,7 @@ function switchStep(nextStep) {
 stateManager.subscribe((_st, reason) => {
     syncToolbarAndShell();
     // 入力中・ドラッグ中・ジョブ進捗更新ではペイン DOM を再構築せずフォーカスと IME 変換を維持する
-    if (reason === 'crop' || reason === 'motion-param' || reason === 'onion-opacity' || reason === 'name-input' || reason === 'job-progress' || reason === 'batch-progress' || reason === 'stage-view' || reason === 'zoom' || reason === 'preview-emotion' || reason === 'action-face-transform') {
+    if (reason === 'crop' || reason === 'motion-param' || reason === 'onion-opacity' || reason === 'name-input' || reason === 'prompt-input' || reason === 'job-progress' || reason === 'batch-progress' || reason === 'stage-view' || reason === 'zoom' || reason === 'preview-emotion' || reason === 'action-face-transform') {
         return;
     }
     renderStudioPanels(stateManager, actions, stageRenderer, sheetDialog);
@@ -794,7 +905,7 @@ stageViewport.addEventListener('drop', (e) => {
     stageViewport.classList.remove('dragging');
     const files = Array.from(e.dataTransfer.files || []);
     if (state.busy || files.length === 0) return;
-    if (files.some((f) => f.name.toLowerCase().endsWith('.json'))) {
+    if (files.some((f) => f.name.toLowerCase().endsWith('.zip') || f.name.toLowerCase().endsWith('.json'))) {
         actions.loadLocalBundle(files);
     } else {
         actions.openStandingFile(files[0]);
