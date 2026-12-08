@@ -1,0 +1,10 @@
+{
+    "name": "tonarice-mascot-studio",
+    "private": true,
+    "type": "module",
+    "scripts": {
+        "dev": "npm --prefix mascot-editor run dev",
+        "start": "npm --prefix mascot-editor run start",
+        "test": "npm --prefix mascot-editor test"
+    }
+}
