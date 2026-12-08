@@ -5,9 +5,10 @@ description = "Add your description here"
 requires-python = ">=3.12"
 dependencies = [
     "mediapipe>=0.10.35",
-    "onnxruntime>=1.27.0",
+    "onnxruntime>=1.27.0; sys_platform != 'win32' or platform_machine != 'AMD64'",
+    "onnxruntime-gpu[cuda,cudnn]>=1.29.0,<2; sys_platform == 'win32' and platform_machine == 'AMD64'",
     "opencv-python-headless>=4.13.0.92",
     "pillow>=13.0.0",
     "pytest>=9.0.3",
-    "rembg[cpu]>=2.0.82",
+    "rembg>=2.0.82",
 ]

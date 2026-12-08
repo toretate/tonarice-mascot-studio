@@ -125,7 +125,16 @@ export function cancelStudioJob(jobId, onAuthRequired = null) {
     return requestJson(`/api/mascot-studio/jobs/${encodeURIComponent(jobId)}`, { method: 'DELETE' }, onAuthRequired);
 }
 
-/** Cloud AI / ローカル LLM へアクション・動的モーション用プロンプト作成・改善を相談する。 */
+/** ポーズ生成用に組み立てた既定の最終プロンプトを取得する。 */
+export function previewPosePrompt(payload, onAuthRequired = null) {
+    return requestJson('/api/mascot-studio/preview-pose-prompt', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+    }, onAuthRequired);
+}
+
+/** AI にアクション・動的モーション用プロンプトの作成・改善を相談する。 */
 export function assistActionPrompt(payload, onAuthRequired = null) {
     return requestJson(
         '/api/mascot-studio/assist-prompt',

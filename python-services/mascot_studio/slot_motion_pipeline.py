@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import sys
 from pathlib import Path
@@ -11,22 +12,25 @@ from typing import Any
 import cv2
 import numpy as np
 
+from .action_background import load_batch_background_remover
 from .body_rig import CANVAS_H, CANVAS_W
 from .errors import InvalidInputError
 from .image_io import load_validated_rgba, save_png_atomic
 from .motion_action import (
     DEFAULT_MOTION_IMAGE_MODEL,
     MOTION_ACTION_PRESETS,
-    detect_loop_cycle,
-    extract_frames_from_video,
+    detect_loop_signatures,
+    extract_selected_frames_from_video,
     generate_motion_sheet_gemini,
     generate_motion_sheet_local,
+    is_transparent_motion_frame,
     normalize_sequence_frames,
     pack_motion_action_sequence,
     remove_frame_backgrounds,
-    select_active_motion_frames,
+    select_active_motion_signatures,
     split_sprite_grid,
 )
+from .motion_background_cache import remove_video_backgrounds
 from .motion_video_provider import (
     DEFAULT_MOTION_VIDEO_MODEL,
     MOTION_VIDEO_PRESETS,
@@ -168,13 +172,6 @@ def _extract_video_cells(
 ) -> tuple[list[np.ndarray], int, dict[str, Any]]:
     """ローカル動画ファイルから ffmpeg 展開およびループ／動作区間抽出を実行する。"""
     _emit_progress(f"動画から連番フレームを抽出しています ({video_path.name})…")
-    raw_frames = extract_frames_from_video(
-        video_path,
-        max_fps=24.0,
-        max_frames=240,
-        start_sec=start_sec,
-        end_sec=end_sec,
-    )
     cnt = max(4, int(target_frames))
     eff_fps = base_fps
     if cnt > 8:
@@ -185,16 +182,18 @@ def _extract_video_cells(
     if resolved_mode == "auto":
         resolved_mode = str(video_preset.get("extract_mode") or ("oneshot" if loop_mode == "oneshot" else "loop"))
 
-    if resolved_mode == "oneshot":
-        info = select_active_motion_frames(raw_frames, target_frames=cnt)
-        cells = [raw_frames[i] for i in info["indices"]]
-        return cells, eff_fps, {"mode": "oneshot", **info}
+    def select(signatures: list[np.ndarray]) -> dict[str, Any]:
+        if resolved_mode == "oneshot":
+            return {"mode": "oneshot", **select_active_motion_signatures(signatures, target_frames=cnt)}
 
-    max_p = len(raw_frames) - 1 if action_id == "spin" else min(len(raw_frames) - 1, max(48, cnt * 4))
-    min_p = min(max_p, max(cnt, len(raw_frames) // 2) if action_id == "spin" else cnt)
-    info = detect_loop_cycle(raw_frames, min_period=min_p, max_period=max_p, target_frames=cnt)
-    cells = [raw_frames[i] for i in info["indices"]]
-    return cells, eff_fps, {"mode": "loop", **info}
+        length = len(signatures)
+        max_p = length - 1 if action_id == "spin" else min(length - 1, max(48, cnt * 4))
+        min_p = min(max_p, max(cnt, length // 2) if action_id == "spin" else cnt)
+        info = detect_loop_signatures(signatures, min_period=min_p, max_period=max_p, target_frames=cnt)
+        return {"mode": "loop", **info}
+
+    cells, info = extract_selected_frames_from_video(video_path, select, start_sec=start_sec, end_sec=end_sec)
+    return cells, eff_fps, info
 
 
 def _finalize_motion_sequence(
@@ -213,15 +212,45 @@ def _finalize_motion_sequence(
     ground_anchor: tuple[int, int],
     motion_prompt: str = "",
     motion_config: dict[str, Any] | None = None,
+    background_cache: Path | None = None,
+    bg_backend: str = "auto",
+    bg_model: str = "toonout",
+    comfy_url: str | None = None,
+    env_file: str | Path | None = None,
     remover: Any = None,
 ) -> dict[str, Any]:
     """切り出し済みセル群へ背景除去・正規化・専用シートパックを行い、slot_rig.json を原子更新する。"""
-    _emit_progress(f"'{action_id}' の {len(cells)} コマを背景除去しています…")
-    clean_frames = remove_frame_backgrounds(
-        cells,
-        remover=remover,
-        progress_cb=lambda cur, total: _emit_progress(f"'{action_id}' の背景除去中 ({cur}/{total})…"),
-    )
+    batch_remover = None
+    signature = None
+    if remover is None and any(not is_transparent_motion_frame(frame) for frame in cells):
+        batch_remover, signature = load_batch_background_remover(
+            backend=bg_backend, bg_model=bg_model, comfy_url=comfy_url, env_file=env_file,
+        )
+        backend_label = {
+            "comfyui": "ComfyUI GPU / BiRefNet_toonout",
+            "onnx-cuda": f"ONNX CUDA / {bg_model}",
+            "onnx-cpu": f"ONNX CPU / {bg_model}",
+        }.get(batch_remover.route, f"ONNX / {bg_model}")
+        _emit_progress(f"'{action_id}' の {len(cells)} コマを背景除去しています ({backend_label})…")
+
+    def report_background_progress(cur: int, total: int) -> None:
+        _emit_progress(f"'{action_id}' の背景除去中 ({cur}/{total})…")
+
+    if background_cache is not None and batch_remover is not None:
+        clean_frames = remove_video_backgrounds(
+            cells,
+            background_cache if os.environ.get("MASCOT_STUDIO_MOTION_BG_CACHE") != "0" else None,
+            batch_remover=batch_remover,
+            model_signature=signature,
+            progress_cb=report_background_progress,
+            on_cache_hit=lambda: _emit_progress(f"'{action_id}' の背景除去済みコマを再利用しています…"),
+            reuse_similar_masks=True,
+            on_mask_reuse=lambda count: _emit_progress(f"'{action_id}' の {count} コマで輪郭が同じマスクを再利用しました…"),
+        )
+    else:
+        clean_frames = remove_frame_backgrounds(
+            cells, remover=remover, batch_remover=batch_remover, progress_cb=report_background_progress,
+        )
 
     _emit_progress(f"'{action_id}' の身長・接地アンカーを正規化しています…")
     cw = int(manifest.get("canvas", {}).get("width", CANVAS_W))
@@ -327,6 +356,8 @@ def generate_slot_motion_action(
     fps_override: int | None = None,
     loop_override: str | None = None,
     video_generator: Any = None,
+    bg_backend: str = "auto",
+    bg_model: str = "toonout",
     remover: Any = None,
 ) -> dict[str, Any]:
     """動的モーション（sequence）アクションを生成またはローカルキャッシュから再生成し、slot_rig.json へ登録する。"""
@@ -504,6 +535,11 @@ def generate_slot_motion_action(
             if provider == "comfyui-i2v"
             else None
         ),
+        background_cache=(motion_cache_dir / f"{clean_aid}_backgrounds.npz") if extract_meta else None,
+        bg_backend=bg_backend,
+        bg_model=bg_model,
+        comfy_url=comfy_url,
+        env_file=env_file,
         remover=remover,
     )
     return {
@@ -529,6 +565,10 @@ def import_slot_motion_video(
     end_sec: float | None = None,
     fps_override: int | None = None,
     loop_override: str | None = None,
+    bg_backend: str = "auto",
+    bg_model: str = "toonout",
+    comfy_url: str | None = None,
+    env_file: str | Path | None = None,
     remover: Any = None,
 ) -> dict[str, Any]:
     """外部ツール生成動画やユーザー自作動画をローカルキャッシュ保存し、sequence アクションとして登録する。"""
@@ -588,6 +628,11 @@ def import_slot_motion_video(
         ref_height=ref_height,
         ground_anchor=ground_anchor,
         motion_prompt=resolved_prompt,
+        background_cache=motion_cache_dir / f"{clean_aid}_backgrounds.npz",
+        bg_backend=bg_backend,
+        bg_model=bg_model,
+        comfy_url=comfy_url,
+        env_file=env_file,
         remover=remover,
     )
     return {

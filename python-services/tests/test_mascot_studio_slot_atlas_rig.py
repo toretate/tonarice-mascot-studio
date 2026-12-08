@@ -305,6 +305,36 @@ def test_align_and_build_action_base_座りポーズが待機ポーズの床位�
     assert metrics["groundShiftY"] == 0
 
 
+def test_align_and_build_action_base_半透明の画素があっても外周が不透明なら背景を除去する(tmp_path: Path) -> None:
+    import cv2
+
+    from mascot_studio.image_io import save_png_atomic
+
+    orig = np.zeros((240, 200, 4), dtype=np.uint8)
+    orig[20:220, 60:140] = (180, 190, 200, 255)
+    qwen_output = np.full_like(orig, 255)
+    qwen_output[20:220, 60:140] = (180, 190, 200, 195)
+    ok, webp = cv2.imencode(".webp", qwen_output, [cv2.IMWRITE_WEBP_QUALITY, 101])
+    assert ok
+    raw_path = tmp_path / "wave_raw.png"
+    save_png_atomic(raw_path, cv2.imdecode(webp, cv2.IMREAD_UNCHANGED))
+
+    calls = []
+
+    def remove_background(bgr):
+        calls.append(bgr)
+        return orig.copy()
+
+    aligned, _ = align_and_build_action_base(raw_path, orig, orig, remove_background=remove_background)
+    assert len(calls) == 1
+    assert np.count_nonzero(aligned[:, :, 3]) < aligned.shape[0] * aligned.shape[1]
+    assert np.any(aligned[:, :, 3] == 255)
+
+    save_png_atomic(raw_path, orig)
+    align_and_build_action_base(raw_path, orig, orig, remove_background=remove_background)
+    assert len(calls) == 1
+
+
 def test_align_and_build_action_base_SIFTとECC失敗時にcanvas_fallbackへフォールバックする(tmp_path: Path) -> None:
     import cv2
 

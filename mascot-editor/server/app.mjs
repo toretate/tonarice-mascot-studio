@@ -52,8 +52,8 @@ const ALLOWED_JOB_KINDS = new Set([
     'reextract-emotions',
     'reextract-actions',
 ]);
-const ALLOWED_PROVIDERS = new Set(['gemini', 'gemini-omni', 'comfyui', 'comfyui-i2v', 'local']);
-const ALLOWED_PROMPT_LLM_PROVIDERS = new Set(['gemini', 'openai', 'openrouter', 'lmstudio', 'ollama']);
+const ALLOWED_PROVIDERS = new Set(['gemini', 'gemini-omni', 'comfyui', 'comfyui-i2v', 'local', 'qwen-image-21']);
+const ALLOWED_PROMPT_LLM_PROVIDERS = new Set(['gemini', 'openai', 'openrouter', 'lmstudio', 'ollama', 'qwen-image-21-enhancer']);
 const ALLOWED_PROMPT_MODES = new Set(['motion', 'pose']);
 const ALLOWED_STYLES = new Set(['auto', 'humanoid', 'nonhuman_crt']);
 const ALLOWED_VIDEO_ASPECT_RATIOS = new Set(['9:16', '16:9']);
@@ -480,6 +480,7 @@ export function createStandaloneServer(options = {}) {
                     cliArgs.push('--fps', String(Math.max(1, Math.min(30, Math.round(Number(fpsRaw))))));
                 }
                 if (loopMode) cliArgs.push('--loop', loopMode);
+                if (envFilePath) cliArgs.push('--env-file', envFilePath);
 
                 const job = jobs.startJob({
                     mascotId,
@@ -569,6 +570,17 @@ export function createStandaloneServer(options = {}) {
                 return;
             }
 
+            if (pathname === '/api/mascot-studio/preview-pose-prompt' && method === 'POST') {
+                const body = await readJsonBody(req);
+                if (!isValidSlotId(body?.actionId)) {
+                    throw new HttpError(400, 'アクション ID が無効です。');
+                }
+                const prompt = typeof body?.prompt === 'string' ? body.prompt.trim().slice(0, 8000) : '';
+                const result = await jobs.runSlotCli(['preview-pose-prompt', '--action', body.actionId, '--prompt=' + prompt]);
+                sendJson(res, 200, result);
+                return;
+            }
+
             if (pathname === '/api/mascot-studio/assist-prompt' && method === 'POST') {
                 const body = await readJsonBody(req);
                 const mode = typeof body?.mode === 'string' && body.mode.trim() ? body.mode.trim() : 'motion';
@@ -615,6 +627,17 @@ export function createStandaloneServer(options = {}) {
                     '--llm-provider',
                     llmProvider,
                 ];
+                const isQwenEnhancer = llmProvider === 'qwen-image-21-enhancer';
+                if (isQwenEnhancer) {
+                    if (mode !== 'pose' || !isValidMascotId(body?.mascotId)) {
+                        throw new HttpError(400, 'Qwen Enhancer には保存済みのポーズ用リグが必要です。');
+                    }
+                    const paths = storage.resolveMascotPaths(body.mascotId);
+                    if (!fs.existsSync(paths.manifestPath)) {
+                        throw new HttpError(404, '基準立ち絵を含むリグが見つかりません。');
+                    }
+                    cliArgs.push('--rig-dir', paths.rigDir);
+                }
                 if (label) cliArgs.push('--label', label);
                 if (idea) cliArgs.push('--idea', idea);
                 if (currentPrompt) cliArgs.push('--current-prompt', currentPrompt);
@@ -633,7 +656,7 @@ export function createStandaloneServer(options = {}) {
                     cliArgs.push('--env-file', envFilePath);
                 }
 
-                const result = await jobs.runSlotCli(cliArgs);
+                const result = await jobs.runSlotCli(cliArgs, isQwenEnhancer ? { timeout: 660_000 } : undefined);
                 sendJson(res, 200, result);
                 return;
             }
@@ -731,7 +754,7 @@ export function createStandaloneServer(options = {}) {
                 if (!ALLOWED_JOB_KINDS.has(kind)) {
                     throw new HttpError(400, '未対応のジョブ種別です。');
                 }
-                if (!ALLOWED_PROVIDERS.has(provider)) {
+                if (!ALLOWED_PROVIDERS.has(provider) || (provider === 'qwen-image-21' && kind !== 'generate-action')) {
                     throw new HttpError(400, '未対応の生成エンジンです。');
                 }
                 if (!ALLOWED_STYLES.has(style)) {
@@ -923,7 +946,7 @@ export function createStandaloneServer(options = {}) {
 
                 const skipModelAndEnv = kind === 'reextract-emotions' || kind === 'reextract-actions';
                 if (!skipModelAndEnv && model) cliArgs.push('--model', model);
-                if (!skipModelAndEnv && (provider === 'gemini' || provider === 'gemini-omni' || provider === 'comfyui' || provider === 'comfyui-i2v') && envFilePath) {
+                if (!skipModelAndEnv && (kind === 'generate-motion-action' || provider === 'gemini' || provider === 'gemini-omni' || provider === 'comfyui' || provider === 'comfyui-i2v' || provider === 'qwen-image-21') && envFilePath) {
                     cliArgs.push('--env-file', envFilePath);
                 }
 

@@ -121,6 +121,28 @@
         </div>
     </dialog>
 
+    <dialog id="final-pose-prompt-dialog" aria-labelledby="final-pose-prompt-title">
+        <div class="dialog-shell">
+            <header class="dialog-header">
+                <h1 id="final-pose-prompt-title">最終ポーズプロンプト</h1>
+            </header>
+            <div class="final-pose-prompt-body">
+                <label class="field-label">
+                    ComfyUI に送るプロンプト
+                    <textarea id="final-pose-prompt-body" rows="13" maxlength="12000" spellcheck="false"></textarea>
+                </label>
+                <p id="final-pose-prompt-status" class="status" role="status"></p>
+            </div>
+            <footer class="prompt-dialog-footer">
+                <button id="final-pose-prompt-reset" type="button" class="btn-quiet">自動生成に戻す</button>
+                <form method="dialog">
+                    <button type="submit" class="btn-quiet">キャンセル</button>
+                </form>
+                <button id="final-pose-prompt-apply" type="button" class="btn-primary">適用</button>
+            </footer>
+        </div>
+    </dialog>
+
     <dialog id="prompt-dialog" closedby="any" aria-labelledby="prompt-dialog-title">
         <div class="dialog-shell prompt-dialog-shell">
             <header class="dialog-header">
@@ -134,7 +156,7 @@
             </header>
             <div class="prompt-dialog-body">
                 <section class="prompt-assist-pane" aria-label="AI 相談設定">
-                    <h2 class="pane-heading">AI に相談して作成・改善（Cloud AI / ローカル LLM）</h2>
+                    <h2 class="pane-heading">AI に相談して作成・改善</h2>
                     <label class="field-label">
                         相談先 AI / LLM
                         <select id="prompt-llm-provider">
@@ -143,10 +165,11 @@
                             <option value="openrouter">Cloud AI: OpenRouter</option>
                             <option value="lmstudio">ローカル LLM: LM Studio (127.0.0.1:1234)</option>
                             <option value="ollama">ローカル LLM: Ollama (127.0.0.1:11434)</option>
+                            <option value="qwen-image-21-enhancer" hidden disabled>ComfyUI: Qwen Image 2.1 Prompt Enhancer</option>
                         </select>
                     </label>
                     <div class="field-grid">
-                        <label class="field-label">
+                        <label id="prompt-llm-model-wrap" class="field-label">
                             モデル名（空=既定 / 自動検出）
                             <input id="prompt-llm-model" type="text" placeholder="空欄で既定モデル" maxlength="100">
                         </label>

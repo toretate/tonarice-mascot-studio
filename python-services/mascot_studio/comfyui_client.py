@@ -898,6 +898,33 @@ def load_seethrough_layers_json(json_path: str | Path) -> tuple[int, int, list[P
     return canvas_w, canvas_h, layers
 
 
+def build_birefnet_rmbg_batch_workflow(
+    uploaded_images: list[str], *, model: str = "BiRefNet_toonout",
+) -> tuple[dict[str, Any], str]:
+    """入力順の画像バッチを BiRefNet で透過して PNG 出力する。"""
+    if not uploaded_images:
+        raise InvalidInputError("背景除去する画像がありません。")
+    graph = {
+        str(index): {"class_type": "LoadImage", "inputs": {"image": image}}
+        for index, image in enumerate(uploaded_images, start=1)
+    }
+    previous = "1"
+    for index in range(2, len(uploaded_images) + 1):
+        batch_id = str(len(graph) + 1)
+        graph[batch_id] = {"class_type": "ImageBatch", "inputs": {"image1": [previous, 0], "image2": [str(index), 0]}}
+        previous = batch_id
+    remover_id = str(len(graph) + 1)
+    graph[remover_id] = {
+        "class_type": "BiRefNetRMBG",
+        "inputs": {"model": model, "mask_blur": 0, "mask_offset": 0, "invert_output": False,
+                   "refine_foreground": False, "background": "Alpha", "background_color": "#222222",
+                   "image": [previous, 0]},
+    }
+    output_id = str(len(graph) + 1)
+    graph[output_id] = {"class_type": "SaveImage", "inputs": {"images": [remover_id, 0], "filename_prefix": "mascot_studio_rmbg"}}
+    return graph, output_id
+
+
 class ComfyUiClient:
     """ComfyUI の HTTP API（upload / prompt / history / view）を実行するクライアント。"""
 
@@ -921,6 +948,59 @@ class ComfyUiClient:
         self.get_bytes_transport = get_bytes_transport
         self.sleep_fn = sleep_fn or time.sleep
 
+    def _node_info(self, node_name: str, timeout_sec: float) -> dict[str, Any]:
+        try:
+            return get_json_with_logging(
+                provider="comfyui", label="ComfyUI", model=node_name,
+                url=f"{self.base_url}/object_info/{urllib.parse.quote(node_name, safe='')}",
+                headers={}, api_key="", timeout_sec=timeout_sec, transport=self.get_json_transport, quiet=True,
+            )
+        except CloudApiError:
+            return {}
+
+    def has_node(self, node_name: str, *, timeout_sec: float = 3.0) -> bool:
+        return node_name in self._node_info(node_name, timeout_sec)
+
+    def has_birefnet_rmbg_model(self, model_name: str = "BiRefNet_toonout", *, timeout_sec: float = 3.0) -> bool:
+        info = self._node_info("BiRefNetRMBG", timeout_sec)
+        try:
+            choices = info["BiRefNetRMBG"]["input"]["required"]["model"][0]
+            return isinstance(choices, list) and model_name in choices
+        except (KeyError, IndexError, TypeError):
+            return False
+
+    def run_rmbg_batch_workflow(
+        self,
+        png_bytes_list: list[bytes],
+        *,
+        model: str = "BiRefNet_toonout",
+        chunk_size: int = 4,
+        timeout_sec: float | None = None,
+        progress_cb: Callable[[int, int], None] | None = None,
+    ) -> list[bytes]:
+        """順序を維持しながら VRAM に収まるチャンクで背景を除去する。"""
+        total = len(png_bytes_list)
+        size = max(1, int(chunk_size))
+        if min(size, total) > 1 and not self.has_node("ImageBatch"):
+            size = 1
+        result = []
+        for start in range(0, total, size):
+            names = [self._upload_workflow_image(data, model) for data in png_bytes_list[start:start + size]]
+            graph, output_id = build_birefnet_rmbg_batch_workflow(names, model=model)
+
+            def extract_images(entry: dict[str, Any]) -> list[dict[str, Any]] | None:
+                output = entry.get("outputs", {}).get(output_id)
+                return output.get("images") if isinstance(output, dict) else None
+
+            images, _ = self._run_graph(graph, model, extract_images, timeout_sec=timeout_sec)
+            if not isinstance(images, list) or len(images) != len(names) or any(not isinstance(ref, dict) for ref in images):
+                raise CloudApiError("comfyui", "背景除去の出力枚数が入力と一致しません。")
+            for ref in images:
+                result.append(self._download_workflow_image(ref, model))
+                if progress_cb is not None:
+                    progress_cb(len(result), total)
+        return result
+
     def run_workflow(
         self,
         png_bytes: bytes,
@@ -935,26 +1015,7 @@ class ComfyUiClient:
     ) -> tuple[bytes, dict[str, Any]]:
         """顔クロップ画像を ComfyUI へアップロードし、ワークフロー実行後の画像バイナリを返す。"""
         effective_model = model or (Path(workflow_path).name if workflow_path else DEFAULT_COMFYUI_QWEN21_UNET)
-        upload_filename = f"mascot_face_{uuid.uuid4().hex[:12]}.png"
-
-        # 1. 画像アップロード
-        upload_res = post_multipart_with_logging(
-            provider="comfyui",
-            label="ComfyUI",
-            model=effective_model,
-            url=f"{self.base_url}/upload/image",
-            headers={},
-            fields={"overwrite": "true"},
-            files=[("image", upload_filename, "image/png", png_bytes)],
-            api_key="",
-            timeout_sec=min(self.timeout_sec, 30.0),
-            multipart_transport=self.multipart_transport,
-        )
-        uploaded_name = str(upload_res.get("name", "")).strip()
-        if not uploaded_name:
-            raise CloudApiError("comfyui", "ComfyUI 画像アップロード応答にファイル名が含まれていません。")
-        subfolder = str(upload_res.get("subfolder", "")).strip()
-        uploaded_ref = f"{subfolder}/{uploaded_name}" if subfolder else uploaded_name
+        uploaded_ref = self._upload_workflow_image(png_bytes, effective_model)
 
         # 2. ワークフロー構築またはカスタム JSON 差し込み
         resolved_seed = int(seed) if seed is not None else random.randint(0, 2**31 - 1)
@@ -979,7 +1040,51 @@ class ComfyUiClient:
             preferred_outputs = ["50"]
             workflow_label = "builtin:qwen_image_2.1"
 
-        # 3. プロンプト投入
+        image_ref, prompt_id = self._run_graph(
+            graph, effective_model, lambda entry: _extract_image_ref_from_history(entry, preferred_outputs)
+        )
+
+        edited_bytes = self._download_workflow_image(image_ref, effective_model)
+        metadata = {
+            "promptId": prompt_id,
+            "seed": resolved_seed,
+            "workflow": workflow_label,
+            "outputImage": image_ref,
+        }
+        return edited_bytes, metadata
+
+    def _upload_workflow_image(self, png_bytes: bytes, effective_model: str) -> str:
+        upload_filename = f"mascot_face_{uuid.uuid4().hex[:12]}.png"
+
+        # 1. 画像アップロード
+        upload_res = post_multipart_with_logging(
+            provider="comfyui",
+            label="ComfyUI",
+            model=effective_model,
+            url=f"{self.base_url}/upload/image",
+            headers={},
+            fields={"overwrite": "true"},
+            files=[("image", upload_filename, "image/png", png_bytes)],
+            api_key="",
+            timeout_sec=min(self.timeout_sec, 30.0),
+            multipart_transport=self.multipart_transport,
+        )
+        uploaded_name = str(upload_res.get("name", "")).strip()
+        if not uploaded_name:
+            raise CloudApiError("comfyui", "ComfyUI 画像アップロード応答にファイル名が含まれていません。")
+        subfolder = str(upload_res.get("subfolder", "")).strip()
+        return f"{subfolder}/{uploaded_name}" if subfolder else uploaded_name
+
+    def _run_graph(
+        self,
+        graph: dict[str, Any],
+        effective_model: str,
+        extract_output: Callable[[dict[str, Any]], Any],
+        *,
+        timeout_sec: float | None = None,
+    ) -> tuple[Any, str]:
+        timeout = self.timeout_sec if timeout_sec is None else float(timeout_sec)
+        # プロンプト投入
         client_id = uuid.uuid4().hex
         prompt_res = post_json_with_logging(
             provider="comfyui",
@@ -989,7 +1094,7 @@ class ComfyUiClient:
             headers={"Content-Type": "application/json"},
             payload={"prompt": graph, "client_id": client_id},
             api_key="",
-            timeout_sec=min(self.timeout_sec, 30.0),
+            timeout_sec=min(timeout, 30.0),
             transport=self.json_transport,
         )
         node_errors = prompt_res.get("node_errors")
@@ -1000,11 +1105,9 @@ class ComfyUiClient:
         if not prompt_id:
             raise CloudApiError("comfyui", "ComfyUI /prompt 応答に prompt_id が含まれていません。")
 
-        # 4. 履歴ポーリング待機
-        deadline = time.monotonic() + self.timeout_sec
+        # 履歴ポーリング待機
+        deadline = time.monotonic() + timeout
         history_url = f"{self.base_url}/history/{urllib.parse.quote(prompt_id)}"
-        image_ref: dict[str, Any] | None = None
-
         while True:
             hist = get_json_with_logging(
                 provider="comfyui",
@@ -1013,7 +1116,7 @@ class ComfyUiClient:
                 url=history_url,
                 headers={},
                 api_key="",
-                timeout_sec=min(self.timeout_sec, 30.0),
+                timeout_sec=min(timeout, 30.0),
                 transport=self.get_json_transport,
                 quiet=True,
             )
@@ -1026,9 +1129,11 @@ class ComfyUiClient:
                         "ComfyUI ワークフローの実行中にエラーが発生しました。",
                         details={"status": status_info},
                     )
-                image_ref = _extract_image_ref_from_history(entry, preferred_outputs)
-                if image_ref is not None:
-                    break
+                output = extract_output(entry)
+                if output is not None:
+                    return output, prompt_id
+                if isinstance(status_info, dict) and status_info.get("completed"):
+                    raise CloudApiError("comfyui", "ComfyUI の実行結果に指定された出力がありません。")
 
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -1036,7 +1141,29 @@ class ComfyUiClient:
                 raise CloudApiError("comfyui", "ComfyUIとの接続タイムアウト", is_timeout=True)
             self.sleep_fn(min(self.poll_interval_sec, max(0.01, remaining)))
 
-        # 5. 生成画像バイナリ取得
+    def run_qwen_pose_workflow(self, png_bytes: bytes, prompt_text: str, *, enhance: bool = False) -> bytes | str:
+        """ポーズ生成用または Enhancer 専用の API ワークフローを実行する。"""
+        workflow_dir = Path(__file__).resolve().parents[2] / "aiservice/image/comfy_workflows"
+        if enhance:
+            path = workflow_dir / "API_Qwen_image_2_1_i2i_prompt_enhancer.json"
+            uploaded_ref = self._upload_workflow_image(png_bytes, path.name)
+            graph, _ = load_and_patch_comfy_workflow(
+                path, uploaded_image=uploaded_ref, prompt_text=prompt_text, prompt_node_id="2", seed_node_id="2",
+            )
+
+            def extract_text(entry: dict[str, Any]) -> str | None:
+                values = entry.get("outputs", {}).get("24", {}).get("text")
+                return values[0] if isinstance(values, list) and values and isinstance(values[0], str) else None
+
+            text, _ = self._run_graph(graph, path.name, extract_text)
+            return text
+
+        path = workflow_dir / "API_Qwen_Image_2_1_i2i.json"
+        data, _ = self.run_workflow(png_bytes, prompt_text, workflow_path=path)
+        return data
+
+    def _download_workflow_image(self, image_ref: dict[str, Any], effective_model: str) -> bytes:
+        # 生成画像バイナリ取得
         query = urllib.parse.urlencode(
             {
                 "filename": str(image_ref.get("filename", "")),
@@ -1045,7 +1172,7 @@ class ComfyUiClient:
             }
         )
         view_url = f"{self.base_url}/view?{query}"
-        edited_bytes = get_bytes_with_logging(
+        return get_bytes_with_logging(
             provider="comfyui",
             label="ComfyUI",
             model=effective_model,
@@ -1055,13 +1182,6 @@ class ComfyUiClient:
             timeout_sec=min(self.timeout_sec, 60.0),
             transport=self.get_bytes_transport,
         )
-        metadata = {
-            "promptId": prompt_id,
-            "seed": resolved_seed,
-            "workflow": workflow_label,
-            "outputImage": image_ref,
-        }
-        return edited_bytes, metadata
 
     def _fetch_seethrough_layers_via_view(
         self,

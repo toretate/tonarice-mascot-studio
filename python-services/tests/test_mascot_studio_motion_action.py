@@ -145,7 +145,7 @@ def test_select_active_motion_frames_前後の静止区間を除いて動作区�
     assert len(set(res["indices"])) == 12
 
 
-def test_extract_frames_from_video_実ffmpegで合成MP4を展開しループ検出まで通せる(tmp_path: Path) -> None:
+def test_extract_frames_from_video_実ffmpegで合成MP4を展開しループ検出まで通せる(tmp_path: Path, monkeypatch) -> None:
     """実 ffmpeg で一時 MP4 を生成し、フレーム展開からループ周期検出まで一気通貫で動く。"""
     ffmpeg_exe = _find_ffmpeg()
     if ffmpeg_exe is None:
@@ -191,6 +191,19 @@ def test_extract_frames_from_video_実ffmpegで合成MP4を展開しループ検
     loop_info = detect_loop_cycle(extracted, min_period=6, max_period=12, target_frames=8)
     assert loop_info["period"] in (7, 8, 9)
     assert len(loop_info["indices"]) == 8
+
+    from mascot_studio import motion_action
+
+    with monkeypatch.context() as patch:
+        patch.setattr(motion_action, "extract_frames_from_video", lambda *_a, **_kw: pytest.fail("ffmpeg フォールバックが呼ばれました"))
+        selected, info = motion_action.extract_selected_frames_from_video(
+            mp4_path, lambda signatures: motion_action.detect_loop_signatures(
+                signatures, min_period=6, max_period=12, target_frames=8,
+            ), max_fps=8, max_frames=32,
+        )
+    assert info["period"] == loop_info["period"]
+    assert len(selected) == 8
+    assert all(frame.shape == (160, 160, 3) for frame in selected)
 
 
 def test_remove_frame_backgrounds_透過済みフレームをスキップし不透明フレームのみ背景除去できる() -> None:
@@ -1165,3 +1178,68 @@ def test_slot_motion_pipeline_カスタムポーズ遷移は自動判定でonesh
 
 
 
+
+
+def test_remove_frame_backgrounds_画素が一致するコマは順番を保って推論を再利用する() -> None:
+    frames = [np.full((20, 20, 3), color, dtype=np.uint8) for color in (30, 80, 30)]
+    calls = []
+    progress = []
+
+    def remove(bgr):
+        calls.append(int(bgr[0, 0, 0]))
+        return np.dstack((bgr, np.full(bgr.shape[:2], 255, dtype=np.uint8)))
+
+    result = remove_frame_backgrounds(frames, remover=remove, progress_cb=lambda i, n: progress.append((i, n)))
+    assert calls == [30, 80]
+    assert progress == [(1, 3), (2, 3), (3, 3)]
+    assert [int(frame[0, 0, 0]) for frame in result] == [30, 80, 30]
+    assert not np.shares_memory(result[0], result[2])
+
+
+def test_remove_video_backgrounds_同じコマは再利用しモデル変更と破損時は再推論する(tmp_path, monkeypatch):
+    from mascot_studio import motion_action
+    from mascot_studio.motion_background_cache import remove_video_backgrounds
+
+    model = tmp_path / "toonout.onnx"
+    model.write_bytes(b"model")
+    monkeypatch.setenv("MASCOT_STUDIO_TOONOUT_MODEL", str(model))
+    frames = [np.full((20, 20, 3), color, dtype=np.uint8) for color in (35, 75)]
+    calls = []
+    cache_hits = []
+
+    def remove(bgr):
+        calls.append(int(bgr[0, 0, 0]))
+        return np.dstack((bgr, np.full(bgr.shape[:2], 255, dtype=np.uint8)))
+
+    monkeypatch.setattr(motion_action, "load_toonout_remover", lambda: remove)
+    cache = tmp_path / "backgrounds.npz"
+
+    def run():
+        return remove_video_backgrounds(
+            frames, cache, progress_cb=lambda *_: None, on_cache_hit=lambda: cache_hits.append(True),
+        )
+
+    first = run()
+    np.testing.assert_array_equal(first, run())
+    assert calls == [35, 75]
+    assert cache_hits == [True]
+
+    frames.reverse()
+    assert [int(frame[0, 0, 0]) for frame in run()] == [75, 35]
+    assert calls == [35, 75]
+
+    frames.append(np.full((20, 20, 3), 110, dtype=np.uint8))
+    run()
+    assert calls == [35, 75, 110]
+
+    masks = set(cache.with_suffix("").glob("*.png"))
+    model.write_bytes(b"new model")
+    run()
+    assert calls[-3:] == [75, 35, 110]
+    assert len(calls) == 6
+
+    next(iter(set(cache.with_suffix("").glob("*.png")) - masks)).write_bytes(b"broken")
+    run()
+    assert len(calls) == 7
+    run()
+    assert len(calls) == 7

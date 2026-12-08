@@ -103,7 +103,7 @@ export function normalizeFaceRect(faceRect) {
 export function getActionSavedPrompt(manifest, actionId, mode = 'motion') {
     const act = manifest?.actions && Object.hasOwn(manifest.actions, actionId) ? manifest.actions[actionId] : null;
     if (!act || typeof act !== 'object') return '';
-    const key = mode === 'pose' ? 'pose' : 'motion';
+    const key = mode === 'pose' || mode === 'poseFinal' ? mode : 'motion';
     const raw = act.prompts && typeof act.prompts === 'object' ? act.prompts[key] : '';
     return typeof raw === 'string' ? raw : '';
 }
@@ -113,7 +113,7 @@ export function setActionSavedPrompt(manifest, actionId, mode, value) {
     if (!manifest?.actions || !Object.hasOwn(manifest.actions, actionId)) return;
     const act = manifest.actions[actionId];
     if (!act || typeof act !== 'object') return;
-    const key = mode === 'pose' ? 'pose' : 'motion';
+    const key = mode === 'pose' || mode === 'poseFinal' ? mode : 'motion';
     const text = typeof value === 'string' ? value : '';
     const nextPrompts = { ...(act.prompts && typeof act.prompts === 'object' ? act.prompts : {}) };
     if (text.trim()) {
@@ -234,6 +234,7 @@ export function createEditorState() {
 
         // Milestone 2 AI 生成設定＆非同期ジョブ状態
         aiProvider: 'gemini',
+        poseProvider: null,
         motionProvider: 'gemini-omni',
         motionVideoAspectRatio: '9:16',
         motionVideoResolution: '720p',

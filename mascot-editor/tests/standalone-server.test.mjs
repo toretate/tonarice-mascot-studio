@@ -30,6 +30,8 @@ import {
 import { EMOTION_PRESETS } from '../public/js/emotion-presets.js';
 import { StageRenderer } from '../public/js/stage-renderer.js';
 import { createStandaloneServer } from '../server/app.mjs';
+import { resolvePythonBin } from '../server/config.mjs';
+import { createJobManager } from '../server/jobs.mjs';
 
 test('groundAlign_待機ポーズから床位置を算出し静止アクションへ適用と頭部基準復帰ができる', () => {
     const sit = { baseRegion: 'sit', faceTransform: { x: 3, y: 4.25 }, groundOffsetY: -10 };
@@ -1214,4 +1216,94 @@ test('assistPrompt_アクション毎プロンプト保存ヘルパーとAI相�
         }),
     });
     assert.equal(badActionRes.status, 400);
+});
+
+
+test('assistPrompt_Qwen相談は保存済みリグのポーズだけを受け付ける', async (t) => {
+    const { baseUrl } = await startTestServer(t);
+    const request = (mode) => fetch(baseUrl + '/api/mascot-studio/assist-prompt', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+            mode,
+            actionId: 'wave',
+            mascotId: 'missing-mascot',
+            targetEngine: 'qwen-image-21',
+            llmProvider: 'qwen-image-21-enhancer',
+        }),
+    });
+
+    assert.equal((await request('motion')).status, 400);
+    assert.equal((await request('pose')).status, 404);
+});
+
+
+test('previewPosePrompt_既定の最終文を組み立て最終編集を元の指示と別に保存できる', async (t) => {
+    const { baseUrl } = await startTestServer(t);
+    const manifest = { actions: { wave: { prompts: { pose: 'Wave once' } } } };
+    const response = await fetch(baseUrl + '/api/mascot-studio/preview-pose-prompt', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ actionId: 'wave', prompt: getActionSavedPrompt(manifest, 'wave', 'pose') }),
+    });
+    assert.equal(response.status, 200);
+    const { prompt } = await response.json();
+    assert.match(prompt, /Change the arm\/body pose to: Wave once\./);
+    assert.match(prompt, /Keep the entire face unobstructed/);
+    const finalPrompt = '  Wave twice.  ';
+    setActionSavedPrompt(manifest, 'wave', 'poseFinal', finalPrompt);
+    assert.equal(getActionSavedPrompt(manifest, 'wave', 'poseFinal'), finalPrompt);
+    assert.equal(getActionSavedPrompt(manifest, 'wave', 'pose'), 'Wave once');
+    setActionSavedPrompt(manifest, 'wave', 'poseFinal', '');
+    assert.equal(getActionSavedPrompt(manifest, 'wave', 'poseFinal'), '');
+});
+
+
+test('startJob_動的モーションは進捗が続く間だけ期限を更新する', async (t) => {
+    const pythonDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mascot-job-timeout-'));
+    const packageDir = path.join(pythonDir, 'mascot_studio');
+    fs.mkdirSync(packageDir);
+    fs.writeFileSync(path.join(packageDir, 'slot_cli.py'), [
+        'import sys, time',
+        'if sys.argv[2] == "stalled":',
+        '    for _ in range(16):',
+        '        print("[progress] frame 1", file=sys.stderr, flush=True)',
+        '        time.sleep(0.15)',
+        'else:',
+        '    for i in range(16):',
+        '        print(f"[progress] frame {i}", file=sys.stderr, flush=True)',
+        '        time.sleep(0.15)',
+    ].join('\n'), 'utf8');
+
+    const jobs = createJobManager({
+        storage: { readSlotRigPayload: () => ({}) },
+        pythonBin: resolvePythonBin(),
+        pythonDir,
+        jobTimeoutMs: 1500,
+    });
+    t.after(() => {
+        jobs.dispose();
+        fs.rmSync(pythonDir, { recursive: true, force: true });
+    });
+
+    const cases = [
+        ['generate-motion-action', 'advancing', 'succeeded'],
+        ['import-motion-video', 'advancing', 'succeeded'],
+        ['generate-motion-action', 'stalled', 'failed'],
+        ['generate-action', 'advancing', 'failed'],
+    ];
+    const started = cases.map(([kind, progress], i) => jobs.startJob({
+        mascotId: 'test-mascot-' + i, kind, cliArgs: [kind, progress],
+    }));
+    const deadline = Date.now() + 8000;
+    while (Date.now() < deadline && started.some(({ id }) => jobs.getJob(id).status === 'running')) {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+
+    started.forEach(({ id }, i) => {
+        const result = jobs.getJob(id);
+        assert.equal(result.status, cases[i][2], cases[i].slice(0, 2).join(' '));
+        if (result.status === 'failed') assert.match(result.error, /タイムアウト/);
+        if (i === 2) assert.match(result.error, /進捗が途絶えた/);
+    });
 });

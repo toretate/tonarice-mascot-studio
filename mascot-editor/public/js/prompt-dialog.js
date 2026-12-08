@@ -13,6 +13,8 @@ export function setupPromptDialog(stateManager, actions) {
     const titleEl = document.getElementById('prompt-dialog-title');
     const metaEl = document.getElementById('prompt-dialog-meta');
     const providerSelect = document.getElementById('prompt-llm-provider');
+    const enhancerOption = providerSelect.querySelector('[value="qwen-image-21-enhancer"]');
+    const modelWrap = document.getElementById('prompt-llm-model-wrap');
     const modelInput = document.getElementById('prompt-llm-model');
     const urlWrap = document.getElementById('prompt-llm-url-wrap');
     const urlInput = document.getElementById('prompt-llm-url');
@@ -49,9 +51,10 @@ export function setupPromptDialog(stateManager, actions) {
         });
     }
 
-    function updateUrlVisibility() {
+    function updateProviderFields() {
         const isLocal = providerSelect.value === 'lmstudio' || providerSelect.value === 'ollama';
         urlWrap.hidden = !isLocal;
+        modelWrap.hidden = providerSelect.value === enhancerOption.value;
         if (isLocal) {
             urlInput.placeholder = providerSelect.value === 'ollama'
                 ? 'http://127.0.0.1:11434'
@@ -89,7 +92,7 @@ export function setupPromptDialog(stateManager, actions) {
     }
 
     providerSelect?.addEventListener('change', () => {
-        updateUrlVisibility();
+        updateProviderFields();
         syncLlmInputsToState();
     });
     modelInput?.addEventListener('input', syncLlmInputsToState);
@@ -135,7 +138,7 @@ export function setupPromptDialog(stateManager, actions) {
         const act = state.manifest?.actions?.[currentCtx.actionId] || {};
         const targetEngine = currentCtx.mode === 'motion'
             ? (state.motionProvider || 'comfyui')
-            : (state.aiProvider || 'gemini');
+            : (state.poseProvider || state.aiProvider || 'gemini');
 
         consulting = true;
         runBtn.disabled = true;
@@ -162,7 +165,8 @@ export function setupPromptDialog(stateManager, actions) {
                 ...(poseMeta.startLabel ? { startLabel: poseMeta.startLabel } : {}),
                 ...(poseMeta.endLabel ? { endLabel: poseMeta.endLabel } : {}),
                 llmProvider: providerSelect.value,
-                llmModel: modelInput.value.trim() || undefined,
+                llmModel: providerSelect.value === enhancerOption.value ? undefined : (modelInput.value.trim() || undefined),
+                ...(providerSelect.value === enhancerOption.value ? { mascotId: state.selectedMascotId } : {}),
                 llmBaseUrl: (providerSelect.value === 'lmstudio' || providerSelect.value === 'ollama')
                     ? (urlInput.value.trim() || undefined)
                     : undefined,
@@ -254,7 +258,7 @@ export function setupPromptDialog(stateManager, actions) {
 
             const modeLabel = currentCtx.mode === 'pose' ? '会話ポーズ' : '動的モーション';
             const engineLabel = currentCtx.mode === 'pose'
-                ? (state.aiProvider || 'gemini')
+                ? (state.poseProvider || state.aiProvider || 'gemini')
                 : (state.motionProvider || 'comfyui');
             const i2vSuffix = currentCtx.mode === 'motion' && engineLabel === 'comfyui-i2v'
                 ? (() => {
@@ -265,10 +269,18 @@ export function setupPromptDialog(stateManager, actions) {
             titleEl.textContent = `${targetId} : ${modeLabel}プロンプト詳細設定`;
             metaEl.textContent = `表示名: ${act.label || targetId} / 生成方式: ${engineLabel}${i2vSuffix}`;
 
-            providerSelect.value = state.promptLlmProvider || 'gemini';
+            const canEnhance = currentCtx.mode === 'pose' && state.rigSource === 'server' && Boolean(state.selectedMascotId);
+            enhancerOption.hidden = !canEnhance;
+            enhancerOption.disabled = !canEnhance;
+            const previousProvider = state.promptLlmProvider || 'gemini';
+            if (canEnhance && engineLabel === 'qwen-image-21') {
+                providerSelect.value = enhancerOption.value;
+            } else {
+                providerSelect.value = previousProvider === enhancerOption.value ? 'gemini' : previousProvider;
+            }
             modelInput.value = state.promptLlmModel || '';
             urlInput.value = state.promptLlmBaseUrl || '';
-            updateUrlVisibility();
+            updateProviderFields();
 
             const savedPrompt = getActionSavedPrompt(state.manifest, targetId, currentCtx.mode)
                 || (currentCtx.mode === 'pose' ? (state.actionPromptDrafts.get(targetId) || '') : '');

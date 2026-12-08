@@ -524,8 +524,10 @@ def align_and_build_action_base(
     else:
         raw_bgr = raw[:, :, :3].copy()
 
-    # 既存の透過を保持し、白背景の生画像には指定の背景除去を適用する。
-    if raw.ndim == 3 and raw.shape[2] == 4 and np.any(raw[:, :, 3] < 255):
+    # 外周に透過背景がある画像は既存のマスクを保持する。
+    # Qwen の出力では、背景が残った画像の一部にも半透明の画素が含まれる。
+    alpha = raw[:, :, 3] if raw.ndim == 3 and raw.shape[2] == 4 else None
+    if alpha is not None and (np.any(alpha[[0, -1], :] <= 20) or np.any(alpha[:, [0, -1]] <= 20)):
         raw_bgra = raw
     else:
         raw_bgra = (remove_background or _remove_white_background_action)(raw_bgr)

@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import math
 import shutil
 import subprocess
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -228,16 +230,27 @@ def detect_loop_cycle(
     max_period: int = 16,
     target_frames: int = 8,
 ) -> dict[str, Any]:
-    """自己類似度行列から 1 周期ループの開始位置・周期長・抽出インデックスを自動検出する。"""
-    n = len(frames)
+    """自己類似度行列から 1 周期ループを検出する。"""
+    return detect_loop_signatures(
+        [_build_frame_signature(frame) for frame in frames],
+        min_period=min_period, max_period=max_period, target_frames=target_frames,
+    )
+
+
+def detect_loop_signatures(
+    signatures: list[np.ndarray], *, min_period: int, max_period: int, target_frames: int,
+) -> dict[str, Any]:
+    n = len(signatures)
     if n < 2:
         raise InvalidInputError("ループ検出には少なくとも 2 フレーム以上が必要です。")
     if target_frames < 2:
         raise InvalidInputError("target_frames は 2 以上を指定してください。")
-
-    sigs = np.stack([_build_frame_signature(f) for f in frames], axis=0)
+    sigs = np.stack(signatures, axis=0)
     # 全ペア L1 平均誤差行列（N x N）
-    dist = np.mean(np.abs(sigs[:, None, :] - sigs[None, :, :]), axis=2)
+    # 特徴量の N×N×4096 一時配列を作らず、1 行ずつ同じ距離を求める。
+    dist = np.empty((n, n), dtype=np.float32)
+    for index, signature in enumerate(sigs):
+        dist[index] = np.mean(np.abs(sigs - signature), axis=1)
 
     eff_min = min(max(2, min_period), n - 1)
     eff_max = min(max(eff_min, max_period), n - 1)
@@ -287,14 +300,19 @@ def select_active_motion_frames(
     *,
     target_frames: int = 12,
 ) -> dict[str, Any]:
-    """ワンショット動画から動作開始〜終了区間を検出し、等間隔で target_frames 枚のインデックスを抽出する。"""
-    n = len(frames)
+    """ワンショット動画の動作区間を検出する。"""
+    return select_active_motion_signatures(
+        [_build_frame_signature(frame) for frame in frames], target_frames=target_frames,
+    )
+
+
+def select_active_motion_signatures(signatures: list[np.ndarray], *, target_frames: int) -> dict[str, Any]:
+    n = len(signatures)
     if n < 2:
         raise InvalidInputError("動作区間抽出には少なくとも 2 フレーム以上が必要です。")
     if target_frames < 2:
         raise InvalidInputError("target_frames は 2 以上を指定してください。")
-
-    sigs = np.stack([_build_frame_signature(f) for f in frames], axis=0)
+    sigs = np.stack(signatures, axis=0)
     step_diffs = np.mean(np.abs(sigs[1:] - sigs[:-1]), axis=1)
     max_diff = float(np.max(step_diffs)) if len(step_diffs) > 0 else 0.0
     thresh = max(1e-4, max_diff * 0.15)
@@ -328,6 +346,93 @@ def select_active_motion_frames(
         "end": int(end),
         "indices": [int(i) for i in indices],
     }
+
+
+def _read_capture_positions(
+    capture: cv2.VideoCapture, positions, transform: Callable[[np.ndarray], np.ndarray],
+) -> dict[int, np.ndarray]:
+    decoded = {}
+    current = -1
+    for position in positions:
+        if position in decoded:
+            continue
+        while current < position:
+            if not capture.grab():
+                return decoded
+            current += 1
+        ok, image = capture.retrieve()
+        if not ok:
+            return decoded
+        decoded[position] = transform(image)
+    return decoded
+
+
+def _capture_motion_frames(
+    path: Path,
+    select: Callable[[list[np.ndarray]], dict[str, Any]],
+    *,
+    max_fps: float,
+    max_frames: int,
+    start_sec: float,
+    end_sec: float | None,
+) -> tuple[list[np.ndarray], dict[str, Any]] | None:
+    capture = cv2.VideoCapture(str(path))
+    try:
+        fps = capture.get(cv2.CAP_PROP_FPS)
+        if not capture.isOpened() or not math.isfinite(fps) or fps <= 0:
+            return None
+
+        first = math.ceil(start_sec * fps - 1e-6)
+        end = math.ceil(end_sec * fps - 1e-6) if end_sec is not None else None
+        count = max_frames if end_sec is None else min(max_frames, max(1, round((end_sec - start_sec) * max_fps)))
+        positions = [first + int((i + 0.5) * fps / max_fps) for i in range(count)]
+        if end is not None:
+            positions = [pos for pos in positions if pos < end]
+        signatures = _read_capture_positions(capture, positions, _build_frame_signature)
+    finally:
+        capture.release()
+
+    positions = [pos for pos in positions if pos in signatures]
+    if len(positions) < 2:
+        return None
+    info = select([signatures[pos] for pos in positions])
+    selected_positions = [positions[index] for index in info["indices"]]
+
+    capture = cv2.VideoCapture(str(path))
+    try:
+        selected = _read_capture_positions(capture, sorted(set(selected_positions)), lambda image: image)
+    finally:
+        capture.release()
+    if len(selected) != len(set(selected_positions)):
+        return None
+    return [selected[pos] for pos in selected_positions], info
+
+
+def extract_selected_frames_from_video(
+    video_path: str | Path,
+    select: Callable[[list[np.ndarray]], dict[str, Any]],
+    *,
+    max_fps: float = 24.0,
+    max_frames: int = 240,
+    start_sec: float | None = None,
+    end_sec: float | None = None,
+) -> tuple[list[np.ndarray], dict[str, Any]]:
+    """動画を特徴量でスキャンし、必要なコマだけ元の解像度で取得する。"""
+    path = Path(video_path)
+    start = start_sec if start_sec is not None else 0.0
+    if max_fps <= 0 or max_frames <= 0 or start < 0 or (end_sec is not None and end_sec <= start):
+        raise InvalidInputError("動画の切り出し範囲またはフレーム設定が不正です。")
+    # 透過動画で使われるコンテナはアルファを保持する ffmpeg 経路を使う。
+    if path.suffix.lower() == ".mp4" and path.is_file():
+        try:
+            output = _capture_motion_frames(path, select, max_fps=max_fps, max_frames=max_frames, start_sec=start, end_sec=end_sec)
+        except cv2.error:
+            output = None
+        if output is not None:
+            return output
+    frames = extract_frames_from_video(path, max_fps=max_fps, max_frames=max_frames, start_sec=start_sec, end_sec=end_sec)
+    info = select([_build_frame_signature(frame) for frame in frames])
+    return [frames[index] for index in info["indices"]], info
 
 
 def _estimate_bg_color(img: np.ndarray) -> np.ndarray:
@@ -484,36 +589,68 @@ def _remove_tiny_floating_fragments(bgra: np.ndarray) -> np.ndarray:
     return out
 
 
+def is_transparent_motion_frame(frame: np.ndarray) -> bool:
+    return frame.ndim == 3 and frame.shape[2] == 4 and float(np.mean(frame[:, :, 3] < 20)) >= 0.10
+
+
+def motion_frame_digest(frame: np.ndarray) -> bytes:
+    key = hashlib.sha256(repr((frame.shape, frame.dtype.str)).encode())
+    key.update(np.ascontiguousarray(frame))
+    return key.digest()
+
+
 def remove_frame_backgrounds(
     frames: list[np.ndarray],
     *,
     remover: Any = None,
+    batch_remover: Any = None,
     progress_cb: Any = None,
 ) -> list[np.ndarray]:
-    """全フレームに対して未透過分のみ背景除去を実行し、微小ゴミ片をクリーン化する。"""
+    """未透過のユニークなコマだけ推論し、元の順序で独立したコマを返す。"""
     if not frames:
         raise InvalidInputError("背景除去対象のフレームが空です。")
 
-    active_remover = remover
-    results: list[np.ndarray] = []
-    total = len(frames)
-    for idx, frame in enumerate(frames, start=1):
-        if progress_cb is not None:
-            progress_cb(idx, total)
-        already_transparent = (
-            frame.ndim == 3
-            and frame.shape[2] == 4
-            and float(np.mean(frame[:, :, 3] < 20)) >= 0.10
-        )
-        if already_transparent:
-            bgra = frame.copy()
-        else:
-            if active_remover is None:
-                active_remover = load_toonout_remover()
-            bgr = frame[:, :, :3] if frame.shape[2] == 4 else frame
-            bgra = active_remover(bgr)
-        results.append(_remove_tiny_floating_fragments(bgra))
-    return results
+    unique = {}
+    keys = []
+    for frame in frames:
+        key = motion_frame_digest(frame)
+        keys.append(key)
+        unique.setdefault(key, frame)
+
+    processed = {}
+    if remover is None and batch_remover is not None:
+        unprocessed = {}
+        for key, frame in unique.items():
+            if is_transparent_motion_frame(frame):
+                processed[key] = _remove_tiny_floating_fragments(frame.copy())
+            else:
+                unprocessed[key] = frame[:, :, :3]
+        if unprocessed:
+            results = batch_remover(list(unprocessed.values()), progress_cb)
+            if len(results) != len(unprocessed):
+                raise InvalidInputError("背景除去結果の枚数が入力と一致しません。")
+            processed.update((key, _remove_tiny_floating_fragments(bgra)) for key, bgra in zip(unprocessed, results))
+    else:
+        for index, key in enumerate(keys, start=1):
+            if progress_cb is not None:
+                progress_cb(index, len(keys))
+            if key in processed:
+                continue
+            frame = unique[key]
+            if is_transparent_motion_frame(frame):
+                bgra = frame.copy()
+            else:
+                if remover is None:
+                    remover = load_toonout_remover()
+                bgra = remover(frame[:, :, :3])
+            processed[key] = _remove_tiny_floating_fragments(bgra)
+
+    result = []
+    seen = set()
+    for key in keys:
+        result.append(processed[key].copy() if key in seen else processed[key])
+        seen.add(key)
+    return result
 
 
 def _alpha_center_x(bgra: np.ndarray, *, top_ratio: float = 1.0) -> float:
@@ -708,15 +845,18 @@ def pack_motion_action_sequence(
     placements: dict[str, dict[str, int]] | None = None
 
     for candidate_scale in (1.0, 0.90, 0.82, 0.72, 0.62):
-        scaled_patches: dict[str, np.ndarray] = {}
-        for key, arr in raw_patches.items():
-            if candidate_scale == 1.0:
-                scaled_patches[key] = arr
-            else:
-                sh, sw = arr.shape[:2]
-                nw = max(4, int(round(sw * candidate_scale)))
-                nh = max(4, int(round(sh * candidate_scale)))
-                scaled_patches[key] = cv2.resize(arr, (nw, nh), interpolation=cv2.INTER_AREA)
+        dimensions = {
+            key: (arr.shape[1], arr.shape[0]) if candidate_scale == 1.0 else (
+                max(4, round(arr.shape[1] * candidate_scale)), max(4, round(arr.shape[0] * candidate_scale)),
+            )
+            for key, arr in raw_patches.items()
+        }
+        # 総面積がシート面積を超える候補は縮小してもその候補のサイズには収まらない。
+        if sum(w * h for w, h in dimensions.values()) > max_sheet_size ** 2:
+            continue
+        scaled_patches = raw_patches if candidate_scale == 1.0 else {
+            key: cv2.resize(arr, dimensions[key], interpolation=cv2.INTER_AREA) for key, arr in raw_patches.items()
+        }
         try:
             atlas_bgra, placements = pack_regions_to_atlas(
                 scaled_patches, pad=2, max_size=max_sheet_size

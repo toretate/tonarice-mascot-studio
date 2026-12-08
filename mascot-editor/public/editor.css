@@ -498,6 +498,8 @@ dialog::backdrop {
     max-height: 62vh;
 }
 
+.final-pose-prompt-body { padding: 1rem 1.15rem; overflow: auto; }
+
 .prompt-dialog-shell { width: min(94vw, 62rem); }
 .prompt-dialog-body {
     padding: 1rem 1.15rem;

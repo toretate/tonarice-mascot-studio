@@ -1172,12 +1172,16 @@ function renderStep3(leftPane, rightPane, stateManager, actions) {
             (() => {
                 const actProv = el('select', {
                     id: 'ai-action-provider-select',
-                    onChange: (e) => { state.aiProvider = e.target.value; },
+                    onChange: (e) => {
+                        state.poseProvider = e.target.value;
+                        stateManager.notify('pose-provider');
+                    },
                 },
                     el('option', { value: 'gemini' }, 'Gemini 画像編集'),
                     el('option', { value: 'local' }, 'ローカル合成 (テスト用)'),
+                    el('option', { value: 'qwen-image-21' }, 'ComfyUI (Qwen Image 2.1 i2i)'),
                 );
-                actProv.value = state.aiProvider || 'gemini';
+                actProv.value = state.poseProvider || state.aiProvider || 'gemini';
                 const savedPosePrompt = getActionSavedPrompt(m, actionId, 'pose') || promptDrafts.get(actionId) || '';
                 return el('div', { className: 'pane-section' },
                     el('label', { className: 'field-label' }, '生成エンジン', actProv),
@@ -1190,6 +1194,13 @@ function renderStep3(leftPane, rightPane, stateManager, actions) {
                             disabled: state.busy || !Object.hasOwn(acts, actionId),
                             onClick: () => actions.openPromptDialog({ mode: 'pose', actionId }),
                         }, '詳細・AI相談'),
+                        el('button', {
+                            type: 'button',
+                            className: 'btn-quiet btn-compact',
+                            hidden: actProv.value !== 'qwen-image-21',
+                            disabled: state.busy || !Object.hasOwn(acts, actionId),
+                            onClick: () => actions.openFinalPosePromptDialog(actionId),
+                        }, getActionSavedPrompt(m, actionId, 'poseFinal') ? '最終プロンプト（編集済み）' : '最終プロンプト'),
                     ),
                     el('textarea', {
                         id: 'action-prompt-input',

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import json
 import math
 import os
 import shutil
@@ -19,11 +20,13 @@ import numpy as np
 from .action_background import load_toonout_remover
 from .anime_face_landmarks import load_anime_face_detector
 from .body_rig import CANVAS_H, CANVAS_W, _trim_bgra
+from .comfyui_client import ComfyUiClient
 from .constants import DEFAULT_CLOUD_IMAGE_TIMEOUT_SEC, DEFAULT_GEMINI_IMAGE_MODEL
 from .errors import CloudApiError, InvalidInputError
 from .face_tint import separate_face_tint
 from .http_client import JsonTransportFn, post_json_with_logging, resolve_api_key, sanitize_secret
 from .image_io import load_validated_rgba, save_png_atomic
+from .motion_video_provider import resolve_comfyui_base_url
 from .noface_providers import (
     composite_pixel_locked_face,
     create_noface_generator,
@@ -1295,6 +1298,75 @@ def _action_ground_settings(
     return target_y, mode, offset
 
 
+def _encode_pose_reference(image_bgr: np.ndarray) -> bytes:
+    ok, encoded = cv2.imencode(".png", image_bgr)
+    if not ok:
+        raise InvalidInputError("基準立ち絵のエンコードに失敗しました。")
+    return encoded.tobytes()
+
+
+def enhance_slot_pose_prompt(
+    rig_dir: Path,
+    *,
+    action_id: str,
+    label: str = "",
+    idea: str = "",
+    current_prompt: str = "",
+    env_file: str | Path | None = None,
+) -> dict[str, Any]:
+    """基準立ち絵とポーズ指示を専用の Qwen i2i Enhancer ワークフロー に渡す。"""
+    clean_act = validate_slot_id(action_id, "actionId")
+    _, default_desc = ACTION_PROMPTS.get(clean_act, (clean_act, label or clean_act))
+    instruction = current_prompt.strip()
+    if idea.strip():
+        instruction = f"{instruction}\n{idea.strip()}".strip()
+    instruction = instruction or default_desc
+
+    manifest = load_rig_manifest(rig_dir)
+    orig = _restore_canvas_from_base_region(rig_dir, manifest, _load_raw_regions(rig_dir, manifest))
+    client = ComfyUiClient(resolve_comfyui_base_url(env_file=env_file), timeout_sec=600)
+    output = client.run_qwen_pose_workflow(
+        _encode_pose_reference(_rgba_to_white_bgr(orig)), instruction, enhance=True,
+    )
+    if not isinstance(output, str):
+        raise CloudApiError("comfyui", "Qwen Enhancer のテキストを取得できませんでした。")
+    text = output.rsplit("</think>", 1)[-1].strip()
+    if text.startswith("```") and text.endswith("```"):
+        text = text.partition("\n")[2].removesuffix("```").strip()
+    try:
+        result = json.loads(text)
+    except json.JSONDecodeError:
+        result = None
+    prompt = result.get("rewritten_prompt") if isinstance(result, dict) else text
+    if not isinstance(prompt, str) or not prompt.strip():
+        raise CloudApiError("comfyui", "Qwen Enhancer の提案文を取得できませんでした。")
+    if len(prompt.strip()) > 8000:
+        raise CloudApiError("comfyui", "Qwen Enhancer の提案文が 8000 文字を超えています。")
+    return {
+        "success": True,
+        "provider": "qwen-image-21-enhancer",
+        "model": "Qwen-Image-2.1-PE-I2I Heretic Q4_K_M",
+        "prompt": prompt.strip(),
+    }
+
+
+def build_slot_pose_prompt(action_id: str, prompt: str = "") -> str:
+    """アプリが既定で生成先に渡すポーズ指示を組み立てる。"""
+    clean_act = validate_slot_id(action_id, "actionId")
+    _, default_desc = ACTION_PROMPTS.get(clean_act, (clean_act, f"perform action: {clean_act}"))
+    user_desc = prompt.strip() or default_desc
+    return (
+        f"Keep this exact full-body character, outfit, head tilt, facing angle, proportions, and clean pure white #FFFFFF background.\n"
+        f"Do NOT change to a front A-pose or alter the head shape/art style.\n"
+        f"Change the arm/body pose to: {user_desc}.\n"
+        "Keep the frame upright and the torso balanced. Do not roll the camera or tilt the whole character sideways. "
+        "For standing poses, keep the feet grounded and the head centered naturally over the torso.\n"
+        "Keep the entire face unobstructed. Keep the eyes and mouth in their same relative positions within the head, "
+        "and keep hands, clothing and accessories clear of the cheeks and chin for independent facial overlays. "
+        "Output the full character completely inside the frame on a pure white background."
+    )
+
+
 def generate_slot_action(
     rig_dir: Path,
     *,
@@ -1311,7 +1383,7 @@ def generate_slot_action(
     clean_act = validate_slot_id(action_id, "actionId")
     if mouth_set != "auto":
         validate_slot_id(mouth_set, "mouthSet")
-    if provider not in ("gemini", "local"):
+    if provider not in ("gemini", "local", "qwen-image-21"):
         raise InvalidInputError(f"未対応のアクション生成プロバイダです: {provider}")
 
     _emit_progress(f"アクション '{clean_act}' の基準画像を取得しています…")
@@ -1321,13 +1393,12 @@ def generate_slot_action(
     noface_1024 = _load_or_build_base_noface(rig_dir, orig_1024, manifest)
     face_rect = _norm_face_rect(manifest.get("faceRect"), orig_1024.shape[1], orig_1024.shape[0])
 
-    default_label, default_desc = ACTION_PROMPTS.get(clean_act, (clean_act, f"perform action: {clean_act}"))
+    default_label, _ = ACTION_PROMPTS.get(clean_act, (clean_act, clean_act))
     existing_act = manifest.get("actions", {}).get(clean_act, {})
     existing_prompts = dict(existing_act.get("prompts")) if isinstance(existing_act.get("prompts"), dict) else {}
     resolved_label = (label or existing_act.get("label") or default_label).strip()
     saved_pose_prompt = str(existing_prompts.get("pose") or "").strip()
     effective_custom_prompt = prompt.strip() or saved_pose_prompt
-    user_desc = effective_custom_prompt or default_desc
 
     actions_dir = rig_dir / "actions"
     actions_dir.mkdir(parents=True, exist_ok=True)
@@ -1335,37 +1406,36 @@ def generate_slot_action(
 
     remove_background = None
     detect_face_landmarks = None
-    if provider == "gemini":
+    if provider != "local":
         _emit_progress("ToonOut の背景除去モデルを読み込んでいます…")
         remove_background = load_toonout_remover()
         detect_face_landmarks = load_anime_face_detector()
 
     white_bgr = _rgba_to_white_bgr(orig_1024)
-    if provider == "gemini":
-        _emit_progress(f"Gemini へアクション '{clean_act}' の全身ポーズ編集をリクエストしています…")
-        ok, enc = cv2.imencode(".png", white_bgr)
-        if not ok:
-            raise InvalidInputError("基準立ち絵のエンコードに失敗しました。")
-        action_prompt = (
-            f"Keep this exact full-body character, outfit, head tilt, facing angle, proportions, and clean pure white #FFFFFF background.\n"
-            f"Do NOT change to a front A-pose or alter the head shape/art style.\n"
-            f"Change the arm/body pose to: {user_desc}.\n"
-            "Keep the frame upright and the torso balanced. Do not roll the camera or tilt the whole character sideways. "
-            "For standing poses, keep the feet grounded and the head centered naturally over the torso.\n"
-            "Keep the entire face unobstructed. Keep the eyes and mouth in their same relative positions within the head, "
-            "and keep hands, clothing and accessories clear of the cheeks and chin for independent facial overlays. "
-            "Output the full character completely inside the frame on a pure white background."
-        )
-        edited_bytes = _call_gemini_image_edit(
-            image_png_bytes=enc.tobytes(),
-            prompt_text=action_prompt,
-            model=model,
-            env_file=env_file,
-            transport=transport,
-        )
+    if provider != "local":
+        image_png_bytes = _encode_pose_reference(white_bgr)
+        saved_final_prompt = existing_prompts.get("poseFinal")
+        action_prompt = build_slot_pose_prompt(clean_act, effective_custom_prompt)
+        if provider == "qwen-image-21" and isinstance(saved_final_prompt, str) and saved_final_prompt.strip():
+            action_prompt = saved_final_prompt
+        if provider == "qwen-image-21":
+            _emit_progress(f"ComfyUI の Qwen Image 2.1 でアクション '{clean_act}' を生成しています…")
+            client = ComfyUiClient(resolve_comfyui_base_url(env_file=env_file))
+            edited_bytes = client.run_qwen_pose_workflow(image_png_bytes, action_prompt)
+            if not isinstance(edited_bytes, bytes):
+                raise CloudApiError("comfyui", "Qwen Image 2.1 の生成画像を取得できませんでした。")
+        else:
+            _emit_progress(f"Gemini へアクション '{clean_act}' の全身ポーズ編集をリクエストしています…")
+            edited_bytes = _call_gemini_image_edit(
+                image_png_bytes=image_png_bytes,
+                prompt_text=action_prompt,
+                model=model,
+                env_file=env_file,
+                transport=transport,
+            )
         decoded = cv2.imdecode(np.frombuffer(edited_bytes, dtype=np.uint8), cv2.IMREAD_UNCHANGED)
         if decoded is None:
-            raise CloudApiError("gemini", "返却されたアクション画像をデコードできませんでした。")
+            raise CloudApiError("comfyui" if provider == "qwen-image-21" else provider, "返却されたアクション画像をデコードできませんでした。")
         save_png_atomic(raw_path, decoded)
     else:
         _emit_progress(f"ローカルテスト用のアクション '{clean_act}' 画像を生成しています…")

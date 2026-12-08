@@ -16,6 +16,8 @@ from .prompt_assistant import (
     assist_action_prompt,
 )
 from .slot_ai_pipeline import (
+    build_slot_pose_prompt,
+    enhance_slot_pose_prompt,
     generate_slot_action,
     generate_slot_emotion,
     generate_slot_noface_base,
@@ -104,7 +106,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ga.add_argument("--label", default="", help="アクション表示ラベル")
     p_ga.add_argument("--prompt", default="", help="ポーズ指示プロンプト")
     p_ga.add_argument("--mouth-set", default="auto", help="動作時口セット (auto または感情 ID)")
-    p_ga.add_argument("--provider", default="gemini", choices=["local", "gemini"], help="生成プロバイダ")
+    p_ga.add_argument("--provider", default="gemini", choices=["local", "gemini", "qwen-image-21"], help="生成プロバイダ")
     p_ga.add_argument("--model", default=None, help="画像編集モデル名")
     p_ga.add_argument("--env-file", default=None, help="API キー参照用 .env パス")
 
@@ -113,6 +115,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_reextract_act.add_argument("--action", action="append", help="対象アクション ID（複数指定可。省略時は idle 以外のすべて）")
 
     p_gma = sub.add_parser("generate-motion-action", help="動的モーション (sequence) を生成またはローカルキャッシュから再生成する")
+    p_gma.add_argument("--bg-backend", choices=["auto", "comfyui", "onnx"], default="auto", help="背景除去バックエンド")
+    p_gma.add_argument("--bg-model", choices=["toonout", "isnet-anime"], default="toonout", help="背景除去モデル")
     p_gma.add_argument("--rig-dir", required=True, help="slot_rig ディレクトリ")
     p_gma.add_argument("--action", required=True, help="対象アクション ID（例: walk, spin, jump）")
     p_gma.add_argument("--label", default="", help="アクション表示ラベル")
@@ -136,6 +140,10 @@ def _build_parser() -> argparse.ArgumentParser:
     p_gma.add_argument("--loop", default=None, choices=["cycle", "oneshot", "pingpong"], help="ループモード上書き")
 
     p_imv = sub.add_parser("import-motion-video", help="外部ツール生成動画やユーザー自作動画を sequence アクションへ取り込む")
+    p_imv.add_argument("--bg-backend", choices=["auto", "comfyui", "onnx"], default="auto", help="背景除去バックエンド")
+    p_imv.add_argument("--bg-model", choices=["toonout", "isnet-anime"], default="toonout", help="背景除去モデル")
+    p_imv.add_argument("--comfy-url", default=None, help="背景除去用 ComfyUI ベース URL")
+    p_imv.add_argument("--env-file", default=None, help="接続先参照用 .env パス")
     p_imv.add_argument("--rig-dir", required=True, help="slot_rig ディレクトリ")
     p_imv.add_argument("--action", required=True, help="対象アクション ID")
     p_imv.add_argument("--video", required=True, help="入力動画ファイルパス")
@@ -153,7 +161,12 @@ def _build_parser() -> argparse.ArgumentParser:
     p_kit.add_argument("--actions", default="walk,spin,jump", help="対象アクション ID（カンマ区切り）")
     p_kit.add_argument("--aspect-ratio", default="9:16", choices=["9:16", "16:9"], help="リファレンス画像のアスペクト比")
 
+    p_preview = sub.add_parser("preview-pose-prompt", help="ポーズ生成に使う既定の最終プロンプトを取得する")
+    p_preview.add_argument("--action", required=True, help="対象アクション ID")
+    p_preview.add_argument("--prompt", default="", help="ポーズ指示プロンプト")
+
     p_assist = sub.add_parser("assist-prompt", help="Cloud AI またはローカル LLM に相談してアクション／モーション用プロンプトを作成・改善する")
+    p_assist.add_argument("--rig-dir", help="Qwen Enhancer 用の基準立ち絵を含む slot_rig ディレクトリ")
     p_assist.add_argument("--mode", default="motion", choices=list(SUPPORTED_PROMPT_MODES), help="プロンプト種別 (motion / pose)")
     p_assist.add_argument("--action", required=True, help="対象アクション ID")
     p_assist.add_argument("--label", default="", help="アクション表示名（日本語）")
@@ -164,7 +177,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_assist.add_argument("--character-name", default="", help="マスコット名")
     p_assist.add_argument("--start-label", default="", help="I2V/FL2V 始点ポーズ名（任意）")
     p_assist.add_argument("--end-label", default="", help="FL2V 終点ポーズ名（指定時は FL2VA 形式で出力）")
-    p_assist.add_argument("--llm-provider", default="gemini", choices=list(SUPPORTED_PROMPT_LLM_PROVIDERS), help="相談先 LLM プロバイダ")
+    p_assist.add_argument("--llm-provider", default="gemini", choices=[*SUPPORTED_PROMPT_LLM_PROVIDERS, "qwen-image-21-enhancer"], help="相談先 LLM プロバイダ")
     p_assist.add_argument("--llm-model", default=None, help="相談先モデル名（任意）")
     p_assist.add_argument("--llm-base-url", default=None, help="ローカル LLM ベース URL（任意）")
     p_assist.add_argument("--env-file", default=None, help="API キー・接続先参照用 .env パス")
@@ -280,6 +293,8 @@ def main(argv: list[str] | None = None) -> int:
                 end_sec=args.end_sec,
                 fps_override=args.fps,
                 loop_override=args.loop,
+                bg_backend=args.bg_backend,
+                bg_model=args.bg_model,
             )
             result = {**res, "command": "generate-motion-action"}
         elif cmd == "import-motion-video":
@@ -294,6 +309,10 @@ def main(argv: list[str] | None = None) -> int:
                 end_sec=args.end_sec,
                 fps_override=args.fps,
                 loop_override=args.loop,
+                bg_backend=args.bg_backend,
+                bg_model=args.bg_model,
+                comfy_url=args.comfy_url,
+                env_file=args.env_file,
             )
             result = {**res, "command": "import-motion-video"}
         elif cmd == "export-video-kit":
@@ -305,23 +324,33 @@ def main(argv: list[str] | None = None) -> int:
                 aspect_ratio=args.aspect_ratio,
             )
             result = {**res, "command": "export-video-kit"}
+        elif cmd == "preview-pose-prompt":
+            result = {"success": True, "prompt": build_slot_pose_prompt(args.action, args.prompt)}
         elif cmd == "assist-prompt":
-            res = assist_action_prompt(
-                mode=args.mode,
-                action_id=args.action,
-                label=args.label,
-                idea=args.idea,
-                current_prompt=args.current_prompt,
-                target_engine=args.target_engine,
-                duration_sec=args.duration,
-                character_name=args.character_name,
-                start_label=args.start_label,
-                end_label=args.end_label,
-                llm_provider=args.llm_provider,
-                llm_model=args.llm_model,
-                llm_base_url=args.llm_base_url,
-                env_file=args.env_file,
-            )
+            if args.llm_provider == "qwen-image-21-enhancer":
+                if args.mode != "pose" or not args.rig_dir:
+                    raise InvalidInputError("Qwen Enhancer にはポーズ種別と基準立ち絵が必要です。")
+                res = enhance_slot_pose_prompt(
+                    rig_dir, action_id=args.action, label=args.label, idea=args.idea,
+                    current_prompt=args.current_prompt, env_file=args.env_file,
+                )
+            else:
+                res = assist_action_prompt(
+                    mode=args.mode,
+                    action_id=args.action,
+                    label=args.label,
+                    idea=args.idea,
+                    current_prompt=args.current_prompt,
+                    target_engine=args.target_engine,
+                    duration_sec=args.duration,
+                    character_name=args.character_name,
+                    start_label=args.start_label,
+                    end_label=args.end_label,
+                    llm_provider=args.llm_provider,
+                    llm_model=args.llm_model,
+                    llm_base_url=args.llm_base_url,
+                    env_file=args.env_file,
+                )
             result = {**res, "command": "assist-prompt"}
         else:
             raise InvalidInputError(f"未定義のコマンドです: {cmd}")

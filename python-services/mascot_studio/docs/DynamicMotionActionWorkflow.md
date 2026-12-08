@@ -90,7 +90,7 @@
 - 以降のフレーム数変更（8 / 12 / 16 コマ）、再生 FPS 調整、トリミング区間（`@start:end`）変更、アンカー／重心モード調整、背景除去のやり直しは、**`--reuse-raw`（または `--video` で保存済み MP4 を指定）により API を再呼び出しせずローカル動画ファイルから何度でも再生成できる**。
 
 #### 動画展開・フレーム抽出処理
-1. `extract_frames_from_video()` が `ffmpeg` で連番フレーム（最大 24fps・上限 240 枚、任意区間 `start_sec`〜`end_sec`）へ展開する。
+1. MP4 は OpenCV で最大 24fps・上限 240 コマをスキャンし、64×64 由来の特徴量だけを保持する。動作区間・ループ検出後に採用コマだけをフル解像度で読み直す。未対応コーデック、スキャン不能時、透過を保持する必要があるコンテナは従来の ffmpeg 展開を使う。
 2. 連続ループ系（`walk` 等）は `detect_loop_cycle()` が 64×64 特徴ベクトルによる自己類似度行列から開始位置 `s` と周期 `L` を自動検出して等間隔に抽出する。
 3. ワンショット／決めポーズ系（`jump`、人間らしい 1 回転 `spin` 等）は `select_active_motion_frames()` が前後の静止フレームを自動除去し、動作開始〜終了区間を等間隔で 8〜16 コマ抽出する。
 
@@ -112,8 +112,15 @@
 
 ### 共通ローカル後処理（API 不要・`--reuse-raw` で何度でも調整可能）
 
+スタンドアロン版の動的モーション生成・動画取り込みは、新しい進捗が届くたびに15分の待機期限を更新する。背景除去では各コマ開始時に進捗を通知する。
+
 1. **一括背景除去（`remove_frame_backgrounds`）**:
    - 既に透過率 10% 以上の BGRA フレームはそのまま通す。
+   - 1アクション内で画素が一致するコマは背景除去結果を再利用し、再生コマ数と順序を保持する。
+   - 既定の `auto` は ONNX CUDA を優先する。CUDA が利用できない場合は ComfyUI の `BiRefNetRMBG` / `BiRefNet_toonout` に未処理コマを最大4枚ずつ送る。ComfyUI が未接続・非対応・実行失敗の場合は ONNX CPU を使う。`ImageBatch` を利用できる環境で複数コマをまとめる。
+   - 各コマのクリーン化済みアルファを `ai_raw/motion/<アクションID>_backgrounds/` に1ch PNG で最大256件保存する。抽出コマ数や順番を変えても、画素とモデルの識別子が一致するコマを再利用する。
+   - 動画の未処理コマでは、64×64 の特徴量が近い隣接コマを候補にする。元の解像度で背景・輪郭に変化がなく、変化がほぼ不透明な前景の内側に限られる場合のみ、1つの推論マスクを最大2コマに再利用する。条件を外れるコマは個別に推論し、近似マスクはディスクへ保存しない。`MASCOT_STUDIO_MOTION_BG_CACHE=0` でディスクキャッシュを無効にしても同じ処理を行う。
+   - CLI の `--bg-backend auto|comfyui|onnx` と `--bg-model toonout|isnet-anime` で切り替える。軽量の isnet-anime は ONNX で実行する。ONNX Runtime は利用可能な CUDA、DirectML、CPU を順に選ぶ。 Windows x64 の Python 環境には CUDA 版 ONNX Runtime と CUDA・cuDNN ランタイムをインストールする。CPU 環境では CPU プロバイダーに切り替わる。CPU では最適化済みグラフをモデルの隣に保存し、同じモデルの次回起動で再利用する。`MASCOT_STUDIO_ONNX_PROVIDERS`、`MASCOT_STUDIO_ONNX_THREADS` で上書きできる。`MASCOT_STUDIO_ONNX_LOW_MEM=1` で CPU のメモリアリーナとメモリパターンを無効化し、`MASCOT_STUDIO_ONNX_OPT_CACHE=0` で最適化済みグラフの保存を無効化する。
    - 不透明画像が含まれる場合のみ `ToonOut ONNX`（`birefnet-toonout-fp16.onnx`）を 1 セッションだけ遅延ロードして全コマへ適用する。
    - 最大連結成分の 0.3% 未満かつ本体から離れた微小ゴミ片を自動消去する。
 2. **モード別スケール・アンカー正規化（`normalize_sequence_frames`）**:

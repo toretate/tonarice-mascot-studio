@@ -9,6 +9,7 @@ import {
     importSlotRigBundle,
     importSlotRigZip,
     initSlotRigFromMascot,
+    previewPosePrompt,
     readLocalBundleFiles,
     resynthesizeMouth,
     saveBrowserOutfit,
@@ -22,6 +23,7 @@ import {
     runMotionActionGenerationBatch,
 } from './js/generation-batch.js';
 import { createEmotionGalleryView } from './js/emotion-gallery.js';
+import { setupFinalPosePromptDialog } from './js/final-pose-prompt-dialog.js';
 import { setupPromptDialog } from './js/prompt-dialog.js';
 import { setupSheetDialog } from './js/sheet-dialog.js';
 import { renderStudioPanels } from './js/panels.js';
@@ -596,6 +598,10 @@ const actions = {
         promptDialog.open(options);
     },
 
+    openFinalPosePromptDialog(actionId) {
+        return finalPosePromptDialog.open(actionId);
+    },
+
     assistPrompt(payload) {
         return assistActionPrompt(payload, handleAuthRequired);
     },
@@ -691,6 +697,7 @@ const actions = {
 };
 
 const promptDialog = setupPromptDialog(stateManager, actions);
+const finalPosePromptDialog = setupFinalPosePromptDialog(stateManager, (payload) => previewPosePrompt(payload, handleAuthRequired));
 
 async function onSelectMascot({ keepCropMode = false } = {}) {
     if (state.selectedMascotId !== mascotSelect.value) {

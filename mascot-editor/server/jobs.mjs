@@ -67,6 +67,9 @@ export function createJobManager({ storage, pythonBin, pythonDir = PYTHON_SERVIC
         let stdoutBuf = '';
         let stderrBuf = '';
         let stderrLineBuf = '';
+        const watchProgress = args[0] === 'generate-motion-action' || args[0] === 'import-motion-video';
+        let lastProgress = '';
+        let cancelled = false;
         let timedOut = false;
         let settled = false;
         let killEscalationTimer = null;
@@ -114,7 +117,13 @@ export function createJobManager({ storage, pythonBin, pythonDir = PYTHON_SERVIC
             for (const rawLine of lines) {
                 const line = rawLine.trim();
                 if (line.startsWith('[progress]')) {
-                    callbacks.onProgress(sanitizeSecretText(line.slice('[progress]'.length).trim()));
+                    const progress = sanitizeSecretText(line.slice('[progress]'.length).trim());
+                    // 動画の生成・切り出し・背景除去が進んでいる間はジョブの期限を更新する。
+                    if (watchProgress && progress && progress !== lastProgress && !cancelled && !timedOut) {
+                        lastProgress = progress;
+                        timer.refresh();
+                    }
+                    callbacks.onProgress(progress);
                 }
             }
         });
@@ -131,26 +140,32 @@ export function createJobManager({ storage, pythonBin, pythonDir = PYTHON_SERVIC
             settled = true;
             cleanupTimers();
             if (timedOut) {
-                callbacks.onError(new Error('AI 生成ジョブがタイムアウトしました。'));
+                callbacks.onError(new Error(watchProgress
+                    ? '進捗が途絶えたため、AI 生成ジョブがタイムアウトしました。'
+                    : 'AI 生成ジョブがタイムアウトしました。'));
                 return;
             }
             callbacks.onComplete(code ?? 1, stdoutBuf, stderrBuf);
         });
 
         return {
-            cancel: terminateChild,
+            cancel() {
+                cancelled = true;
+                clearTimeout(timer);
+                terminateChild();
+            },
         };
     }
 
     /** 同期処理（init / update-part / resynthesize-mouth）向けに slot_cli を実行する。 */
-    async function runSlotCli(args) {
+    async function runSlotCli(args, { timeout = 90_000 } = {}) {
         try {
             const { stdout, stderr } = await execFileAsync(
                 resolvedPythonBin,
                 ['-m', 'mascot_studio.slot_cli', ...args],
                 {
                     cwd: pythonDir,
-                    timeout: 90_000,
+                    timeout,
                     maxBuffer: 10 * 1024 * 1024,
                 },
             );

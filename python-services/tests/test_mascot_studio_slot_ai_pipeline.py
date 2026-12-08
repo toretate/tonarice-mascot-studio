@@ -1005,3 +1005,25 @@ def test_reextract_slot_actions_複数シート分割時にactions_sheet画像�
     assert updated["regions"]["actions/sit/base"]["sheetId"] == "actions_0"
     sheet_img = load_validated_rgba(rig_dir / "actions_sheet_0.png").bgra
     assert sheet_img.shape[0] > 0 and sheet_img.shape[1] > 0
+
+
+def test_generate_slot_action_Qwenに保存済み最終プロンプトをそのまま渡す(tmp_path, monkeypatch):
+    standing = tmp_path / "human.png"
+    _make_humanoid_standing_png(standing)
+    rig_dir = tmp_path / "rig"
+    generate_slot_noface_base(rig_dir, base_image_path=standing, style="humanoid", provider="local")
+    final_prompt = "  Raise the left hand.\nKeep the pose balanced.  "
+    manifest_path = rig_dir / "slot_rig.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["actions"]["wave"] = {"prompts": {"pose": "Original pose.", "poseFinal": final_prompt}}
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    _stub_toonout(monkeypatch)
+    _stub_anime_face_detector(monkeypatch)
+
+    def generate(_self, reference, prompt):
+        assert prompt == final_prompt
+        return reference
+
+    monkeypatch.setattr(slot_ai_pipeline.ComfyUiClient, "run_qwen_pose_workflow", generate)
+    result = generate_slot_action(rig_dir, action_id="wave", provider="qwen-image-21")
+    assert result["manifest"]["actions"]["wave"]["prompts"]["poseFinal"] == final_prompt
