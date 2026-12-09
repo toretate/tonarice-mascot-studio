@@ -1,0 +1,17 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "name": "Mascot Studio: Server",
+            "type": "node",
+            "request": "launch",
+            "cwd": "${workspaceFolder}",
+            "program": "${workspaceFolder}/server.mjs",
+            "runtimeArgs": [
+                "--env-file-if-exists=.env.local",
+                "--env-file-if-exists=.env"
+            ],
+            "console": "integratedTerminal"
+        }
+    ]
+}
