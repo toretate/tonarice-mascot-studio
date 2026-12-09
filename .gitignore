@@ -1,54 +1,19 @@
-# Node.js and Frontend ignores
+# Node.js
 node_modules/
-
-# Vite / Electron Build outputs
-app/dist/
-app/dist-electron/
-app/dist-web/
-
-# Android build outputs and local SDK configuration
-android/.gradle/
-android/local.properties
-android/build/
-android/app/build/
 
 # IDE and OS files
 .idea/
 .DS_Store
 Thumbs.db
 
-# Project configs and dynamic mascot data
-config.json
-app/mascots/
-
-# Local plan docs & worktrees
-docs/plans/
-.worktrees/
-mascot-editor/workspace/
-chat_history.json
-
 # Local Environment
 .env
 .env.local
 
-# Nuxt ignores
-.nuxt/
-.output/
-.output
-.nuxt
-
-# Restored public mascot data (preventing tracking of personal data)
-app/src/public/mascots/
-storage/*
-
-# SQLite databases
-*.db
-*.db-journal
-*.db-wal
-*.db-shm
+# Local plan docs, worktrees, and mascot workspace
+docs/plans/
+.worktrees/
+workspace/
 
 # AI generated temp file
 scratch/
-
-# Base Prompt
-prompts/radio/ex_*.md
