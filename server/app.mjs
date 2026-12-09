@@ -393,6 +393,7 @@ export function createStandaloneServer(options = {}) {
                 const body = await readJsonBody(req);
                 const mascotId = typeof body?.mascotId === 'string' ? body.mascotId.trim() : '';
                 if (!isValidMascotId(mascotId)) throw new HttpError(400, 'マスコット ID が無効です。');
+                jobs.assertMascotJobIdle(mascotId, 'separate-layers');
                 sendJson(res, 200, storage.saveSlotLayersManifest(mascotId, body?.manifest));
                 return;
             }

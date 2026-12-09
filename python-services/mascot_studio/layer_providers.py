@@ -737,6 +737,7 @@ def _build_nanobanana3_layer_prompt() -> str:
 
 
 class GeminiNanoBanana3LayerSeparator:
+    # 従来の mascot_studio.cli separate-layers 用。Studio の slot_cli は4工程版を使う。
     """Gemini Nano Banana 3 (`gemini-nano-banana-3`) のレイヤー分解機能を用いたパーツ分けプロバイダ。"""
 
     provider_id = "gemini-nanobanana3"

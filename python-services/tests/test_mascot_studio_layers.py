@@ -507,6 +507,19 @@ def test_initial_group_レイヤー役割と日本語名から初期グループ
     assert _initial_group("other", "小物") == "other"
 
 
+def test_initial_group_SeeThroughの部位名と左右サフィックスを分類する() -> None:
+    names = {
+        "body_outfit": ["topwear", "bottomwear", "handwear-r", "legwear", "footwear", "neck"],
+        "hair_head": ["ears-l", "earwear-1", "headwear", "face base"],
+        "face_parts": ["irides-r", "eyewhite-l", "eyelash-l", "eyewear"],
+        "other": ["wings", "tail", "objects"],
+    }
+
+    for group, labels in names.items():
+        for label in labels:
+            assert _initial_group("other", label) == group, label
+
+
 def test_fit_layer_to_canvas_アスペクト比を保ってリグ寸法へ中央配置する() -> None:
     source = np.full((64, 64, 4), (20, 80, 140, 255), dtype=np.uint8)
 

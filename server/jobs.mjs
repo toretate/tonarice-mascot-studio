@@ -202,9 +202,9 @@ export function createJobManager({ storage, pythonBin, pythonDir = PYTHON_SERVIC
     }
 
     /** 非同期 AI 生成ジョブを起動する（同一マスコットで実プロセス終了まで 409 排他維持）。 */
-    function assertMascotJobIdle(mascotId) {
+    function assertMascotJobIdle(mascotId, kind = '') {
         for (const entry of jobStore.values()) {
-            if (entry.record.mascotId === mascotId && entry.processActive) {
+            if (entry.record.mascotId === mascotId && entry.processActive && (!kind || entry.record.kind === kind)) {
                 throw new HttpError(409, 'このマスコットでは別の AI 生成ジョブが実行中です。完了または終了後に再試行してください。');
             }
         }

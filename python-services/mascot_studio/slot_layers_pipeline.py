@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import uuid
 from datetime import datetime, timezone
@@ -57,11 +58,18 @@ def _fit_layer_to_canvas(image: np.ndarray, width: int, height: int) -> np.ndarr
 def _initial_group(role: str, name: str) -> str:
     """レイヤー名・役割から標準グループ ID を決める。"""
     text = f"{role} {name}".lower().replace("-", "_")
-    if any(word in text for word in ("hair", "head", "face_base", "face base", "髪", "頭", "顔ベース")):
+    tokens = set(re.split(r"[\s_]+", text))
+    # 耳のタグだけを照合し、topwear などの wear を耳と誤認しない。
+    if tokens & {"ear", "ears", "earwear"} or any(
+        word in text for word in ("hair", "head", "face_base", "face base", "髪", "頭", "顔ベース", "帽子", "耳")
+    ):
         return "hair_head"
-    if any(word in text for word in ("face", "eye", "mouth", "brow", "nose", "lip", "cheek", "facial", "顔", "目", "眉", "口", "鼻", "頬")):
+    if any(word in text for word in ("face", "eye", "iris", "irides", "mouth", "brow", "nose", "lip", "cheek", "facial", "顔", "目", "眉", "口", "鼻", "頬")):
         return "face_parts"
-    if any(word in text for word in ("body", "outfit", "cloth", "torso", "arm", "leg", "体", "衣装", "服", "腕", "脚")):
+    if any(word in text for word in (
+        "body", "neck", "outfit", "cloth", "torso", "topwear", "bottomwear", "handwear", "legwear",
+        "footwear", "arm", "hand", "leg", "shoe", "体", "首", "衣装", "服", "腕", "手", "脚", "靴",
+    )):
         return "body_outfit"
     return "other"
 

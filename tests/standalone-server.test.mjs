@@ -824,8 +824,14 @@ test('saveBrowserOutfit_立ち絵保存とマスコット一覧取得と楽観�
     assert.equal(badRes.status, 400);
 });
 
-test('layers_PUTでグループ設定とレイヤー表示順を保存しGETで復元できる', async (t) => {
-    const { baseUrl, workspaceDir } = await startTestServer(t);
+test('layers_PUTは分割中の保存を拒否し終了後にグループと表示順を復元できる', async (t) => {
+    const calls = [];
+    const { baseUrl, workspaceDir } = await startTestServer(t, {
+        jobRunner: (_args, callbacks) => {
+            calls.push(callbacks);
+            return { cancel: () => {} };
+        },
+    });
     const pngBytes = createTestCharacterPng(192, 224);
     const saveForm = new FormData();
     saveForm.append('operationId', crypto.randomUUID());
@@ -846,6 +852,9 @@ test('layers_PUTでグループ設定とレイヤー表示順を保存しGETで�
         ],
     };
     fs.writeFileSync(path.join(layersDir, 'layers_manifest.json'), JSON.stringify(initial));
+    const rigDir = path.dirname(layersDir);
+    fs.writeFileSync(path.join(rigDir, 'slot_rig.json'), JSON.stringify({ canvas: initial.canvas }));
+    fs.writeFileSync(path.join(rigDir, 'orig_standing.png'), pngBytes);
 
     const changed = {
         ...initial,
@@ -858,11 +867,24 @@ test('layers_PUTでグループ設定とレイヤー表示順を保存しGETで�
             { ...initial.layers[0], groupId: 'hair_group', visible: true, opacity: 0.9 },
         ],
     };
-    const putRes = await fetch(`${baseUrl}/api/mascot-studio/layers`, {
+    const saveLayers = () => fetch(`${baseUrl}/api/mascot-studio/layers`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ mascotId: saved.mascotId, manifest: changed }),
     });
+    const started = await fetch(`${baseUrl}/api/mascot-studio/jobs`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mascotId: saved.mascotId, kind: 'separate-layers', provider: 'local' }),
+    });
+    assert.equal(started.status, 202);
+    const { job } = await started.json();
+    assert.equal((await saveLayers()).status, 409);
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(layersDir, 'layers_manifest.json'), 'utf8')), initial);
+    assert.equal((await fetch(`${baseUrl}/api/mascot-studio/jobs/${job.id}`, { method: 'DELETE' })).status, 200);
+    assert.equal((await saveLayers()).status, 409);
+    calls[0].onComplete(1, '', '');
+    const putRes = await saveLayers();
     assert.equal(putRes.status, 200);
     const putPayload = await putRes.json();
     assert.deepEqual(putPayload.manifest.groups.map((group) => [group.id, group.visible, group.opacity, group.collapsed]), [
