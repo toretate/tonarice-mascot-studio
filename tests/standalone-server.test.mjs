@@ -28,6 +28,7 @@ import {
     setActionSavedPrompt,
 } from '../public/js/state.js';
 import { EMOTION_PRESETS } from '../public/js/emotion-presets.js';
+import { canRemoveSlot, removeSlot } from '../public/js/slot-removal.js';
 import { StageRenderer } from '../public/js/stage-renderer.js';
 import { createStandaloneServer } from '../server/app.mjs';
 import { resolvePythonBin } from '../server/config.mjs';
@@ -1306,4 +1307,35 @@ test('startJob_動的モーションは進捗が続く間だけ期限を更新�
         if (result.status === 'failed') assert.match(result.error, /タイムアウト/);
         if (i === 2) assert.match(result.error, /進捗が途絶えた/);
     });
+});
+
+test('slotRemoval_保護対象を除いて感情とアクションを削除し未使用アセットを整理できる', () => {
+    const manager = createEditorState();
+    const { state } = manager;
+    state.manifest = {
+        emotions: { normal: { label: '通常' }, joy: { label: '喜び', eye_open: 'joy/eyeOpen' } },
+        actions: { idle: { baseRegion: 'base' }, wave: { baseRegion: 'actions/wave/base' } },
+        regions: {
+            base: { sheetId: 'main' },
+            'joy/eyeOpen': { sheetId: 'emo_sheet' },
+            'actions/wave/base': { sheetId: 'act_sheet' },
+        },
+        sheets: { main: {}, emo_sheet: {}, act_sheet: {} },
+    };
+    state.sheetUrls = { main: '/m.png', emo_sheet: '/e.png', act_sheet: '/a.png' };
+    state.selectedEmotion = 'joy';
+    state.selectedAction = 'wave';
+
+    assert.equal(canRemoveSlot(state, 'emotion', 'normal'), false);
+    assert.equal(canRemoveSlot(state, 'action', 'idle'), false);
+    assert.equal(removeSlot(state, 'emotion', 'joy'), true);
+    assert.equal(state.selectedEmotion, 'normal');
+    assert.equal(Object.hasOwn(state.manifest.regions, 'joy/eyeOpen'), false);
+    assert.equal(Object.hasOwn(state.manifest.sheets, 'emo_sheet'), false);
+
+    assert.equal(removeSlot(state, 'action', 'wave'), true);
+    assert.equal(state.selectedAction, 'idle');
+    assert.equal(Object.hasOwn(state.manifest.regions, 'actions/wave/base'), false);
+    assert.equal(Object.hasOwn(state.manifest.sheets, 'act_sheet'), false);
+    assert.equal(state.dirty, true);
 });
