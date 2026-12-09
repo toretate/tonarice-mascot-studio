@@ -14,6 +14,7 @@ import {
     setActionSavedPrompt,
 } from './state.js';
 import { drawRegionThumbnail } from './stage-renderer.js';
+import { canRemoveSlot, isSlotRemovalBlocked, removeSlot } from './slot-removal.js';
 
 const BASIC_EMOTION_IDS = new Set(['joy', 'anger', 'sadness', 'surprise', 'embarrassment']);
 
@@ -474,6 +475,20 @@ function renderStep2(leftPane, rightPane, stateManager, actions) {
                             el('span', {}, slotLabel),
                             el('span', { className: 'slot-item-meta' }, `${readyCount}/5`),
                         ),
+                        canRemoveSlot(state, 'emotion', eid)
+                            ? el('button', {
+                                type: 'button',
+                                className: 'btn-quiet slot-remove-btn',
+                                title: `${slotLabel} を削除`,
+                                'aria-label': `${slotLabel} を削除`,
+                                disabled: isSlotRemovalBlocked(state),
+                                onClick: () => {
+                                    if (removeSlot(state, 'emotion', eid)) {
+                                        stateManager.notify('remove-emotion');
+                                    }
+                                },
+                            }, '×')
+                            : null,
                     );
                 }),
             ),
@@ -790,6 +805,20 @@ function renderStep3(leftPane, rightPane, stateManager, actions) {
                                     ? el('span', { className: 'slot-item-meta' }, 'ポーズ未作成')
                                     : null),
                         ),
+                        canRemoveSlot(state, 'action', aid)
+                            ? el('button', {
+                                type: 'button',
+                                className: 'btn-quiet slot-remove-btn',
+                                title: `${label} を削除`,
+                                'aria-label': `${label} を削除`,
+                                disabled: isSlotRemovalBlocked(state),
+                                onClick: () => {
+                                    if (removeSlot(state, 'action', aid)) {
+                                        stateManager.notify('remove-action');
+                                    }
+                                },
+                            }, '×')
+                            : null,
                     );
                 }),
             ),
