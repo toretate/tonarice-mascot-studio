@@ -14,7 +14,7 @@ import {
     setActionSavedPrompt,
 } from './state.js';
 import { drawRegionThumbnail } from './stage-renderer.js';
-import { canRemoveSlot, isSlotRemovalBlocked, removeSlot } from './slot-removal.js';
+import { getRemovableCheckedSlotIds, isSlotRemovalBlocked, removeCheckedSlots } from './slot-removal.js';
 
 const BASIC_EMOTION_IDS = new Set(['joy', 'anger', 'sadness', 'surprise', 'embarrassment']);
 
@@ -475,23 +475,23 @@ function renderStep2(leftPane, rightPane, stateManager, actions) {
                             el('span', {}, slotLabel),
                             el('span', { className: 'slot-item-meta' }, `${readyCount}/5`),
                         ),
-                        canRemoveSlot(state, 'emotion', eid)
-                            ? el('button', {
-                                type: 'button',
-                                className: 'btn-quiet slot-remove-btn',
-                                title: `${slotLabel} を削除`,
-                                'aria-label': `${slotLabel} を削除`,
-                                disabled: isSlotRemovalBlocked(state),
-                                onClick: () => {
-                                    if (removeSlot(state, 'emotion', eid)) {
-                                        stateManager.notify('remove-emotion');
-                                    }
-                                },
-                            }, '×')
-                            : null,
                     );
                 }),
             ),
+            (() => {
+                const removableIds = getRemovableCheckedSlotIds(state, 'emotion');
+                return el('button', {
+                    type: 'button',
+                    className: 'btn-quiet',
+                    disabled: removableIds.length === 0 || isSlotRemovalBlocked(state),
+                    onClick: () => {
+                        if (!window.confirm(`選択した ${removableIds.length} 件の感情を削除しますか？`)) return;
+                        if (removeCheckedSlots(state, 'emotion', removableIds) > 0) {
+                            stateManager.notify('remove-emotion');
+                        }
+                    },
+                }, `選択した感情を削除 (${removableIds.length})`);
+            })(),
         ),
         el('div', { className: 'pane-section' },
             el('div', { className: 'divider' }),
@@ -805,23 +805,23 @@ function renderStep3(leftPane, rightPane, stateManager, actions) {
                                     ? el('span', { className: 'slot-item-meta' }, 'ポーズ未作成')
                                     : null),
                         ),
-                        canRemoveSlot(state, 'action', aid)
-                            ? el('button', {
-                                type: 'button',
-                                className: 'btn-quiet slot-remove-btn',
-                                title: `${label} を削除`,
-                                'aria-label': `${label} を削除`,
-                                disabled: isSlotRemovalBlocked(state),
-                                onClick: () => {
-                                    if (removeSlot(state, 'action', aid)) {
-                                        stateManager.notify('remove-action');
-                                    }
-                                },
-                            }, '×')
-                            : null,
                     );
                 }),
             ),
+            (() => {
+                const removableIds = getRemovableCheckedSlotIds(state, 'action');
+                return el('button', {
+                    type: 'button',
+                    className: 'btn-quiet',
+                    disabled: removableIds.length === 0 || isSlotRemovalBlocked(state),
+                    onClick: () => {
+                        if (!window.confirm(`選択した ${removableIds.length} 件のアクションを削除しますか？`)) return;
+                        if (removeCheckedSlots(state, 'action', removableIds) > 0) {
+                            stateManager.notify('remove-action');
+                        }
+                    },
+                }, `選択したアクションを削除 (${removableIds.length})`);
+            })(),
         ),
         el('div', { className: 'pane-section' },
             el('div', { className: 'divider' }),
