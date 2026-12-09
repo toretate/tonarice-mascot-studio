@@ -1,4 +1,5 @@
 import {
+    adoptSlotLayerResult,
     assistActionPrompt,
     cancelStudioJob,
     decodeImageFromUrl,
@@ -30,6 +31,7 @@ import { setupPromptDialog } from './js/prompt-dialog.js';
 import { createSettingsDialogController } from './js/settings-dialog.js';
 import { setupSheetDialog } from './js/sheet-dialog.js';
 import { renderStudioPanels } from './js/panels.js';
+import { setupInspectorResize } from './js/inspector-resize.js';
 import { StageRenderer } from './js/stage-renderer.js';
 import { createEditorState } from './js/state.js';
 
@@ -64,6 +66,7 @@ const telemetryEl = document.getElementById('stage-telemetry');
 
 const sheetDialog = setupSheetDialog();
 createSettingsDialogController();
+setupInspectorResize(document.querySelector('.studio-workspace'), document.getElementById('inspector-resize'), rightPane);
 
 function announce(message, isError = false) {
     state.statusMessage = message;
@@ -352,20 +355,62 @@ const actions = {
         }
     },
 
-    async runSeparateLayers({ provider = 'local', model = '', seed = '', seethroughQuant = 'none' } = {}) {
+    async runSeparateLayers({ provider = 'local', model = '', seed = '', seethroughQuant = 'none', retryLayerPhase = '' } = {}) {
         if (!state.selectedMascotId || !state.rigLoaded || state.busy) return;
-        await actions.startAiJob({ kind: 'separate-layers', provider, model, seed, seethroughQuant, sourceImagePath: activeOutfit(selectedMascot())?.path || '' });
+        await actions.startAiJob({ kind: 'separate-layers', provider, model, seed, seethroughQuant, retryLayerPhase, sourceImagePath: activeOutfit(selectedMascot())?.path || '' });
     },
 
-    async refreshSlotLayers() {
-        if (!state.selectedMascotId) return;
-        const result = await fetchSlotLayers(state.selectedMascotId, handleAuthRequired);
+    async refreshSlotLayers({ provider = '', showStage = false } = {}) {
+        const mascotId = state.selectedMascotId;
+        if (!mascotId) return;
+        const result = await fetchSlotLayers(mascotId, handleAuthRequired, provider);
+        if (state.selectedMascotId !== mascotId) return;
         state.layersManifest = result.manifest;
         state.layerImages = result.images;
-        state.selectedLayerId ||= result.manifest?.layers?.[0]?.id || '';
+        state.layerResults = result.results;
+        state.layerPreviewProvider = result.previewProvider || '';
+        if (!result.manifest?.layers?.some((layer) => layer.id === state.selectedLayerId)) {
+            state.selectedLayerId = result.manifest?.layers?.[0]?.id || '';
+        }
         state.soloLayerId = '';
         state.soloLayerGroupId = '';
+        if (showStage) {
+            state.stageMode = 'layers';
+            state.stageView = 'single';
+        }
         stateManager.notify('layers-loaded');
+    },
+
+    async previewLayerResult(provider = '') {
+        if (!state.selectedMascotId || state.busy || state.layerAdopting) return;
+        state.layerAdopting = true;
+        stateManager.notify('layer-adopting');
+        try {
+            await actions.refreshSlotLayers({ provider, showStage: true });
+        } catch (err) {
+            announce(err.message, true);
+        } finally {
+            state.layerAdopting = false;
+            stateManager.notify('layer-adopting');
+        }
+    },
+
+    async adoptLayerResult(provider) {
+        const mascotId = state.selectedMascotId;
+        if (!mascotId || state.busy || state.layerAdopting) return;
+        state.layerAdopting = true;
+        stateManager.notify('layer-adopting');
+        try {
+            await adoptSlotLayerResult(mascotId, provider, handleAuthRequired);
+            if (state.selectedMascotId !== mascotId) return;
+            await actions.refreshSlotLayers();
+            announce('採用するレイヤーセットを切り替えました。');
+        } catch (err) {
+            announce(err.message, true);
+        } finally {
+            state.layerAdopting = false;
+            stateManager.notify('layer-adopting');
+        }
     },
 
     setLayerVisible(layerId, visible) {
@@ -399,11 +444,16 @@ const actions = {
     },
 
     async persistSlotLayers() {
-        if (!state.selectedMascotId || !state.layersManifest) return;
+        if (!state.selectedMascotId || !state.layersManifest || state.layerPreviewProvider || state.layerAdopting) return;
         const mascotId = state.selectedMascotId;
+        const pendingProvider = state.layersManifest.provider;
+        const pendingAttempt = state.layersManifest.quality?.attemptId;
         try {
             const saved = await saveSlotLayers(mascotId, state.layersManifest, handleAuthRequired);
-            if (state.selectedMascotId === mascotId && saved.manifest) {
+            if (state.selectedMascotId === mascotId && saved.manifest
+                && !state.layerPreviewProvider
+                && state.layersManifest?.provider === pendingProvider
+                && state.layersManifest?.quality?.attemptId === pendingAttempt) {
                 state.layersManifest = saved.manifest;
                 stateManager.notify('layers-saved');
             }
@@ -702,13 +752,9 @@ const actions = {
             if (jobStatus === 'succeeded') {
                 const resolvedKind = jobKind || state.activeJob.kind;
                 if (resolvedKind === 'separate-layers') {
-                    const loaded = await fetchSlotLayers(state.selectedMascotId, handleAuthRequired);
-                    state.layersManifest = loaded.manifest;
-                    state.layerImages = loaded.images;
-                    state.selectedLayerId = loaded.manifest?.layers?.[0]?.id || '';
-                    state.soloLayerId = '';
-                    state.soloLayerGroupId = '';
-                    state.stageMode = 'layers';
+                    const generated = state.activeJob.result?.generatedProvider;
+                    const provider = ['gemini-nanobanana3', 'comfyui-seethrough'].includes(generated) ? generated : '';
+                    await actions.refreshSlotLayers({ provider, showStage: true });
                 } else if (state.activeJob.result) {
                     const applied = await applyServerRigPayload(state.activeJob.result);
                     if (inBatch && !applied) throw new Error('生成結果のリグを読み込めませんでした。');
@@ -729,7 +775,10 @@ const actions = {
                     state.autoTalk = true;
                     announce('表情 5 パーツの AI 生成が完了しました。口パク・瞬きを確認してください。');
                 } else if (resolvedKind === 'separate-layers') {
-                    announce(`パーツ分けが完了しました（${state.layersManifest?.layers?.length || 0} レイヤー）。`);
+                    const count = state.layersManifest?.layers?.length || 0;
+                    announce(state.layerPreviewProvider
+                        ? `新しい生成結果をプレビューしています（${count} レイヤー）。使う場合は右パネルから採用できます。`
+                        : `パーツ分けが完了しました（${count} レイヤー）。`);
                 } else if (!inBatch) {
                     announce('AI 生成が完了し、パーツシートを更新しました。');
                 }
@@ -869,6 +918,8 @@ async function onSelectMascot({ keepCropMode = false } = {}) {
         state.checkedEmotionIds.clear();
         state.checkedActionIds.clear();
         state.layersManifest = null;
+        state.layerResults = [];
+        state.layerPreviewProvider = '';
         state.layerImages = new Map();
         state.selectedLayerId = '';
         state.soloLayerId = '';

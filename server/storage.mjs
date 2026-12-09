@@ -5,6 +5,8 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { resolveLayerAttemptImage } from './layer-attempts.mjs';
+import { listLayerResults, readLayerResult, selectLayerResult } from './layer-results.mjs';
 import {
     DEFAULT_WORKSPACE_DIR,
     HttpError,
@@ -89,6 +91,10 @@ export function createLocalMascotStorage(workspaceDir = DEFAULT_WORKSPACE_DIR) {
         if (!target) return null;
         const segments = path.relative(paths.mascotDir, target).toLowerCase().split(path.sep);
         if (segments.includes('ai_raw')) return null;
+        if (segments.includes('layer_attempts')) {
+            if (segments[0] !== 'slot_rig' || segments[1] !== 'layer_attempts') return null;
+            return resolveLayerAttemptImage(paths.rigDir, path.relative(paths.rigDir, target).split(path.sep).slice(1).join('/'));
+        }
         return target;
     }
 
@@ -378,25 +384,36 @@ export function createLocalMascotStorage(workspaceDir = DEFAULT_WORKSPACE_DIR) {
     }
 
     /** 保存済みレイヤーマニフェストとキャッシュ付き画像 URL を返す。 */
-    function readSlotLayersPayload(mascotId) {
+    function readSlotLayersPayload(mascotId, provider = '') {
         const paths = resolveMascotPaths(mascotId);
         const manifestPath = path.join(paths.rigDir, 'layers', 'layers_manifest.json');
-        if (!fs.existsSync(manifestPath)) return { success: true, exists: false, mascotId, manifest: null };
-        let manifest;
-        try {
-            manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
-        } catch {
-            throw new HttpError(500, 'レイヤーマニフェストを読み込めません。');
+        let active = null;
+        if (fs.existsSync(manifestPath)) {
+            try {
+                active = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+            } catch {
+                throw new HttpError(500, 'レイヤーマニフェストを読み込めません。');
+            }
+            if (!Array.isArray(active?.layers)) throw new HttpError(500, 'レイヤーマニフェストの形式が不正です。');
         }
-        if (!manifest || !Array.isArray(manifest.layers)) throw new HttpError(500, 'レイヤーマニフェストの形式が不正です。');
-        const version = Math.trunc(fs.statSync(manifestPath).mtimeMs);
+        const results = listLayerResults(paths.rigDir, active);
+        const manifest = provider ? readLayerResult(paths.rigDir, provider, active) : active;
+        if (!manifest) return { success: true, exists: false, mascotId, manifest: null, results };
+        const previewProvider = provider && provider !== active?.provider ? provider : '';
+        const version = active ? Math.trunc(fs.statSync(manifestPath).mtimeMs) : 0;
         const layers = manifest.layers.map((layer) => {
             const rel = typeof layer?.path === 'string' ? layer.path.replace(/^slot_rig\//, '') : '';
             const asset = resolveContainedPath(paths.rigDir, rel);
             if (!asset || !fs.existsSync(asset)) return null;
             return { ...layer, url: `${paths.publicPrefix}/slot_rig/${rel}?v=${Math.trunc(fs.statSync(asset).mtimeMs)}-${version}` };
         }).filter(Boolean);
-        return { success: true, exists: true, mascotId, manifest: { ...manifest, layers } };
+        return { success: true, exists: true, mascotId, manifest: { ...manifest, layers }, results, previewProvider };
+    }
+
+    function adoptSlotLayerResult(mascotId, provider) {
+        const paths = resolveMascotPaths(mascotId);
+        selectLayerResult(paths.rigDir, provider);
+        return readSlotLayersPayload(mascotId);
     }
 
     /** グループ構成とレイヤー表示設定を検証して保存する。 */
@@ -407,6 +424,10 @@ export function createLocalMascotStorage(workspaceDir = DEFAULT_WORKSPACE_DIR) {
         const current = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
         if (!incoming || typeof incoming !== 'object' || !Array.isArray(incoming.groups) || !Array.isArray(incoming.layers)) {
             throw new HttpError(400, 'レイヤーマニフェストの形式が不正です。');
+        }
+        if ((incoming.provider && incoming.provider !== current.provider)
+            || (incoming.quality?.attemptId && incoming.quality.attemptId !== current.quality?.attemptId)) {
+            throw new HttpError(409, '採用中のレイヤー結果が変わりました。表示を更新してください。');
         }
         const idPattern = /^[a-zA-Z0-9_-]{1,40}$/;
         const groupIds = new Set();
@@ -635,6 +656,7 @@ export function createLocalMascotStorage(workspaceDir = DEFAULT_WORKSPACE_DIR) {
         syncMascotConfigSlotRig,
         readSlotRigPayload,
         readSlotLayersPayload,
+        adoptSlotLayerResult,
         saveSlotLayersManifest,
         saveSlotRigManifest,
         importSlotRigBundle,

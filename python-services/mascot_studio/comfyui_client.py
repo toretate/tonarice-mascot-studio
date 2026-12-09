@@ -162,14 +162,19 @@ def build_default_seethrough_workflow(
     seed: int,
     layerdiff_model: str = DEFAULT_SEETHROUGH_LAYERDIFF_MODEL,
     depth_model: str = DEFAULT_SEETHROUGH_DEPTH_MODEL,
-    resolution: int = 1024,
-    steps: int = 30,
+    resolution: int | None = None,
+    steps: int | None = None,
     auto_download: bool = True,
     quant_mode: str = "none",
     group_offload: bool = True,
 ) -> dict[str, Any]:
     """SeeThrough_SavePSD を含む立ち絵レイヤー分解用 API ワークフローを構築する。"""
     resolved_seed = int(seed)
+    layerdiff_nf4 = quant_mode == "nf4"
+    # NF4 は LayerDiff のみ。Windows で完走した構成を既定にする。
+    # LayerDiff は CLIP の埋め込みをキャッシュし、Marigold は BF16 で実行する。
+    resolved_resolution = resolution if resolution is not None else (768 if layerdiff_nf4 else 1024)
+    resolved_steps = steps if steps is not None else (24 if layerdiff_nf4 else 30)
     return {
         "10": {
             "class_type": "LoadImage",
@@ -186,7 +191,7 @@ def build_default_seethrough_workflow(
                 "unet_ckpt": "",
                 "quant_mode": quant_mode,
                 "cache_tag_embeds": True,
-                "group_offload": bool(group_offload),
+                "group_offload": bool(group_offload) and not layerdiff_nf4,
                 "auto_download": bool(auto_download),
             },
             "_meta": {"title": "SeeThrough Load LayerDiff Model"},
@@ -195,8 +200,8 @@ def build_default_seethrough_workflow(
             "class_type": "SeeThrough_LoadDepthModel",
             "inputs": {
                 "model": depth_model,
-                "quant_mode": quant_mode,
-                "cache_tag_embeds": True,
+                "quant_mode": "none",
+                "cache_tag_embeds": not layerdiff_nf4,
                 "group_offload": bool(group_offload),
                 "auto_download": bool(auto_download),
             },
@@ -208,8 +213,8 @@ def build_default_seethrough_workflow(
                 "image": ["10", 0],
                 "layerdiff_model": ["20", 0],
                 "seed": resolved_seed,
-                "resolution": int(resolution),
-                "num_inference_steps": int(steps),
+                "resolution": int(resolved_resolution),
+                "num_inference_steps": int(resolved_steps),
             },
             "_meta": {"title": "SeeThrough Generate Layers"},
         },

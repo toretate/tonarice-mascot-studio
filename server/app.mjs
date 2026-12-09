@@ -25,6 +25,7 @@ import {
     sanitizeSecretText,
 } from './config.mjs';
 import { createJobManager } from './jobs.mjs';
+import { LAYER_PHASES, renderLayerAttemptGallery } from './layer-attempts.mjs';
 import { createLocalMascotStorage } from './storage.mjs';
 import {
     fetchComfyUiModels,
@@ -356,7 +357,35 @@ export function createStandaloneServer(options = {}) {
             if (pathname === '/api/mascot-studio/layers' && method === 'GET') {
                 const mascotId = String(urlObj.searchParams.get('mascotId') || '').trim();
                 if (!isValidMascotId(mascotId)) throw new HttpError(400, 'マスコット ID が無効です。');
-                sendJson(res, 200, storage.readSlotLayersPayload(mascotId));
+                const provider = String(urlObj.searchParams.get('provider') || '').trim();
+                sendJson(res, 200, storage.readSlotLayersPayload(mascotId, provider));
+                return;
+            }
+
+            if (pathname === '/api/mascot-studio/layer-attempts' && (method === 'GET' || method === 'POST')) {
+                const mascotId = String(urlObj.searchParams.get('mascotId') || '').trim();
+                const attemptId = String(urlObj.searchParams.get('attemptId') || '');
+                const paths = storage.resolveMascotPaths(mascotId);
+                storage.readMascotConfig(mascotId);
+                if (method === 'POST') {
+                    if (!/^[0-9a-f]{32}$/.test(attemptId)) throw new HttpError(400, '保存履歴 ID が無効です。');
+                    jobs.assertMascotJobIdle(mascotId);
+                    await jobs.runSlotCli(['recheck-layer-attempt', '--rig-dir', paths.rigDir, '--attempt-id', attemptId]);
+                    res.writeHead(303, {
+                        Location: `${pathname}?mascotId=${encodeURIComponent(mascotId)}&attemptId=${attemptId}#attempt-${attemptId}`,
+                        'Cache-Control': 'no-store',
+                    });
+                    res.end();
+                    return;
+                }
+                const page = renderLayerAttemptGallery(paths, attemptId);
+                res.writeHead(200, {
+                    'Content-Type': 'text/html; charset=utf-8',
+                    'Cache-Control': 'no-store',
+                    'X-Content-Type-Options': 'nosniff',
+                    'Content-Security-Policy': "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+                });
+                res.end(page);
                 return;
             }
 
@@ -365,6 +394,15 @@ export function createStandaloneServer(options = {}) {
                 const mascotId = typeof body?.mascotId === 'string' ? body.mascotId.trim() : '';
                 if (!isValidMascotId(mascotId)) throw new HttpError(400, 'マスコット ID が無効です。');
                 sendJson(res, 200, storage.saveSlotLayersManifest(mascotId, body?.manifest));
+                return;
+            }
+
+            if (pathname === '/api/mascot-studio/layers/selection' && method === 'PUT') {
+                const body = await readJsonBody(req);
+                const mascotId = typeof body?.mascotId === 'string' ? body.mascotId.trim() : '';
+                storage.readMascotConfig(mascotId);
+                jobs.assertMascotJobIdle(mascotId);
+                sendJson(res, 200, storage.adoptSlotLayerResult(mascotId, body?.provider));
                 return;
             }
 
@@ -851,6 +889,12 @@ export function createStandaloneServer(options = {}) {
                     if (comfyUrl && provider === 'comfyui-seethrough') cliArgs.push('--base-url', comfyUrl);
                     const model = typeof body?.model === 'string' ? body.model.trim().slice(0, 120) : '';
                     if (model && provider === 'gemini-nanobanana3') cliArgs.push('--model', model);
+                    if (body?.retryLayerPhase) {
+                        if (provider !== 'gemini-nanobanana3' || !LAYER_PHASES.has(body.retryLayerPhase)) {
+                            throw new HttpError(400, '再実行するレイヤー工程が不正です。');
+                        }
+                        cliArgs.push('--retry-layer-phase', body.retryLayerPhase);
+                    }
                     if (body?.seed !== undefined && String(body.seed).trim() !== '' && Number.isFinite(Number(body.seed))) cliArgs.push('--seed', String(Math.trunc(Number(body.seed))));
                     const quant = ['none', 'nf4'].includes(body?.seethroughQuant) ? body.seethroughQuant : 'none';
                     if (provider === 'comfyui-seethrough') {

@@ -10,6 +10,7 @@ import cv2
 import numpy as np
 
 from mascot_studio.cli import main as cli_main
+from mascot_studio.comfyui_client import build_default_seethrough_workflow
 from mascot_studio.constants import EXIT_OK
 from mascot_studio.image_io import load_validated_rgba, save_png_atomic
 from mascot_studio.layer_providers import _decode_png_bytes_to_bgra, _resolve_nanobanana3_model
@@ -470,7 +471,7 @@ def test_separate_layers_gemini_nanobanana3_モック応答から複数レイヤ
     )
 
     assert res["success"] is True
-    assert "gemini-3.1-flash-image:generateContent" in captured["url"]
+    assert "gemini-nano-banana-3:generateContent" in captured["url"]
     step3 = res["step3"]
     assert step3["layerSeparation"]["provider"] == "gemini-nanobanana3"
     assert step3["layerSeparation"]["allLayersCount"] == 3
@@ -482,8 +483,8 @@ def test_separate_layers_gemini_nanobanana3_モック応答から複数レイヤ
 
 
 def test_resolve_nanobanana3_model_旧エイリアスを正式なAPIモデルIDへ変換する() -> None:
-    assert _resolve_nanobanana3_model(None) == "gemini-3.1-flash-image"
-    assert _resolve_nanobanana3_model("gemini-nano-banana-3") == "gemini-3.1-flash-image"
+    assert _resolve_nanobanana3_model(None) == "gemini-nano-banana-3"
+    assert _resolve_nanobanana3_model("gemini-nano-banana-3") == "gemini-nano-banana-3"
 
 
 def test_decode_png_bytes_to_bgra_正方形画像の縦横比を保って中央配置する() -> None:
@@ -515,3 +516,25 @@ def test_fit_layer_to_canvas_アスペクト比を保ってリグ寸法へ中央
     ys, xs = np.where(fitted[:, :, 3] > 0)
     assert (int(xs.min()), int(xs.max()) + 1) == (0, 128)
     assert (int(ys.min()), int(ys.max()) + 1) == (64, 192)
+
+
+def test_build_default_seethrough_workflow_NF4をLayerDiffだけに適用する() -> None:
+    graph = build_default_seethrough_workflow("image.png", 42, quant_mode="nf4")
+    layer = graph["20"]["inputs"]
+    depth = graph["21"]["inputs"]
+    generation = graph["30"]["inputs"]
+
+    assert (layer["quant_mode"], layer["cache_tag_embeds"], layer["group_offload"]) == ("nf4", True, False)
+    assert (depth["quant_mode"], depth["cache_tag_embeds"], depth["group_offload"]) == ("none", False, True)
+    assert (generation["resolution"], generation["num_inference_steps"]) == (768, 24)
+
+
+def test_build_default_seethrough_workflow_BF16の既定値と解像度の明示指定を維持する() -> None:
+    normal = build_default_seethrough_workflow("image.png", 42)
+    assert (normal["30"]["inputs"]["resolution"], normal["30"]["inputs"]["num_inference_steps"]) == (1024, 30)
+    assert normal["20"]["inputs"]["group_offload"] is True
+    assert normal["21"]["inputs"]["cache_tag_embeds"] is True
+
+    custom = build_default_seethrough_workflow("image.png", 42, quant_mode="nf4", resolution=1024, steps=20, group_offload=False)
+    assert (custom["30"]["inputs"]["resolution"], custom["30"]["inputs"]["num_inference_steps"]) == (1024, 20)
+    assert custom["21"]["inputs"]["group_offload"] is False

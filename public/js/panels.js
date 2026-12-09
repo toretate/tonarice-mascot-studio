@@ -77,7 +77,18 @@ function renderStepLayers(leftPane, rightPane, stateManager, actions) {
         ['comfyui-seethrough', 'ComfyUI SeeThrough', '複数の透過レイヤーを抽出'],
         ['local', 'ローカル簡易', '追加オプションなしで分離'],
     ];
-    const modelInput = el('input', { id: 'layer-model', className: 'input-control', type: 'text', placeholder: 'gemini-3.1-flash-image' });
+    const isGemini = state.layerProvider === 'gemini-nanobanana3';
+    const modelInput = el('input', {
+        id: 'layer-model', className: 'input-control', type: 'text', placeholder: 'gemini-nano-banana-3',
+        value: state.layerModel || '', oninput: (event) => { state.layerModel = event.target.value; },
+    });
+    const retrySelect = el('select', { id: 'layer-retry-phase', className: 'input-control' },
+        el('option', { value: '' }, '未完了の工程を続ける'),
+        el('option', { value: 'head_outfit' }, '髪・顔土台・衣装だけ再生成'),
+        el('option', { value: 'arms' }, '腕・手だけ再生成'),
+        el('option', { value: 'legs' }, '脚・靴だけ再生成'),
+        el('option', { value: 'torso' }, '胴体だけ再生成'),
+    );
     const seedInput = el('input', { id: 'layer-seed', className: 'input-control', type: 'number', placeholder: 'シード（任意）' });
     const quantSelect = el('select', { id: 'layer-quant', className: 'input-control' },
         el('option', { value: 'none' }, 'なし'), el('option', { value: 'nf4' }, 'NF4'));
@@ -88,10 +99,11 @@ function renderStepLayers(leftPane, rightPane, stateManager, actions) {
         )),
     );
     const runButton = el('button', {
-        type: 'button', className: 'btn-primary', disabled: state.busy || !state.selectedMascotId || !state.rigLoaded,
+        type: 'button', className: 'btn-primary', disabled: state.busy || state.layerAdopting || !state.selectedMascotId || !state.rigLoaded,
         onclick: () => actions.runSeparateLayers?.({
             provider: state.layerProvider,
             model: state.layerProvider === 'gemini-nanobanana3' ? modelInput.value.trim() : '',
+            retryLayerPhase: isGemini ? retrySelect.value : '',
             seed: state.layerProvider === 'comfyui-seethrough' ? seedInput.value : '',
             seethroughQuant: quantSelect.value,
         }),
@@ -101,8 +113,17 @@ function renderStepLayers(leftPane, rightPane, stateManager, actions) {
         el('h2', { className: 'panel-title' }, '2. レイヤー化（パーツ分け）'),
         el('p', { className: 'sub-note' }, '立ち絵を前髪・頭部ベース・体部などの透過パーツレイヤーに分解します。'),
         providerGroup,
-        state.layerProvider === 'gemini-nanobanana3' ? el('label', { className: 'field-label', htmlFor: 'layer-model' }, 'モデル名') : null,
-        state.layerProvider === 'gemini-nanobanana3' ? modelInput : null,
+        isGemini ? el('label', { className: 'field-label', htmlFor: 'layer-model' }, 'モデル名') : null,
+        isGemini ? modelInput : null,
+        isGemini ? el('label', { className: 'field-label', htmlFor: 'layer-retry-phase' }, '再実行する工程') : null,
+        isGemini ? retrySelect : null,
+        isGemini ? el('p', { className: 'sub-note' }, '中断した分離は、同じ立ち絵とモデルなら続きから実行します。工程を選ぶと、その工程の画像を生成し直します。') : null,
+        state.selectedMascotId ? el('p', {},
+            el('a', {
+                href: `/api/mascot-studio/layer-attempts?mascotId=${encodeURIComponent(state.selectedMascotId)}`,
+                target: '_blank', rel: 'noopener',
+            }, 'パーツ分けの保存画像を開く（別タブ）'),
+        ) : null,
         state.layerProvider === 'comfyui-seethrough' ? el('label', { className: 'field-label', htmlFor: 'layer-quant' }, 'SeeThrough 量子化') : null,
         state.layerProvider === 'comfyui-seethrough' ? quantSelect : null,
         state.layerProvider === 'comfyui-seethrough' ? el('label', { className: 'field-label', htmlFor: 'layer-seed' }, 'シード（任意）') : null,
@@ -116,6 +137,36 @@ function renderStepLayers(leftPane, rightPane, stateManager, actions) {
     const layers = state.layersManifest?.layers || [];
     const groups = state.layersManifest?.groups || [];
     const selected = layers.find((layer) => layer.id === state.selectedLayerId);
+    const previewing = Boolean(state.layerPreviewProvider);
+    if (state.layerResults.length) {
+        rightPane.appendChild(el('section', { className: 'panel-section' },
+            el('h2', { className: 'panel-title' }, '生成結果のプレビューと採用'),
+            ...state.layerResults.map((result) => {
+                const label = providers.find(([id]) => id === result.provider)?.[1] || result.provider;
+                const shown = state.layersManifest?.provider === result.provider && state.stageMode === 'layers';
+                return el('div', { className: 'button-row' },
+                    el('span', {}, `${label}（${result.layerCount}層）`),
+                    el('button', {
+                        type: 'button', className: 'btn-quiet', 'aria-pressed': shown,
+                        'aria-label': `${label} をプレビュー`, disabled: state.busy || state.layerAdopting,
+                        onclick: () => actions.previewLayerResult(result.active ? '' : result.provider),
+                    }, 'プレビュー'),
+                    result.active ? el('strong', {}, '採用中') : el('button', {
+                        type: 'button', className: 'btn-quiet',
+                        'aria-label': `${label} の結果を採用する`, disabled: state.busy || state.layerAdopting,
+                        onclick: () => actions.adoptLayerResult(result.provider),
+                    }, '採用する'),
+                );
+            }),
+            previewing ? el('button', {
+                type: 'button', className: 'btn-quiet', disabled: state.busy || state.layerAdopting,
+                onclick: () => actions.previewLayerResult(),
+            }, '採用中の結果に戻る') : null,
+            el('p', { className: 'sub-note' }, previewing
+                ? 'プレビュー中です。表示の調整は一時的で、ZIP には採用中の結果が入ります。'
+                : '生成結果を個別にプレビューできます。採用した結果を ZIP に使います。'),
+        ));
+    }
     if (layers.length) {
         rightPane.appendChild(el('div', { className: 'panel-section' },
             el('div', { className: 'button-row' },

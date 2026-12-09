@@ -217,6 +217,9 @@ def _execute_logged_request(
             raise CloudApiError(provider, f"{label}との接続タイムアウト", is_timeout=True) from exc
         print(f"[cloud_http] {label}との接続エラー", file=sys.stderr)
         raise CloudApiError(provider, f"{label}との接続エラー") from exc
+    except ConnectionError as exc:
+        print(f"[cloud_http] {label}との接続が切断されました。", file=sys.stderr)
+        raise CloudApiError(provider, f"{label}との接続が切断されました。") from exc
     except json.JSONDecodeError as exc:
         print(f"[cloud_http] {label} API の JSON 解析に失敗しました", file=sys.stderr)
         raise CloudApiError(provider, f"{label} API の応答 JSON を解析できませんでした。") from exc

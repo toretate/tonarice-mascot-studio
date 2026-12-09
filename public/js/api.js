@@ -29,11 +29,13 @@ export function fetchSlotRig(mascotId, onAuthRequired) {
 }
 
 /** 保存済み透過レイヤー一覧と各 PNG を取得する。 */
-export async function fetchSlotLayers(mascotId, onAuthRequired = null) {
+export async function fetchSlotLayers(mascotId, onAuthRequired = null, provider = '') {
     const q = new URLSearchParams({ mascotId });
+    if (provider) q.set('provider', provider);
     const data = await requestJson(`/api/mascot-studio/layers?${q.toString()}`, { method: 'GET' }, onAuthRequired);
     const manifest = data.manifest;
-    if (!manifest?.layers) return { manifest: null, images: new Map() };
+    const results = Array.isArray(data.results) ? data.results : [];
+    if (!manifest?.layers) return { manifest: null, images: new Map(), results };
     if (!Array.isArray(manifest.groups) || manifest.groups.length === 0) {
         manifest.groups = [
             { id: 'hair_head', name: '髪・頭部', visible: true, opacity: 1, collapsed: false },
@@ -57,7 +59,15 @@ export async function fetchSlotLayers(mascotId, onAuthRequired = null) {
             return [layer.id, null];
         }
     }));
-    return { manifest, images: new Map(entries.filter((entry) => entry[1])) };
+    return { manifest, images: new Map(entries.filter((entry) => entry[1])), results, previewProvider: data.previewProvider || '' };
+}
+
+export function adoptSlotLayerResult(mascotId, provider, onAuthRequired = null) {
+    return requestJson('/api/mascot-studio/layers/selection', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mascotId, provider }),
+    }, onAuthRequired);
 }
 
 /** レイヤーグループと表示設定をサーバーへ保存する。 */
