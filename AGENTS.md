@@ -2,14 +2,11 @@
 
 # プログラム定義
 
-デスクトップマスコットを表示して、ユーザーと対話するプログラム。
+Tonarice 向けのマスコットキャラクター（立ち絵・服装・感情表情・アクション）をブラウザ上で作成・編集し、ZIP パッケージとしてエクスポートするスタンドアロン Web アプリケーション（Tonarice Mascot Studio）。
 
-* デスクトップ上にマスコットキャラクターを表示する。
-	* 画像サイズは 1024x768 ピクセル
-	* 画像フォーマットは PNG または WebP。透過背景をサポートする。
-* マスコットキャラクターは、ユーザーのマウスクリックやキーボード入力に反応する。
-* マスコットをドラッグして移動できる。前回の位置を記憶し、次回起動時に同じ位置に表示する。
-* システムトレイに常駐し、右クリックメニューから表示/非表示や終了ができる。
+* Node.js 標準モジュールのみで構築した HTTP サーバー（`server.mjs`, `server/`）と静的フロントエンド（`public/`）で構成する。
+* Python サービス（`python-services/mascot_studio/`）と連携し、背景除去・顔パーツ抽出・Gemini / ComfyUI による画像・動画生成を行う。
+* マスコットデータは `workspace/<mascotId>/` 配下に保存し、`slot_rig.json` と参照シート PNG をまとめた ZIP パッケージとして Export / Import できる。
 
 # Codex のサブエージェント運用
 
@@ -51,24 +48,15 @@
 
 * ユニットテスト・統合テストなどのテストコードを積極的に作成する。
 * テストメソッド名は「テスト対象のメソッド名＋テスト内容（日本語）」で記述する。
-* サーバー・対話機能・Mastra Memory・ツール承認・メモ/タスク操作の実機動作テストには、CLI（`app/cli/`）を利用できる。仕様とコマンド詳細は `docs/specs/Cli.spec.md` を参照する。
-	* 実データを保護するため、動作テスト時は別ポート（`TONARICE_PORT` 等）と隔離ストレージオプション（`app/` で `npm run dev:cli:isolated` または `npm run dev:cli -- --isolated-storage`）で独立サーバーを起動し、本番・開発用の共有データを変更しない。
-	* 機械判定を行う自動テストでは `npm run cli -- ping` や `npm run cli -- chat send`（または `node --env-file=.env.local cli/index.js -p`）の JSON 出力と終了コードを利用する。
-	* API キー、認証トークン、`.env.local` の値、および不要な会話本文をログや報告へ出力しない。
+* Node.js 側の統合テストはリポジトリ直下で `npm test`（`node --test tests/standalone-server.test.mjs`）を実行する。
+* Python 側のテストは `python-services/` 配下で `pytest` を実行する。
+* API キー、認証トークン、`.env.local` の値、および不要な会話本文をログや報告へ出力しない。
 
 # 開発・ビルド・検証
 
-* 開発中は既存の Nuxt / Electron 開発プロセスを維持し、ソース変更の反映はできるだけ HMR に任せる。
-* lint、型チェック、対象テストは開発サーバーとは別のプロセスで実行し、検証のために開発サーバーや Electron を停止・再起動しない。
-* `npm run kill`、開発サーバーの再起動、Electron の再起動など、クライアントとの通信を切断する操作は、HMR で反映できない変更に限って行う。
-* 通常の型チェックは、`app/` で次の分離済みコマンドを使用する。同じ対象へ `tsc` と `vue-tsc` を重複実行しない。
-	* Vue / Nuxt: `npm run typecheck`
-	* Electron: `npm run typecheck:electron`
-	* 全体: `npm run typecheck:all`
-* 型チェックは incremental cache（`app/node_modules/.cache/typescript/`）を利用する。通常の Vue 型チェックでは、HMR が利用する Nuxt の生成処理を起動せず、直接 `vue-tsc` を実行する。
-* lint は `app/` で `npm run lint` を使用する。Biome の formatter は使用しない。
-* `npm run build` は配布物や本番ビルドの確認が必要な場合に限って実行する。日常的な変更確認には HMR、lint、分離型チェック、対象テストを優先する。
-* テストは変更箇所に近い対象テストから実行する。外部サービスや常駐クライアントを必要とする全体テストは、必要性と接続状態を確認してから実行する。
+* 開発サーバーの起動はリポジトリ直下で `npm run dev`（既定 URL: `http://127.0.0.1:4173/`）を使用する。
+* 外部 npm 依存を持たない構成のため、ビルド手順は不要。変更後は対象テスト（`npm test` / `pytest`）を実行して検証する。
+* テストは変更箇所に近い対象テストから実行する。外部サービス（Gemini API / ComfyUI 等）を必要とするテストは、必要性と接続状態を確認してから実行する。
 
 # ドキュメント
 
@@ -82,18 +70,10 @@
 
 ## 仕様書の場所
 
-* デザインガイドライン: `docs/DESIGN_GUIDELINES.md`
-* アプリケーション全体仕様: `docs/specs/Application.spec.md`
-* マスコット編集画面: `docs/specs/マスコット編集画面仕様書.md`
-* マスコット編集画面レイアウト: `docs/specs/マスコット編集画面レイアウト仕様書.md`
-* Chat AI 設定画面: `docs/specs/ChatAIConfigWindow.spec.md`
-* 音声 AI 設定画面: `docs/specs/VoiceAIConfigWindow.spec.md`
-* 画像生成 AI 設定画面: `docs/specs/ImageGenAIConfigWindow.spec.md`
-* 動画生成 AI 設定画面: `docs/specs/VideoGenAIConfigWindow.spec.md`
-* API KEY 設定画面: `docs/specs/ApiKeyConfigWindow.spec.md`
-* CLI 仕様: `docs/specs/Cli.spec.md`
-* ウィジェット関連: `docs/specs/widgets/` 以下
-* タスク管理: `docs/specs/widgets/task-management/` 以下
+* マスコット表情仕様書: `docs/specs/マスコット表情仕様書.md`
+* スロットアタッチメントリグ仕様: `python-services/mascot_studio/docs/SlotAttachmentRig.spec.md`
+* 動的モーションアクションワークフロー: `python-services/mascot_studio/docs/DynamicMotionActionWorkflow.md`
+* Mascot Studio CLI 仕様: `python-services/mascot_studio/docs/MascotStudioCli.spec.md`
 
 # 実装ルール
 
