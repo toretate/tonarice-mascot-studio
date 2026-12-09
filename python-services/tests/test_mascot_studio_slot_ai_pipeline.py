@@ -148,7 +148,7 @@ def test_generate_slot_emotion_モックGemini応答から5パーツ抽出と口
 
 
 def test_ACTION_PROMPTS_ブラウザのアクションプリセットと生成設定が一致する() -> None:
-    editor_presets = Path(__file__).resolve().parents[2] / "mascot-editor/public/js/action-presets.js"
+    editor_presets = Path(__file__).resolve().parents[2] / "public/js/action-presets.js"
     import re
 
     presets_source = editor_presets.read_text(encoding="utf-8")

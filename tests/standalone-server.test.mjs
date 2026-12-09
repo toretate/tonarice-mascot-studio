@@ -224,7 +224,7 @@ test('ACTION_PRESET_GROUPS 会話用の12ポーズを口セット自動の独立
 });
 
 test('EMOTION_PRESETS の28件のID・日本語ラベル・分類が仕様書と一致する', () => {
-    const specUrl = new URL('../../docs/specs/マスコット表情仕様書.md', import.meta.url);
+    const specUrl = new URL('../docs/specs/マスコット表情仕様書.md', import.meta.url);
     const section = fs.readFileSync(specUrl, 'utf8').split('### 1.1')[1].split('### 1.2')[0];
     const expected = Array.from(
         section.matchAll(/^\| `([a-z]+)` \| ([^|]+?) \| ([^|]+?) \|$/gm),
