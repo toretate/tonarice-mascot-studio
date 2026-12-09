@@ -2,45 +2,16 @@
     "version": "0.2.0",
     "configurations": [
         {
-            "name": "Electron: All (Vite + Electron)",
+            "name": "Mascot Studio: Server",
             "type": "node",
             "request": "launch",
             "cwd": "${workspaceFolder}",
-            "runtimeExecutable": "${workspaceFolder}/node_modules/.bin/electron.cmd",
-            "args": [
-                "${workspaceFolder}/dist-electron/main.js"
-            ],
-            "preLaunchTask": "npm: dev",
-            "env": {
-                "VITE_DEV_SERVER_URL": "http://localhost:5173",
-                "START_SETTINGS": "false"
-            },
-            "sourceMaps": true,
-            "outFiles": [
-                "${workspaceFolder}/dist-electron/**/*.js"
-            ]
-        },
-        {
-            "name": "Server: Dev (tsx)",
-            "type": "node",
-            "request": "launch",
-            "cwd": "${workspaceFolder}/server",
-            "runtimeExecutable": "npx",
+            "program": "${workspaceFolder}/server.mjs",
             "runtimeArgs": [
-                "tsx",
-                "watch",
-                "src/index.ts"
+                "--env-file-if-exists=.env.local",
+                "--env-file-if-exists=.env"
             ],
             "console": "integratedTerminal"
-        }
-    ],
-    "compounds": [
-        {
-            "name": "Mascot: Server + Client (同時起動)",
-            "configurations": [
-                "Server: Dev (tsx)",
-                "Electron: All (Vite + Electron)"
-            ]
         }
     ]
 }

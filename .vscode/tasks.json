@@ -5,33 +5,25 @@
             "label": "npm: dev",
             "type": "shell",
             "command": "npm.cmd run dev",
-            "options": {
-                "env": {
-                    "VSCODE_DEBUG": "true"
-                }
-            },
             "isBackground": true,
-            "problemMatcher": {
-                "owner": "typescript",
-                "fileLocation": "relative",
-                "pattern": {
-                    "regexp": "^([^\\s].*)\\((\\d+),(\\d+)\\):\\s+(error|warning)\\s+(TS\\d+)\\s*:\\s*(.*)$",
-                    "file": 1,
-                    "line": 2,
-                    "character": 3,
-                    "severity": 4,
-                    "code": 5,
-                    "message": 6
-                },
-                "background": {
-                    "activeOnStart": true,
-                    "beginsPattern": "vite v",
-                    "endsPattern": "ready in"
-                }
-            },
+            "problemMatcher": [],
             "presentation": {
                 "reveal": "always",
                 "panel": "new"
+            }
+        },
+        {
+            "label": "npm: test",
+            "type": "shell",
+            "command": "npm.cmd test",
+            "group": {
+                "kind": "test",
+                "isDefault": true
+            },
+            "problemMatcher": [],
+            "presentation": {
+                "reveal": "always",
+                "panel": "shared"
             }
         }
     ]
