@@ -1278,7 +1278,7 @@ def main() -> None:
     parser.add_argument(
         "--rig-dir",
         type=Path,
-        default=Path("mascot-editor/workspace/mascot-709e50c5/slot_rig"),
+        default=Path("workspace/mascot-709e50c5/slot_rig"),
         help="既存 SlotRig ディレクトリ",
     )
     parser.add_argument(
@@ -1300,7 +1300,7 @@ def main() -> None:
         default=None,
         help=f"モデル名（省略時は gemini={DEFAULT_MOTION_IMAGE_MODEL} / gemini-omni={DEFAULT_MOTION_VIDEO_MODEL}）",
     )
-    parser.add_argument("--env-file", type=Path, default=Path("mascot-editor/.env.local"), help=".env ファイルパス")
+    parser.add_argument("--env-file", type=Path, default=Path(".env.local"), help=".env ファイルパス")
     parser.add_argument(
         "--reuse-raw",
         action="store_true",

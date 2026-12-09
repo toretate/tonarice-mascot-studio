@@ -10,7 +10,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 export const EDITOR_ROOT = path.resolve(__dirname, '..');
-export const WORKTREE_ROOT = path.resolve(EDITOR_ROOT, '..');
+export const WORKTREE_ROOT = EDITOR_ROOT;
 export const PUBLIC_DIR = path.join(EDITOR_ROOT, 'public');
 export const DEFAULT_WORKSPACE_DIR = path.join(EDITOR_ROOT, 'workspace');
 export const PYTHON_SERVICES_DIR = path.join(WORKTREE_ROOT, 'python-services');
