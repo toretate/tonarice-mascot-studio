@@ -67,7 +67,7 @@ export function createJobManager({ storage, pythonBin, pythonDir = PYTHON_SERVIC
         let stdoutBuf = '';
         let stderrBuf = '';
         let stderrLineBuf = '';
-        const watchProgress = args[0] === 'generate-motion-action' || args[0] === 'import-motion-video';
+        const watchProgress = args[0] === 'generate-motion-action' || args[0] === 'import-motion-video' || args[0] === 'separate-layers';
         let lastProgress = '';
         let cancelled = false;
         let timedOut = false;

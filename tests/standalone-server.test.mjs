@@ -206,6 +206,47 @@ test('StageRenderer プレビューのドラッグは表示位置だけを移動
     assert.ok(Math.abs(manager.state.zoomPreset - 1) < 1e-9);
 });
 
+test('StageRenderer レイヤー描画は縦横比とグループ表示・不透明度を反映する', (t) => {
+    const canvas = {
+        width: 200, height: 200,
+        getContext: () => ctx,
+        getBoundingClientRect: () => ({ width: 200, height: 200 }),
+        addEventListener() {},
+    };
+    const draws = [];
+    const ctx = {
+        canvas, globalAlpha: 1,
+        clearRect() {}, save() {}, restore() {}, setTransform() {},
+        drawImage(image, x, y, width, height) { draws.push({ image, x, y, width, height, alpha: this.globalAlpha }); },
+    };
+    globalThis.document = { createElement: () => ({ getContext: () => ({}) }) };
+    globalThis.window = { devicePixelRatio: 1 };
+    t.after(() => { delete globalThis.document; delete globalThis.window; });
+    const manager = createEditorState();
+    const visibleImage = { naturalWidth: 128, naturalHeight: 128 };
+    const hiddenImage = { naturalWidth: 100, naturalHeight: 200 };
+    Object.assign(manager.state, {
+        stageMode: 'layers',
+        layersManifest: {
+            canvas: { width: 100, height: 200 },
+            groups: [{ id: 'g', visible: true, opacity: 0.5 }],
+            layers: [
+                { id: 'visible', index: 0, groupId: 'g', visible: true, opacity: 0.4 },
+                { id: 'hidden', index: 1, groupId: 'g', visible: false, opacity: 1 },
+            ],
+        },
+        layerImages: new Map([['visible', visibleImage], ['hidden', hiddenImage]]),
+    });
+    const renderer = new StageRenderer(canvas, manager, () => {});
+
+    renderer.render();
+
+    assert.equal(draws.length, 1);
+    assert.equal(draws[0].image, visibleImage);
+    assert.deepEqual([draws[0].x, draws[0].y, draws[0].width, draws[0].height], [54, 54, 92, 92]);
+    assert.equal(draws[0].alpha, 0.2);
+});
+
 test('ACTION_PRESET_GROUPS 会話用の12ポーズを口セット自動の独立した枠にする', () => {
     const presets = ACTION_PRESET_GROUPS.flatMap(({ presets: group }) => group);
     const ids = presets.map(({ id }) => id);
@@ -783,6 +824,66 @@ test('saveBrowserOutfit_立ち絵保存とマスコット一覧取得と楽観�
     assert.equal(badRes.status, 400);
 });
 
+test('layers_PUTでグループ設定とレイヤー表示順を保存しGETで復元できる', async (t) => {
+    const { baseUrl, workspaceDir } = await startTestServer(t);
+    const pngBytes = createTestCharacterPng(192, 224);
+    const saveForm = new FormData();
+    saveForm.append('operationId', crypto.randomUUID());
+    saveForm.append('name', 'レイヤーグループテスト');
+    saveForm.append('image', new Blob([pngBytes], { type: 'image/png' }), 'robot.png');
+    const saved = await (await fetch(`${baseUrl}/api/mascots/browser-outfit`, { method: 'POST', body: saveForm })).json();
+    const layersDir = path.join(workspaceDir, saved.mascotId, 'slot_rig', 'layers');
+    fs.mkdirSync(layersDir, { recursive: true });
+    fs.writeFileSync(path.join(layersDir, 'a.png'), pngBytes);
+    fs.writeFileSync(path.join(layersDir, 'b.png'), pngBytes);
+    const initial = {
+        version: 1,
+        canvas: { width: 192, height: 224 },
+        groups: [{ id: 'head', name: '頭', visible: true, opacity: 1, collapsed: false }],
+        layers: [
+            { id: 'hair', index: 0, name: '髪', role: 'front_hair', path: 'slot_rig/layers/a.png', groupId: 'head', visible: true, opacity: 1 },
+            { id: 'face', index: 1, name: '顔', role: 'face_base', path: 'slot_rig/layers/b.png', groupId: 'head', visible: true, opacity: 1 },
+        ],
+    };
+    fs.writeFileSync(path.join(layersDir, 'layers_manifest.json'), JSON.stringify(initial));
+
+    const changed = {
+        ...initial,
+        groups: [
+            { id: 'face_group', name: '顔パーツ', visible: false, opacity: 0.4, collapsed: true },
+            { id: 'hair_group', name: '髪・頭部', visible: true, opacity: 0.8, collapsed: false },
+        ],
+        layers: [
+            { ...initial.layers[1], groupId: 'face_group', visible: false, opacity: 0.5 },
+            { ...initial.layers[0], groupId: 'hair_group', visible: true, opacity: 0.9 },
+        ],
+    };
+    const putRes = await fetch(`${baseUrl}/api/mascot-studio/layers`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mascotId: saved.mascotId, manifest: changed }),
+    });
+    assert.equal(putRes.status, 200);
+    const putPayload = await putRes.json();
+    assert.deepEqual(putPayload.manifest.groups.map((group) => [group.id, group.visible, group.opacity, group.collapsed]), [
+        ['face_group', false, 0.4, true],
+        ['hair_group', true, 0.8, false],
+    ]);
+    assert.deepEqual(putPayload.manifest.layers.map((layer) => [layer.id, layer.index, layer.groupId, layer.opacity]), [
+        ['face', 0, 'face_group', 0.5],
+        ['hair', 1, 'hair_group', 0.9],
+    ]);
+
+    const getRes = await fetch(`${baseUrl}/api/mascot-studio/layers?mascotId=${encodeURIComponent(saved.mascotId)}`);
+    assert.equal(getRes.status, 200);
+    const getPayload = await getRes.json();
+    assert.deepEqual(getPayload.manifest.groups, putPayload.manifest.groups);
+    assert.deepEqual(getPayload.manifest.layers.map((layer) => [layer.id, layer.groupId, layer.visible]), [
+        ['face', 'face_group', false],
+        ['hair', 'hair_group', true],
+    ]);
+});
+
 test('slotRig_initRigとGETとPUTと実PythonのgenerateBaseをlocalプロバイダで非同期実行できる', async (t) => {
     const { baseUrl } = await startTestServer(t);
     const pngBytes = createTestCharacterPng(192, 224);
@@ -905,6 +1006,39 @@ test('jobs_キャンセル要求後も子プロセス終了までは409排他を
         body: JSON.stringify({ mascotId: saved.mascotId, kind: 'generate-base', provider: 'local' }),
     });
     assert.equal(nextRes.status, 202);
+});
+
+test('separateLayers_Geminiモデル名をPythonジョブへ渡しプロバイダ外のモデル指定を無視する', async (t) => {
+    const calls = [];
+    const { baseUrl, storage } = await startTestServer(t, {
+        jobRunner: (args, callbacks) => {
+            calls.push({ args, callbacks });
+            return { cancel: () => {} };
+        },
+    });
+    const png = createTestCharacterPng();
+    const form = new FormData();
+    form.append('operationId', crypto.randomUUID());
+    form.append('name', 'Geminiモデル引数');
+    form.append('image', new Blob([png], { type: 'image/png' }), 's.png');
+    const saved = await (await fetch(`${baseUrl}/api/mascots/browser-outfit`, { method: 'POST', body: form })).json();
+    const paths = storage.resolveMascotPaths(saved.mascotId);
+    fs.mkdirSync(paths.rigDir, { recursive: true });
+    fs.writeFileSync(paths.manifestPath, JSON.stringify({ canvas: { width: 192, height: 224 } }));
+    fs.writeFileSync(path.join(paths.rigDir, 'orig_standing.png'), png);
+
+    const start = (provider, model) => fetch(`${baseUrl}/api/mascot-studio/jobs`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mascotId: saved.mascotId, kind: 'separate-layers', provider, model }),
+    });
+    assert.equal((await start('gemini-nanobanana3', 'custom-image-model')).status, 202);
+    assert.ok(calls.at(-1).args.includes('--model'));
+    assert.equal(calls.at(-1).args[calls.at(-1).args.indexOf('--model') + 1], 'custom-image-model');
+    calls[0].callbacks.onComplete(1, '', '');
+
+    assert.equal((await start('local', 'ignored-model')).status, 202);
+    assert.equal(calls.at(-1).args.includes('--model'), false);
 });
 
 
@@ -1338,4 +1472,54 @@ test('slotRemoval_保護対象を除いて感情とアクションを削除し�
     assert.equal(Object.hasOwn(state.manifest.regions, 'actions/wave/base'), false);
     assert.equal(Object.hasOwn(state.manifest.sheets, 'act_sheet'), false);
     assert.equal(state.dirty, true);
+});
+
+test('settings_設定の取得保存マスクおよび接続チェックが動作する', async (t) => {
+    const { baseUrl } = await startTestServer(t);
+    const getRes1 = await fetch(`${baseUrl}/api/settings`);
+    assert.equal(getRes1.status, 200);
+    const getJson1 = await getRes1.json();
+    assert.equal(getJson1.success, true);
+    assert.ok(getJson1.settings.plugins.some((p) => p.id === 'gemini'));
+    assert.ok(getJson1.settings.llmPresets.some((p) => p.id === 'ollama'));
+    assert.ok(getJson1.settings.llmPresets.some((p) => p.id === 'strata'));
+    assert.ok(getJson1.settings.comfyui.qwen21.unet);
+    assert.ok(getJson1.settings.comfyui.minimax.unet);
+
+    const putRes = await fetch(`${baseUrl}/api/settings`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+            cloudAi: {
+                gemini: { enabled: true, apiKey: 'AIzaTestSecretKey12345678' },
+            },
+            llm: {
+                preset: 'strata',
+                baseUrl: 'http://127.0.0.1:8080/v1',
+                apiKey: 'sk-local-secret-9999',
+                model: 'strata-model',
+            },
+            comfyui: {
+                baseUrl: 'http://127.0.0.1:8188',
+                qwen21: { unet: 'custom_qwen.safetensors' },
+            },
+        }),
+    });
+    assert.equal(putRes.status, 200);
+    const putJson = await putRes.json();
+    assert.equal(putJson.settings.cloudAi.gemini.apiKeySet, true);
+    assert.equal(putJson.settings.cloudAi.gemini.apiKey, undefined);
+    assert.ok(!JSON.stringify(putJson).includes('AIzaTestSecretKey12345678'));
+    assert.ok(!JSON.stringify(putJson).includes('sk-local-secret-9999'));
+    assert.equal(putJson.settings.llm.preset, 'strata');
+    assert.equal(putJson.settings.comfyui.qwen21.unet, 'custom_qwen.safetensors');
+
+    const testRes = await fetch(`${baseUrl}/api/settings/test-connection`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ category: 'cloudAi', pluginId: 'openai' }),
+    });
+    assert.equal(testRes.status, 200);
+    const testJson = await testRes.json();
+    assert.equal(testJson.ok, false);
 });

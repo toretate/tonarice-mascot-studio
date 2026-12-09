@@ -377,6 +377,68 @@ export function createLocalMascotStorage(workspaceDir = DEFAULT_WORKSPACE_DIR) {
         };
     }
 
+    /** 保存済みレイヤーマニフェストとキャッシュ付き画像 URL を返す。 */
+    function readSlotLayersPayload(mascotId) {
+        const paths = resolveMascotPaths(mascotId);
+        const manifestPath = path.join(paths.rigDir, 'layers', 'layers_manifest.json');
+        if (!fs.existsSync(manifestPath)) return { success: true, exists: false, mascotId, manifest: null };
+        let manifest;
+        try {
+            manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+        } catch {
+            throw new HttpError(500, 'レイヤーマニフェストを読み込めません。');
+        }
+        if (!manifest || !Array.isArray(manifest.layers)) throw new HttpError(500, 'レイヤーマニフェストの形式が不正です。');
+        const version = Math.trunc(fs.statSync(manifestPath).mtimeMs);
+        const layers = manifest.layers.map((layer) => {
+            const rel = typeof layer?.path === 'string' ? layer.path.replace(/^slot_rig\//, '') : '';
+            const asset = resolveContainedPath(paths.rigDir, rel);
+            if (!asset || !fs.existsSync(asset)) return null;
+            return { ...layer, url: `${paths.publicPrefix}/slot_rig/${rel}?v=${Math.trunc(fs.statSync(asset).mtimeMs)}-${version}` };
+        }).filter(Boolean);
+        return { success: true, exists: true, mascotId, manifest: { ...manifest, layers } };
+    }
+
+    /** グループ構成とレイヤー表示設定を検証して保存する。 */
+    function saveSlotLayersManifest(mascotId, incoming) {
+        const paths = resolveMascotPaths(mascotId);
+        const manifestPath = path.join(paths.rigDir, 'layers', 'layers_manifest.json');
+        if (!fs.existsSync(manifestPath)) throw new HttpError(404, '保存対象のレイヤーが見つかりません。');
+        const current = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+        if (!incoming || typeof incoming !== 'object' || !Array.isArray(incoming.groups) || !Array.isArray(incoming.layers)) {
+            throw new HttpError(400, 'レイヤーマニフェストの形式が不正です。');
+        }
+        const idPattern = /^[a-zA-Z0-9_-]{1,40}$/;
+        const groupIds = new Set();
+        const groups = incoming.groups.map((group) => {
+            const id = typeof group?.id === 'string' ? group.id.trim() : '';
+            const name = typeof group?.name === 'string' ? group.name.trim().slice(0, 80) : '';
+            const opacity = Number(group?.opacity ?? 1);
+            if (!idPattern.test(id) || groupIds.has(id) || !name || !Number.isFinite(opacity) || opacity < 0 || opacity > 1) {
+                throw new HttpError(400, 'レイヤーグループの設定が不正です。');
+            }
+            groupIds.add(id);
+            return { id, name, visible: group.visible !== false, opacity, collapsed: group.collapsed === true };
+        });
+        if (!groups.length) throw new HttpError(400, 'グループを 1 件以上指定してください。');
+
+        const currentById = new Map((current.layers || []).map((layer) => [layer.id, layer]));
+        const seenLayers = new Set();
+        const layers = incoming.layers.map((layer, index) => {
+            const original = currentById.get(layer?.id);
+            const opacity = Number(layer?.opacity ?? 1);
+            if (!original || seenLayers.has(layer.id) || !groupIds.has(layer.groupId) || !Number.isFinite(opacity) || opacity < 0 || opacity > 1) {
+                throw new HttpError(400, 'レイヤーの所属グループまたは表示設定が不正です。');
+            }
+            seenLayers.add(layer.id);
+            return { ...original, groupId: layer.groupId, visible: layer.visible !== false, opacity, index };
+        });
+        if (seenLayers.size !== currentById.size) throw new HttpError(400, '保存対象の全レイヤーを指定してください。');
+        const updated = { ...current, groups, layers };
+        atomicWriteFileSync(manifestPath, JSON.stringify(updated, null, 4).replace(/\n/g, '\r\n'));
+        return readSlotLayersPayload(mascotId);
+    }
+
     /** 現在の slot_rig 一式（slot_rig.json と全参照シート PNG）を ZIP バイナリとして Export する。 */
     function exportSlotRigZip(mascotId) {
         const paths = resolveMascotPaths(mascotId);
@@ -538,6 +600,8 @@ export function createLocalMascotStorage(workspaceDir = DEFAULT_WORKSPACE_DIR) {
         validateSlotRigManifest,
         syncMascotConfigSlotRig,
         readSlotRigPayload,
+        readSlotLayersPayload,
+        saveSlotLayersManifest,
         saveSlotRigManifest,
         importSlotRigBundle,
         exportSlotRigZip,

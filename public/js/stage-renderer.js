@@ -7,6 +7,10 @@ export class StageRenderer {
         this.ctx = canvas.getContext('2d');
         this.stateManager = stateManager;
         this.onDirtyChange = onDirtyChange;
+        this.layers3dContainer = globalThis.document?.getElementById?.('layers-3d-preview') || null;
+        this.layers3dSignature = '';
+        this.layers3dPlanes = new Map();
+        this.layers3dDrag = null;
         this.rafId = 0;
         this.startTime = performance.now();
         this.dragSession = null;
@@ -19,6 +23,7 @@ export class StageRenderer {
         this.offscreenCtx = this.offscreenCanvas.getContext('2d');
 
         this.#bindPointerEvents();
+        this.#bindLayers3dEvents();
     }
 
     resetPan() {
@@ -69,6 +74,12 @@ export class StageRenderer {
 
         if (state.stageMode === 'crop' && state.sourceImage && state.crop) {
             this.#renderCropMode(ctx, cw, ch, state.sourceImage, state.crop);
+            return;
+        }
+
+        if (state.stageMode === 'layers' && state.layersManifest) {
+            this.#renderLayersMode(ctx, cw, ch, state);
+            this.#renderLayers3dMode(state);
             return;
         }
 
@@ -279,7 +290,7 @@ export class StageRenderer {
             }
             this.#drawSequenceFrame(octx, seqImg, seqFrames[idx], 1.0);
         } else {
-            // オニオンスキン (Step 3 比較用に待機ポーズを半透明背面描画)
+            // オニオンスキン (Step 4 比較用に待機ポーズを半透明背面描画)
             if (state.onionSkin && actId !== 'idle' && manifest.actions?.idle?.baseRegion) {
                 this.#drawRegionToLogical(octx, state, manifest, manifest.actions.idle.baseRegion, state.onionOpacity);
             }
@@ -356,12 +367,157 @@ export class StageRenderer {
         }
     }
 
+    #renderLayersMode(ctx, cw, ch, state) {
+        const manifest = state.layersManifest;
+        const width = Number(manifest.canvas?.width) || 1024;
+        const height = Number(manifest.canvas?.height) || 1280;
+        const scale = Math.min((cw * 0.9) / width, (ch * 0.92) / height) * state.zoomPreset;
+        const ox = cw / 2 - width * scale / 2 + this.panX * cw;
+        const oy = ch / 2 - height * scale / 2 + this.panY * ch;
+        this.lastViewMetrics = { mode: 'rig', ox, oy, scale, lw: width, lh: height };
+        const groups = new Map((manifest.groups || []).map((group) => [group.id, group]));
+        const visibleLayers = (manifest.layers || []).filter((layer) => {
+            if (state.soloLayerId) return layer.id === state.soloLayerId;
+            if (state.soloLayerGroupId) return layer.groupId === state.soloLayerGroupId;
+            const group = groups.get(layer.groupId);
+            return layer.visible !== false && group?.visible !== false;
+        }).sort((a, b) => Number(a.index) - Number(b.index));
+        for (const layer of visibleLayers) {
+            const image = state.layerImages.get(layer.id);
+            if (!image) continue;
+            const group = groups.get(layer.groupId);
+            const fitScale = Math.min(width / Math.max(1, image.naturalWidth), height / Math.max(1, image.naturalHeight));
+            const drawWidth = image.naturalWidth * fitScale;
+            const drawHeight = image.naturalHeight * fitScale;
+            const drawX = ox + (width - drawWidth) * scale / 2;
+            const drawY = oy + (height - drawHeight) * scale / 2;
+            ctx.save();
+            ctx.globalAlpha = Math.max(0, Math.min(1, Number(layer.opacity ?? 1) * Number(group?.opacity ?? 1)));
+            ctx.drawImage(image, drawX, drawY, drawWidth * scale, drawHeight * scale);
+            ctx.restore();
+        }
+        const selected = manifest.layers?.find((layer) => layer.id === state.selectedLayerId);
+        const box = selected?.bbox;
+        if (box) {
+            ctx.save();
+            ctx.lineWidth = 2;
+            ctx.strokeStyle = '#2563eb';
+            ctx.setLineDash([6, 4]);
+            ctx.strokeRect(ox + box.x * scale, oy + box.y * scale, box.w * scale, box.h * scale);
+            ctx.restore();
+        }
+    }
+
+    #renderLayers3dMode(state) {
+        const container = this.layers3dContainer;
+        const manifest = state.layersManifest;
+        if (!container || state.layerPreviewMode !== '3d' || !manifest) return;
+        const width = Number(manifest.canvas?.width) || 1024;
+        const height = Number(manifest.canvas?.height) || 1280;
+        const layers = [...(manifest.layers || [])].sort((a, b) => Number(a.index) - Number(b.index));
+        const signature = `${width}x${height}|${layers.map((layer) => `${layer.id}:${layer.url}`).join('|')}`;
+        if (signature !== this.layers3dSignature) {
+            const scene = document.createElement('div');
+            scene.className = 'layers-3d-scene';
+            const stack = document.createElement('div');
+            stack.className = 'layers-3d-stack';
+            stack.style.setProperty('--layer-aspect', `${width} / ${height}`);
+            this.layers3dPlanes.clear();
+            for (const layer of layers) {
+                const plane = document.createElement('div');
+                plane.className = 'layers-3d-plane';
+                plane.dataset.layerId = layer.id;
+                const image = document.createElement('img');
+                image.src = layer.url;
+                image.alt = '';
+                image.draggable = false;
+                plane.append(image);
+                stack.append(plane);
+                this.layers3dPlanes.set(layer.id, plane);
+            }
+            const selection = document.createElement('div');
+            selection.className = 'layers-3d-selection';
+            selection.hidden = true;
+            stack.append(selection);
+            scene.append(stack);
+            container.replaceChildren(scene);
+            this.layers3dStack = stack;
+            this.layers3dSelection = selection;
+            this.layers3dSignature = signature;
+        }
+
+        const groups = new Map((manifest.groups || []).map((group) => [group.id, group]));
+        const settings = state.layer3D;
+        this.layers3dStack.style.setProperty('--layer-rotate-x', `${settings.rotateX}deg`);
+        this.layers3dStack.style.setProperty('--layer-rotate-y', `${settings.rotateY}deg`);
+        this.layers3dStack.style.setProperty('--layer-zoom', String(settings.zoom));
+        this.layers3dStack.style.setProperty('--layer-aspect', `${width} / ${height}`);
+        for (const layer of layers) {
+            const plane = this.layers3dPlanes.get(layer.id);
+            const group = groups.get(layer.groupId);
+            const solo = state.soloLayerId || state.soloLayerGroupId;
+            const visible = solo
+                ? (state.soloLayerId ? layer.id === solo : layer.groupId === solo)
+                : layer.visible !== false && group?.visible !== false;
+            plane.style.visibility = visible ? 'visible' : 'hidden';
+            plane.style.opacity = String(Math.max(0, Math.min(1, Number(layer.opacity ?? 1) * Number(group?.opacity ?? 1))));
+            plane.style.transform = `translateZ(${Number(layer.index) * Number(settings.spacing)}px)`;
+        }
+        const selected = layers.find((layer) => layer.id === state.selectedLayerId);
+        const box = selected?.bbox;
+        const selection = this.layers3dSelection;
+        if (box && selected) {
+            const depth = Number(selected.index) * Number(settings.spacing) + 1;
+            selection.hidden = false;
+            selection.style.left = `${(box.x / width) * 100}%`;
+            selection.style.top = `${(box.y / height) * 100}%`;
+            selection.style.width = `${(box.w / width) * 100}%`;
+            selection.style.height = `${(box.h / height) * 100}%`;
+            selection.style.transform = `translateZ(${depth}px)`;
+        } else {
+            selection.hidden = true;
+        }
+    }
+
+    #bindLayers3dEvents() {
+        const container = this.layers3dContainer;
+        if (!container) return;
+        container.addEventListener('pointerdown', (event) => {
+            if (event.button !== 0) return;
+            this.layers3dDrag = { pointerId: event.pointerId, x: event.clientX, y: event.clientY };
+            container.setPointerCapture(event.pointerId);
+        });
+        container.addEventListener('pointermove', (event) => {
+            if (!this.layers3dDrag || this.layers3dDrag.pointerId !== event.pointerId) return;
+            const dx = event.clientX - this.layers3dDrag.x;
+            const dy = event.clientY - this.layers3dDrag.y;
+            this.layers3dDrag.x = event.clientX;
+            this.layers3dDrag.y = event.clientY;
+            const settings = this.stateManager.state.layer3D;
+            settings.rotateY += dx * 0.45;
+            settings.rotateX = Math.max(-80, Math.min(80, settings.rotateX - dy * 0.45));
+            this.stateManager.notify('layers3d');
+        });
+        const endDrag = (event) => {
+            if (this.layers3dDrag?.pointerId === event.pointerId) this.layers3dDrag = null;
+        };
+        container.addEventListener('pointerup', endDrag);
+        container.addEventListener('pointercancel', endDrag);
+        container.addEventListener('lostpointercapture', () => { this.layers3dDrag = null; });
+        container.addEventListener('wheel', (event) => {
+            event.preventDefault();
+            const settings = this.stateManager.state.layer3D;
+            settings.zoom = Math.max(0.5, Math.min(2.5, settings.zoom * Math.exp(-event.deltaY * 0.001)));
+            this.stateManager.notify('layers3d');
+        }, { passive: false });
+    }
+
     #drawGuides(ctx, ox, oy, scale, state, emoDef) {
         const manifest = state.manifest;
         ctx.save();
 
-        // Step 1 / Step 4: faceRect と groundAnchor
-        if (state.step === 1 || state.step === 4) {
+        // Step 1 / Step 5: faceRect と groundAnchor
+        if (state.step === 1 || state.step === 5) {
             const f = normalizeFaceRect(manifest.faceRect);
             if (f) {
                 ctx.setLineDash([6, 4]);
@@ -387,7 +543,7 @@ export class StageRenderer {
             }
         }
 
-        if (state.step === 3 && manifest.groundAnchor) {
+        if (state.step === 4 && manifest.groundAnchor) {
             const g = manifest.groundAnchor;
             const lw = manifest.canvas?.width || 1024;
             const gy = oy + g.y * scale;
@@ -406,8 +562,8 @@ export class StageRenderer {
             ctx.fillText(`床 Y=${g.y}`, ox + 6, gy - 4);
         }
 
-        // Step 2: 選択中のパーツ枠
-        if (state.step === 2) {
+        // Step 3: 選択中のパーツ枠
+        if (state.step === 3) {
             const regName = emoDef?.[state.selectedPartKind];
             const box = regName ? manifest.regions?.[regName]?.canvasPos : null;
             if (box) {
@@ -510,7 +666,7 @@ export class StageRenderer {
                     }
                 }
 
-                if (state.step === 2) {
+                if (state.step === 3) {
                     const regName = state.manifest.emotions?.[state.selectedEmotion]?.[state.selectedPartKind];
                     const box = regName ? state.manifest.regions?.[regName]?.canvasPos : null;
                     if (box && lx >= box.x - 16 && lx <= box.x + box.w + 16 && ly >= box.y - 16 && ly <= box.y + box.h + 16) {

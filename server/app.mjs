@@ -26,6 +26,13 @@ import {
 } from './config.mjs';
 import { createJobManager } from './jobs.mjs';
 import { createLocalMascotStorage } from './storage.mjs';
+import {
+    fetchComfyUiModels,
+    loadSettings,
+    sanitizeSettingsForClient,
+    saveSettings,
+    testSettingsConnection,
+} from './settings.mjs';
 import { MAX_ZIP_UPLOAD_BYTES, buildZipBuffer } from './zip-package.mjs';
 
 const MIME_TYPES = {
@@ -51,8 +58,9 @@ const ALLOWED_JOB_KINDS = new Set([
     'import-motion-video',
     'reextract-emotions',
     'reextract-actions',
+    'separate-layers',
 ]);
-const ALLOWED_PROVIDERS = new Set(['gemini', 'gemini-omni', 'comfyui', 'comfyui-i2v', 'local', 'qwen-image-21']);
+const ALLOWED_PROVIDERS = new Set(['gemini', 'gemini-omni', 'comfyui', 'comfyui-i2v', 'local', 'qwen-image-21', 'gemini-nanobanana3', 'comfyui-seethrough']);
 const ALLOWED_PROMPT_LLM_PROVIDERS = new Set(['gemini', 'openai', 'openrouter', 'lmstudio', 'ollama', 'qwen-image-21-enhancer']);
 const ALLOWED_PROMPT_MODES = new Set(['motion', 'pose']);
 const ALLOWED_STYLES = new Set(['auto', 'humanoid', 'nonhuman_crt']);
@@ -275,6 +283,45 @@ export function createStandaloneServer(options = {}) {
                 return;
             }
 
+            if (pathname === '/api/settings' && method === 'GET') {
+                const settings = loadSettings(storage.workspaceDir);
+                sendJson(res, 200, {
+                    success: true,
+                    settings: sanitizeSettingsForClient(settings),
+                });
+                return;
+            }
+
+            if (pathname === '/api/settings' && method === 'PUT') {
+                const body = await readJsonBody(req);
+                const saved = saveSettings(storage.workspaceDir, body);
+                sendJson(res, 200, {
+                    success: true,
+                    settings: sanitizeSettingsForClient(saved),
+                });
+                return;
+            }
+
+            if (pathname === '/api/settings/test-connection' && method === 'POST') {
+                const body = await readJsonBody(req);
+                const result = await testSettingsConnection(storage.workspaceDir, body);
+                sendJson(res, 200, {
+                    success: true,
+                    ...result,
+                });
+                return;
+            }
+
+            if (pathname === '/api/settings/comfyui/models' && method === 'GET') {
+                const customUrl = urlObj.searchParams.get('baseUrl') || '';
+                const result = await fetchComfyUiModels(storage.workspaceDir, customUrl);
+                sendJson(res, 200, {
+                    success: true,
+                    ...result,
+                });
+                return;
+            }
+
             if (pathname === '/api/mascots' && method === 'GET') {
                 sendJson(res, 200, {
                     success: true,
@@ -303,6 +350,21 @@ export function createStandaloneServer(options = {}) {
                     throw new HttpError(400, 'マスコット ID が無効です。');
                 }
                 sendJson(res, 200, storage.readSlotRigPayload(mascotId));
+                return;
+            }
+
+            if (pathname === '/api/mascot-studio/layers' && method === 'GET') {
+                const mascotId = String(urlObj.searchParams.get('mascotId') || '').trim();
+                if (!isValidMascotId(mascotId)) throw new HttpError(400, 'マスコット ID が無効です。');
+                sendJson(res, 200, storage.readSlotLayersPayload(mascotId));
+                return;
+            }
+
+            if (pathname === '/api/mascot-studio/layers' && method === 'PUT') {
+                const body = await readJsonBody(req);
+                const mascotId = typeof body?.mascotId === 'string' ? body.mascotId.trim() : '';
+                if (!isValidMascotId(mascotId)) throw new HttpError(400, 'マスコット ID が無効です。');
+                sendJson(res, 200, storage.saveSlotLayersManifest(mascotId, body?.manifest));
                 return;
             }
 
@@ -757,6 +819,9 @@ export function createStandaloneServer(options = {}) {
                 if (!ALLOWED_PROVIDERS.has(provider) || (provider === 'qwen-image-21' && kind !== 'generate-action')) {
                     throw new HttpError(400, '未対応の生成エンジンです。');
                 }
+                if (kind === 'separate-layers' && !['gemini-nanobanana3', 'comfyui-seethrough', 'local'].includes(provider)) {
+                    throw new HttpError(400, 'レイヤー分離プロバイダが不正です。');
+                }
                 if (!ALLOWED_STYLES.has(style)) {
                     throw new HttpError(400, 'キャラクター種別が不正です。');
                 }
@@ -770,7 +835,30 @@ export function createStandaloneServer(options = {}) {
                 let cliArgs = [];
                 let initialProgress = 'AI 生成ジョブを開始しました…';
 
-                if (kind === 'generate-base') {
+                if (kind === 'separate-layers') {
+                    if (!fs.existsSync(paths.manifestPath)) throw new HttpError(404, '先に Step 1 でスロットリグを初期化してください。');
+                    const sourcePath = typeof body?.sourceImagePath === 'string' ? body.sourceImagePath.trim() : '';
+                    let standingImagePath = fs.existsSync(path.join(paths.rigDir, 'orig_standing.png'))
+                        ? path.join(paths.rigDir, 'orig_standing.png')
+                        : null;
+                    if (!standingImagePath && sourcePath) {
+                        standingImagePath = storage.resolveStandingImageForBase(mascotId, sourcePath).standingImagePath;
+                    }
+                    if (!standingImagePath) throw new HttpError(404, 'レイヤー分離に使う立ち絵が見つかりません。');
+                    cliArgs = ['separate-layers', '--rig-dir', paths.rigDir, '--base-image', standingImagePath, '--provider', provider];
+                    const configuredComfyUrl = loadSettings(storage.workspaceDir).comfyui?.baseUrl || '';
+                    const comfyUrl = configuredComfyUrl;
+                    if (comfyUrl && provider === 'comfyui-seethrough') cliArgs.push('--base-url', comfyUrl);
+                    const model = typeof body?.model === 'string' ? body.model.trim().slice(0, 120) : '';
+                    if (model && provider === 'gemini-nanobanana3') cliArgs.push('--model', model);
+                    if (body?.seed !== undefined && String(body.seed).trim() !== '' && Number.isFinite(Number(body.seed))) cliArgs.push('--seed', String(Math.trunc(Number(body.seed))));
+                    const quant = ['none', 'nf4'].includes(body?.seethroughQuant) ? body.seethroughQuant : 'none';
+                    if (provider === 'comfyui-seethrough') {
+                        cliArgs.push('--seethrough-quant', quant);
+                        if (body?.seethroughOffload === false) cliArgs.push('--no-seethrough-offload');
+                    }
+                    initialProgress = '立ち絵のパーツレイヤーを分離しています…';
+                } else if (kind === 'generate-base') {
                     const sourcePath = typeof body?.sourceImagePath === 'string' ? body.sourceImagePath.trim() : '';
                     const { standingImagePath } = storage.resolveStandingImageForBase(mascotId, sourcePath);
                     cliArgs = ['generate-base', '--rig-dir', paths.rigDir, '--style', style, '--provider', provider];
@@ -945,8 +1033,9 @@ export function createStandaloneServer(options = {}) {
                 }
 
                 const skipModelAndEnv = kind === 'reextract-emotions' || kind === 'reextract-actions';
-                if (!skipModelAndEnv && model) cliArgs.push('--model', model);
-                if (!skipModelAndEnv && (kind === 'generate-motion-action' || provider === 'gemini' || provider === 'gemini-omni' || provider === 'comfyui' || provider === 'comfyui-i2v' || provider === 'qwen-image-21') && envFilePath) {
+                const skipDefaultModel = skipModelAndEnv || kind === 'separate-layers';
+                if (!skipDefaultModel && model) cliArgs.push('--model', model);
+                if (!skipModelAndEnv && (kind === 'generate-motion-action' || kind === 'separate-layers' || provider === 'gemini' || provider === 'gemini-omni' || provider === 'comfyui' || provider === 'comfyui-i2v' || provider === 'comfyui-seethrough' || provider === 'qwen-image-21' || provider === 'gemini-nanobanana3') && envFilePath) {
                     cliArgs.push('--env-file', envFilePath);
                 }
 

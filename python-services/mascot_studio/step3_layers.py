@@ -125,6 +125,9 @@ def run_separate_layers(
     timeout_sec: float | None = None,
     seethrough_quant: str = "none",
     seethrough_offload: bool = True,
+    model: str | None = None,
+    api_key_env: str | None = None,
+    env_file: str | Path | None = None,
     transport: JsonTransportFn | None = None,
     multipart_transport: MultipartTransportFn | None = None,
     get_json_transport: GetJsonTransportFn | None = None,
@@ -142,6 +145,9 @@ def run_separate_layers(
     effective_timeout = float(timeout_sec) if timeout_sec is not None else DEFAULT_COMFYUI_SEETHROUGH_TIMEOUT_SEC
     active_separator = separator or create_front_hair_separator(
         provider=provider,
+        model=model,
+        api_key_env=api_key_env,
+        env_file=env_file,
         front_hair_image=front_hair_image,
         hair_mask=hair_mask,
         head_noface_image=head_noface_image,

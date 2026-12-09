@@ -24,13 +24,15 @@
         <nav class="topbar-steps" aria-label="制作ワークフロー">
             <div class="step-tabs" role="tablist" aria-label="制作ステップ">
                 <button id="step-tab-1" type="button" role="tab" class="step-tab" data-step="1" aria-selected="true" tabindex="0">1. ベース準備</button>
-                <button id="step-tab-2" type="button" role="tab" class="step-tab" data-step="2" aria-selected="false" tabindex="-1">2. 表情スロット</button>
-                <button id="step-tab-3" type="button" role="tab" class="step-tab" data-step="3" aria-selected="false" tabindex="-1">3. アクション</button>
-                <button id="step-tab-4" type="button" role="tab" class="step-tab" data-step="4" aria-selected="false" tabindex="-1">4. テスト＆出力</button>
+                <button id="step-tab-2" type="button" role="tab" class="step-tab" data-step="2" aria-selected="false" tabindex="-1">2. レイヤー化</button>
+                <button id="step-tab-3" type="button" role="tab" class="step-tab" data-step="3" aria-selected="false" tabindex="-1">3. 表情スロット</button>
+                <button id="step-tab-4" type="button" role="tab" class="step-tab" data-step="4" aria-selected="false" tabindex="-1">4. アクション</button>
+                <button id="step-tab-5" type="button" role="tab" class="step-tab" data-step="5" aria-selected="false" tabindex="-1">5. テスト＆出力</button>
             </div>
         </nav>
 
         <div class="topbar-group topbar-actions">
+            <button id="settings-btn" type="button" class="btn-quiet" title="Cloud AI・LLM・ComfyUI 設定">設定</button>
             <button id="import-bundle-btn" type="button" class="btn-quiet" title="ZIP パッケージ、または slot_rig.json + character_sheet.png を読み込み">ZIP / バンドル読込</button>
             <input id="bundle-input" type="file" multiple accept=".zip,.json,.png" hidden>
             <span id="dirty-badge" class="dirty-badge" hidden>未保存</span>
@@ -55,6 +57,17 @@
                     <button type="button" class="chip-btn" data-zoom="0.35">35%</button>
                 </div>
 
+                <div id="layers-preview-controls" class="toolbar-cluster layers-preview-controls" role="group" aria-label="レイヤープレビュー" hidden>
+                    <button type="button" class="chip-btn active" data-layer-preview="flat" aria-pressed="true">平面</button>
+                    <button type="button" class="chip-btn" data-layer-preview="3d" aria-pressed="false">3D 重なりチェック</button>
+                    <span class="toolbar-label">視点</span>
+                    <button type="button" class="chip-btn" data-layer-view="front">正面</button>
+                    <button type="button" class="chip-btn" data-layer-view="right">斜め右</button>
+                    <button type="button" class="chip-btn" data-layer-view="left">斜め左</button>
+                    <button type="button" class="chip-btn" data-layer-view="reset">リセット</button>
+                    <label class="layer-depth-control" for="layer-depth-slider">レイヤー間隔 <input id="layer-depth-slider" type="range" min="0" max="80" step="1" value="16"></label>
+                </div>
+
                 <div class="toolbar-cluster" role="group" aria-label="ステージ背景">
                     <button type="button" class="chip-btn" data-stage-bg="checker">市松</button>
                     <button type="button" class="chip-btn" data-stage-bg="dark">暗</button>
@@ -74,6 +87,7 @@
             <div id="stage-viewport" class="stage-viewport bg-checker">
                 <div id="stage-single" role="tabpanel" tabindex="0" aria-labelledby="stage-view-single-btn">
                     <canvas id="stage-canvas" width="900" height="760" aria-label="マスコット表示キャンバス"></canvas>
+                    <div id="layers-3d-preview" class="layers-3d-preview" aria-label="レイヤー 3D 重なりプレビュー" hidden></div>
                     <div id="stage-empty" class="stage-empty" hidden>
                         <p>立ち絵画像、または <code>slot_rig.json</code> + <code>character_sheet.png</code> をここへドロップするか、右のパネルから開いてください。</p>
                     </div>
@@ -211,6 +225,37 @@
                     <button id="prompt-cancel-btn" type="button" class="btn-quiet">キャンセル</button>
                     <button id="prompt-apply-btn" type="button" class="btn-quiet">適用（未保存）</button>
                     <button id="prompt-apply-save-btn" type="button" class="btn-primary">適用してリグ保存</button>
+                </div>
+            </footer>
+        </div>
+    </dialog>
+
+    <dialog id="settings-dialog" closedby="any" aria-labelledby="settings-dialog-title">
+        <div class="dialog-shell settings-dialog-shell">
+            <header class="dialog-header">
+                <div>
+                    <h1 id="settings-dialog-title">スタジオ設定</h1>
+                    <p class="dialog-meta">Cloud AI プラグイン、Local LLM、ComfyUI の接続先とモデルを設定します。</p>
+                </div>
+                <form method="dialog">
+                    <button type="submit" class="btn-quiet" autofocus>閉じる</button>
+                </form>
+            </header>
+            <div class="settings-tabs" role="tablist" aria-label="設定カテゴリ">
+                <button id="settings-tab-cloud" type="button" role="tab" class="chip-btn" data-settings-tab="cloud" aria-selected="true" aria-controls="settings-panel-cloud" tabindex="0">Cloud AI</button>
+                <button id="settings-tab-llm" type="button" role="tab" class="chip-btn" data-settings-tab="llm" aria-selected="false" aria-controls="settings-panel-llm" tabindex="-1">LLM</button>
+                <button id="settings-tab-comfyui" type="button" role="tab" class="chip-btn" data-settings-tab="comfyui" aria-selected="false" aria-controls="settings-panel-comfyui" tabindex="-1">ComfyUI</button>
+            </div>
+            <div class="settings-body">
+                <section id="settings-panel-cloud" class="settings-panel" role="tabpanel" aria-labelledby="settings-tab-cloud"></section>
+                <section id="settings-panel-llm" class="settings-panel" role="tabpanel" aria-labelledby="settings-tab-llm" hidden></section>
+                <section id="settings-panel-comfyui" class="settings-panel" role="tabpanel" aria-labelledby="settings-tab-comfyui" hidden></section>
+            </div>
+            <footer class="prompt-dialog-footer">
+                <span id="settings-status-text" class="sub-note" role="status" aria-live="polite"></span>
+                <div class="row-inline">
+                    <button id="settings-cancel-btn" type="button" class="btn-quiet">キャンセル</button>
+                    <button id="settings-save-btn" type="button" class="btn-primary">設定を保存</button>
                 </div>
             </footer>
         </div>
