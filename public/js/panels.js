@@ -25,6 +25,7 @@ function el(tag, attrs = {}, ...children) {
         else if (k === 'hidden') node.hidden = Boolean(v);
         else if (k === 'disabled') node.disabled = Boolean(v);
         else if (k === 'checked') node.checked = Boolean(v);
+        else if (k === 'selected') node.selected = Boolean(v);
         else if (k === 'value') node.value = v;
         else if (k.startsWith('on') && typeof v === 'function') node.addEventListener(k.slice(2).toLowerCase(), v);
         else if (v !== undefined && v !== null) node.setAttribute(k, String(v));
@@ -76,7 +77,7 @@ function renderStepLayers(leftPane, rightPane, stateManager, actions) {
         ['comfyui-seethrough', 'ComfyUI SeeThrough', '複数の透過レイヤーを抽出'],
         ['local', 'ローカル簡易', '追加オプションなしで分離'],
     ];
-    const modelInput = el('input', { id: 'layer-model', className: 'input-control', type: 'text', placeholder: 'モデル名（任意）' });
+    const modelInput = el('input', { id: 'layer-model', className: 'input-control', type: 'text', placeholder: 'gemini-3.1-flash-image' });
     const seedInput = el('input', { id: 'layer-seed', className: 'input-control', type: 'number', placeholder: 'シード（任意）' });
     const quantSelect = el('select', { id: 'layer-quant', className: 'input-control' },
         el('option', { value: 'none' }, 'なし'), el('option', { value: 'nf4' }, 'NF4'));
@@ -126,29 +127,50 @@ function renderStepLayers(leftPane, rightPane, stateManager, actions) {
                 return el('section', { className: 'layer-group' },
                     el('div', { className: 'layer-group-heading' },
                         el('button', { type: 'button', className: 'btn-quiet layer-group-collapse', 'aria-expanded': group.collapsed !== true, onclick: () => actions.setLayerGroupCollapsed(group.id, group.collapsed !== true) }, group.collapsed ? '▸' : '▾'),
-                        el('input', { className: 'input-control layer-group-name', type: 'text', value: group.name, 'aria-label': `${group.name} グループ名`, onchange: (event) => actions.renameLayerGroup(group.id, event.target.value) }),
                         el('label', { className: 'layer-control' }, el('input', { type: 'checkbox', checked: group.visible !== false, onchange: (event) => actions.setLayerGroupVisible(group.id, event.target.checked) }), '表示'),
-                        el('button', { type: 'button', className: 'btn-quiet', 'aria-pressed': state.soloLayerGroupId === group.id, onclick: () => actions.setSoloLayerGroup(group.id) }, state.soloLayerGroupId === group.id ? 'ソロ解除' : 'ソロ'),
-                        el('button', { type: 'button', className: 'btn-quiet', disabled: groupIndex === 0, 'aria-label': `${group.name} を上へ`, onclick: () => actions.moveLayerGroup(group.id, -1) }, '↑'),
-                        el('button', { type: 'button', className: 'btn-quiet', disabled: groupIndex === groups.length - 1, 'aria-label': `${group.name} を下へ`, onclick: () => actions.moveLayerGroup(group.id, 1) }, '↓'),
+                        el('input', { className: 'input-control layer-group-name', type: 'text', value: group.name, 'aria-label': `${group.name} グループ名`, onchange: (event) => actions.renameLayerGroup(group.id, event.target.value) }),
+                        el('div', { className: 'layer-group-actions' },
+                            el('button', { type: 'button', className: 'btn-quiet', 'aria-pressed': state.soloLayerGroupId === group.id, onclick: () => actions.setSoloLayerGroup(group.id) }, state.soloLayerGroupId === group.id ? 'ソロ解除' : 'ソロ'),
+                            el('div', { className: 'layer-order-actions' },
+                                el('button', { type: 'button', className: 'btn-quiet', disabled: groupIndex === 0, 'aria-label': `${group.name} を上へ`, onclick: () => actions.moveLayerGroup(group.id, -1) }, '↑'),
+                                el('button', { type: 'button', className: 'btn-quiet', disabled: groupIndex === groups.length - 1, 'aria-label': `${group.name} を下へ`, onclick: () => actions.moveLayerGroup(group.id, 1) }, '↓'),
+                            ),
+                        ),
                     ),
                     el('label', { className: 'layer-control layer-group-opacity' }, '不透明度', el('input', { type: 'range', min: '0', max: '1', step: '0.05', value: group.opacity ?? 1, oninput: (event) => actions.setLayerGroupOpacity(group.id, event.target.value), onchange: () => actions.persistSlotLayers() })),
                     group.collapsed ? null : el('ul', { className: 'layer-list' }, ...groupLayers.map((layer) => {
                         const layerIndex = layers.indexOf(layer);
                         return el('li', { className: `layer-row${layer.id === state.selectedLayerId ? ' is-selected' : ''}` },
                             state.layerImages.get(layer.id) ? el('img', { className: 'layer-thumbnail', src: layer.url, alt: '' }) : null,
-                            el('button', { type: 'button', className: 'btn-quiet layer-select', 'aria-pressed': layer.id === state.selectedLayerId, onclick: () => { state.selectedLayerId = layer.id; stateManager.notify('layer-display'); } }, `${layer.index + 1}. ${layer.name}`),
-                            el('small', { className: 'sub-note' }, layer.role || ''),
-                            el('select', { className: 'input-control layer-group-select', value: layer.groupId, 'aria-label': `${layer.name} の所属グループ`, onchange: (event) => actions.setLayerGroup(layer.id, event.target.value) }, ...groups.map((option) => el('option', { value: option.id }, option.name))),
-                            el('label', { className: 'layer-control' }, el('input', { type: 'checkbox', checked: layer.visible !== false, onchange: (event) => actions.setLayerVisible(layer.id, event.target.checked) }), '表示'),
-                            el('button', { type: 'button', className: 'btn-quiet', 'aria-pressed': state.soloLayerId === layer.id, onclick: () => actions.setSoloLayer(layer.id) }, state.soloLayerId === layer.id ? 'ソロ解除' : 'ソロ'),
-                            el('button', { type: 'button', className: 'btn-quiet', disabled: layerIndex === 0, 'aria-label': `${layer.name} を前へ`, onclick: () => actions.moveLayer(layer.id, -1) }, '↑'),
-                            el('button', { type: 'button', className: 'btn-quiet', disabled: layerIndex === layers.length - 1, 'aria-label': `${layer.name} を後ろへ`, onclick: () => actions.moveLayer(layer.id, 1) }, '↓'),
-                            el('label', { className: 'layer-control' }, '不透明度', el('input', { type: 'range', min: '0', max: '1', step: '0.05', value: layer.opacity ?? 1, oninput: (event) => actions.setLayerOpacity(layer.id, event.target.value), onchange: () => actions.persistSlotLayers() })),
+                            el('button', { type: 'button', className: 'layer-main', 'aria-pressed': layer.id === state.selectedLayerId, onclick: () => { state.selectedLayerId = layer.id; stateManager.notify('layer-display'); } },
+                                el('span', { className: 'layer-name' }, `${layer.index + 1}. ${layer.name}`),
+                                layer.role && layer.role !== layer.name ? el('small', { className: 'layer-role' }, layer.role) : null,
+                            ),
+                            el('div', { className: 'layer-actions' },
+                                el('label', { className: 'layer-visibility', title: `${layer.name} を表示` },
+                                    el('input', { type: 'checkbox', checked: layer.visible !== false, 'aria-label': `${layer.name} を表示`, onchange: (event) => actions.setLayerVisible(layer.id, event.target.checked) }),
+                                ),
+                                el('button', { type: 'button', className: 'btn-quiet', 'aria-pressed': state.soloLayerId === layer.id, 'aria-label': state.soloLayerId === layer.id ? `${layer.name} のソロを解除` : `${layer.name} だけ表示`, onclick: () => actions.setSoloLayer(layer.id) }, state.soloLayerId === layer.id ? '解除' : 'S'),
+                                el('div', { className: 'layer-order-actions' },
+                                    el('button', { type: 'button', className: 'btn-quiet', disabled: layerIndex === 0, 'aria-label': `${layer.name} を前へ`, onclick: () => actions.moveLayer(layer.id, -1) }, '↑'),
+                                    el('button', { type: 'button', className: 'btn-quiet', disabled: layerIndex === layers.length - 1, 'aria-label': `${layer.name} を後ろへ`, onclick: () => actions.moveLayer(layer.id, 1) }, '↓'),
+                                ),
+                            ),
                         );
                     })),
                 );
             }),
+            selected ? el('section', { className: 'layer-inspector', 'aria-label': `${selected.name} の設定` },
+                el('strong', {}, `選択中: ${selected.name}`),
+                el('label', { className: 'layer-inspector-control' }, '所属グループ',
+                    el('select', { className: 'input-control', 'aria-label': `${selected.name} の所属グループ`, onchange: (event) => actions.setLayerGroup(selected.id, event.target.value) },
+                        ...groups.map((option) => el('option', { value: option.id, selected: option.id === selected.groupId }, option.name)),
+                    ),
+                ),
+                el('label', { className: 'layer-inspector-control' }, '不透明度',
+                    el('input', { type: 'range', min: '0', max: '1', step: '0.05', value: selected.opacity ?? 1, oninput: (event) => actions.setLayerOpacity(selected.id, event.target.value), onchange: () => actions.persistSlotLayers() }),
+                ),
+            ) : null,
             selected?.bbox ? el('p', { className: 'sub-note' }, `BBox: ${selected.bbox.x}, ${selected.bbox.y} · ${selected.bbox.w}×${selected.bbox.h} px`) : null,
             state.layersManifest?.canvas ? el('p', { className: 'sub-note' }, `解像度: ${state.layersManifest.canvas.width}×${state.layersManifest.canvas.height} px`) : null,
         ));

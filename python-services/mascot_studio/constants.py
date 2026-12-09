@@ -29,7 +29,7 @@ EXIT_CLOUD_API_ERROR = 6
 # クラウド・外部ルータ・ローカル VLM の既定設定
 DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
 DEFAULT_GEMINI_IMAGE_MODEL = "gemini-2.5-flash-image"
-DEFAULT_GEMINI_NANOBANANA3_MODEL = "gemini-nano-banana-3"
+DEFAULT_GEMINI_NANOBANANA3_MODEL = "gemini-3.1-flash-image"
 DEFAULT_OPENAI_MODEL = "gpt-4o-mini"
 DEFAULT_OPENAI_IMAGE_MODEL = "gpt-image-2"
 DEFAULT_OPENROUTER_MODEL = "google/gemini-2.5-flash"

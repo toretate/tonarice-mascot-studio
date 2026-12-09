@@ -1102,7 +1102,7 @@ test('jobs_保存済み画像の再抽出を受け付け不正な感情IDを拒�
 });
 
 test('zipExportImport_複数シートと動的モーションをZIPでExportし別マスコットへ安全にImportでき不正ZIPを拒否する', async (t) => {
-    const { buildZipBuffer } = await import('../server/zip-package.mjs');
+    const { buildZipBuffer, parseZipEntries } = await import('../server/zip-package.mjs');
     const { baseUrl, storage } = await startTestServer(t);
     const png = createTestCharacterPng();
 
@@ -1163,6 +1163,20 @@ test('zipExportImport_複数シートと動的モーションをZIPでExportし�
     fs.writeFileSync(path.join(srcPaths.rigDir, 'actions', 'spin_sheet.png'), png);
     // ai_raw は ZIP へ含まれないことを確認するダミー
     fs.writeFileSync(path.join(srcPaths.rigDir, 'ai_raw', 'motion', 'spin_video.mp4'), Buffer.from('dummy-mp4'));
+    const layersDir = path.join(srcPaths.rigDir, 'layers');
+    fs.mkdirSync(layersDir, { recursive: true });
+    const layersManifest = {
+        version: 1,
+        canvas: { width: 1024, height: 1280 },
+        groups: [{ id: 'body_outfit', name: '体・衣装', visible: true, opacity: 1, collapsed: false }],
+        layers: [
+            { id: 'upper_body', index: 0, name: '上着', role: 'body_part', groupId: 'body_outfit', path: 'slot_rig/layers/upper_body.png', visible: true, opacity: 1 },
+            { id: 'shoes', index: 1, name: '靴', role: 'body_part', groupId: 'body_outfit', path: 'slot_rig/layers/shoes.png', visible: true, opacity: 0.8 },
+        ],
+    };
+    fs.writeFileSync(path.join(layersDir, 'layers_manifest.json'), JSON.stringify(layersManifest));
+    fs.writeFileSync(path.join(layersDir, 'upper_body.png'), png);
+    fs.writeFileSync(path.join(layersDir, 'shoes.png'), png);
 
     // Export ZIP
     const exportRes = await fetch(`${baseUrl}/api/mascot-studio/export-zip?mascotId=${srcId}`);
@@ -1170,6 +1184,10 @@ test('zipExportImport_複数シートと動的モーションをZIPでExportし�
     assert.equal(exportRes.headers.get('content-type'), 'application/zip');
     const zipBuf = Buffer.from(await exportRes.arrayBuffer());
     assert.ok(zipBuf.length > 100);
+    const exportedEntries = parseZipEntries(zipBuf);
+    assert.ok(exportedEntries.has('layers/layers_manifest.json'));
+    assert.ok(exportedEntries.has('layers/upper_body.png'));
+    assert.ok(exportedEntries.has('layers/shoes.png'));
 
     // 別マスコットへ Import ZIP
     const impForm = new FormData();
@@ -1182,10 +1200,16 @@ test('zipExportImport_複数シートと動的モーションをZIPでExportし�
     assert.ok(impPayload.sheetUrls.main);
     assert.ok(impPayload.sheetUrls.actions_0);
     assert.ok(impPayload.sheetUrls.spin);
+    const importedLayers = storage.readSlotLayersPayload(dstId).manifest;
+    assert.deepEqual(importedLayers.layers.map((layer) => [layer.id, layer.groupId, layer.opacity]), [
+        ['upper_body', 'body_outfit', 1], ['shoes', 'body_outfit', 0.8],
+    ]);
 
     const dstPaths = storage.resolveMascotPaths(dstId);
     assert.equal(fs.existsSync(path.join(dstPaths.rigDir, 'actions_sheet_0.png')), true);
     assert.equal(fs.existsSync(path.join(dstPaths.rigDir, 'actions', 'spin_sheet.png')), true);
+    assert.equal(fs.existsSync(path.join(dstPaths.rigDir, 'layers', 'upper_body.png')), true);
+    assert.equal(fs.existsSync(path.join(dstPaths.rigDir, 'layers', 'shoes.png')), true);
     assert.equal(fs.existsSync(path.join(dstPaths.rigDir, 'ai_raw', 'motion', 'spin_video.mp4')), false);
 
     // 不正 ZIP（参照 PNG 欠落・PNG 偽装）を 400 で拒否する

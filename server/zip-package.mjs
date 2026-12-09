@@ -291,8 +291,35 @@ export function collectManifestSheetPaths(manifest) {
     return [...refs];
 }
 
+/** レイヤーマニフェストが参照する slot_rig/layers 内の PNG を検証して返す。 */
+export function collectLayerAssetPaths(layerManifest) {
+    if (!layerManifest || typeof layerManifest !== 'object' || !Array.isArray(layerManifest.layers)) {
+        throw new HttpError(400, 'レイヤーマニフェストの形式が不正です。');
+    }
+    const ids = new Set();
+    const paths = new Set();
+    return layerManifest.layers.map((layer) => {
+        const id = typeof layer?.id === 'string' ? layer.id : '';
+        const rawPath = typeof layer?.path === 'string' ? layer.path : '';
+        if (!/^[a-zA-Z0-9_-]{1,40}$/.test(id) || ids.has(id)) {
+            throw new HttpError(400, 'レイヤー ID が不正または重複しています。');
+        }
+        const rigPath = validateZipRelativePath(rawPath);
+        if (!rigPath.startsWith('slot_rig/layers/')) {
+            throw new HttpError(400, `レイヤー画像は slot_rig/layers/ 内に指定してください: ${rigPath}`);
+        }
+        const archivePath = rigPath.slice('slot_rig/'.length);
+        if (!/^layers\/[^/]+\.png$/i.test(archivePath) || paths.has(archivePath)) {
+            throw new HttpError(400, `レイヤー画像パスが不正または重複しています: ${rigPath}`);
+        }
+        ids.add(id);
+        paths.add(archivePath);
+        return { id, rigPath: archivePath, manifestPath: rigPath };
+    });
+}
+
 /** slot_rig ディレクトリとマニフェストから配布用 ZIP バイナリを構築する。 */
-export function buildSlotRigZipBuffer(rigDir, manifest) {
+export function buildSlotRigZipBuffer(rigDir, manifest, layerManifest = null) {
     const sheetPaths = collectManifestSheetPaths(manifest);
     const entries = [
         {
@@ -318,6 +345,26 @@ export function buildSlotRigZipBuffer(rigDir, manifest) {
         });
     }
 
+    if (layerManifest) {
+        const layerAssets = collectLayerAssetPaths(layerManifest);
+        entries.push({
+            name: 'layers/layers_manifest.json',
+            data: Buffer.from(JSON.stringify(layerManifest, null, 4), 'utf8'),
+            compress: true,
+        });
+        for (const asset of layerAssets) {
+            const absPath = resolveContainedPath(rigDir, asset.rigPath);
+            if (!absPath || !fs.existsSync(absPath)) {
+                throw new HttpError(404, `レイヤー画像が見つかりません: ${asset.manifestPath}`);
+            }
+            const pngBuf = fs.readFileSync(absPath);
+            if (!isPngBuffer(pngBuf)) {
+                throw new HttpError(400, `レイヤー画像が有効な PNG ではありません: ${asset.manifestPath}`);
+            }
+            entries.push({ name: asset.rigPath, data: pngBuf, compress: false });
+        }
+    }
+
     return buildZipBuffer(entries);
 }
 
@@ -325,7 +372,7 @@ export function buildSlotRigZipBuffer(rigDir, manifest) {
  * アップロードされた SlotAttachmentRig ZIP を検証・展開し、マニフェストと参照 PNG マップを返す。
  * @param {Buffer} zipBuffer
  * @param {(raw: unknown) => object} validateManifestFn
- * @returns {{ manifest: object, sheetFiles: Map<string, Buffer> }}
+ * @returns {{ manifest: object, sheetFiles: Map<string, Buffer>, layerManifest: object|null, layerFiles: Map<string, Buffer> }}
  */
 export function parseAndValidateSlotRigZip(zipBuffer, validateManifestFn) {
     const rawEntries = parseZipEntries(zipBuffer);
@@ -342,14 +389,6 @@ export function parseAndValidateSlotRigZip(zipBuffer, validateManifestFn) {
     }
     const manifest = validateManifestFn(parsedManifest);
 
-    // 不正な拡張子ファイルが紛れ込んでいないか検査（slot_rig.json と .png のみ許可）
-    for (const entryName of rawEntries.keys()) {
-        if (entryName === 'slot_rig.json') continue;
-        if (!entryName.toLowerCase().endsWith('.png')) {
-            throw new HttpError(400, `許可されていないファイル形式が含まれています: ${entryName}`);
-        }
-    }
-
     const requiredSheets = collectManifestSheetPaths(manifest);
     const sheetFiles = new Map();
     for (const relPath of requiredSheets) {
@@ -363,5 +402,34 @@ export function parseAndValidateSlotRigZip(zipBuffer, validateManifestFn) {
         sheetFiles.set(relPath, pngBuf);
     }
 
-    return { manifest, sheetFiles };
+    let layerManifest = null;
+    let layerFiles = new Map();
+    const layerManifestBuffer = rawEntries.get('layers/layers_manifest.json');
+    if (layerManifestBuffer) {
+        try {
+            layerManifest = JSON.parse(layerManifestBuffer.toString('utf8'));
+        } catch {
+            throw new HttpError(400, 'ZIP 内の layers/layers_manifest.json が有効な JSON ではありません。');
+        }
+        const requiredLayerAssets = collectLayerAssetPaths(layerManifest);
+        layerFiles = new Map();
+        for (const asset of requiredLayerAssets) {
+            const pngBuf = rawEntries.get(asset.rigPath);
+            if (!pngBuf) throw new HttpError(400, `レイヤーマニフェストが参照する PNG が ZIP 内にありません: ${asset.rigPath}`);
+            if (!isPngBuffer(pngBuf)) throw new HttpError(400, `ZIP 内のレイヤー画像が有効な PNG ではありません: ${asset.rigPath}`);
+            layerFiles.set(asset.rigPath, pngBuf);
+        }
+    }
+
+    const allowedEntries = new Set([
+        'slot_rig.json',
+        ...requiredSheets,
+        ...(layerManifest ? ['layers/layers_manifest.json'] : []),
+        ...layerFiles.keys(),
+    ]);
+    for (const entryName of rawEntries.keys()) {
+        if (!allowedEntries.has(entryName)) throw new HttpError(400, `マニフェストに参照されていない ZIP ファイルです: ${entryName}`);
+    }
+
+    return { manifest, sheetFiles, layerManifest, layerFiles };
 }

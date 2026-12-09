@@ -446,11 +446,21 @@ export function createLocalMascotStorage(workspaceDir = DEFAULT_WORKSPACE_DIR) {
             throw new HttpError(404, 'エクスポート対象のスロットリグがまだ作成されていません。');
         }
         const manifest = validateSlotRigManifest(JSON.parse(fs.readFileSync(paths.manifestPath, 'utf8')));
-        const buffer = buildSlotRigZipBuffer(paths.rigDir, manifest);
+        const layersManifestPath = path.join(paths.rigDir, 'layers', 'layers_manifest.json');
+        let layersManifest = null;
+        if (fs.existsSync(layersManifestPath)) {
+            try {
+                layersManifest = JSON.parse(fs.readFileSync(layersManifestPath, 'utf8'));
+            } catch {
+                throw new HttpError(500, 'レイヤーマニフェストを読み込めません。');
+            }
+        }
+        const buffer = buildSlotRigZipBuffer(paths.rigDir, manifest, layersManifest);
         return {
             filename: `${mascotId}_slot_rig.zip`,
             buffer,
             sheetCount: collectManifestSheetPaths(manifest).length,
+            layerCount: layersManifest?.layers?.length || 0,
         };
     }
 
@@ -460,7 +470,7 @@ export function createLocalMascotStorage(workspaceDir = DEFAULT_WORKSPACE_DIR) {
         if (!fs.existsSync(paths.mascotConfigPath)) {
             throw new HttpError(404, '指定したマスコットが見つかりません。');
         }
-        const { manifest, sheetFiles } = parseAndValidateSlotRigZip(zipBuffer, validateSlotRigManifest);
+        const { manifest, sheetFiles, layerManifest, layerFiles } = parseAndValidateSlotRigZip(zipBuffer, validateSlotRigManifest);
         const normalizedManifest = {
             ...manifest,
             format: String(manifest.format || RIG_VERSION),
@@ -479,6 +489,18 @@ export function createLocalMascotStorage(workspaceDir = DEFAULT_WORKSPACE_DIR) {
                 fs.mkdirSync(path.dirname(stagedFile), { recursive: true });
                 fs.writeFileSync(stagedFile, pngBuf);
             }
+            for (const [relPath, pngBuf] of layerFiles.entries()) {
+                const stagedFile = resolveContainedPath(stagingDir, relPath);
+                if (!stagedFile) throw new HttpError(400, `不正なレイヤー展開パスです: ${relPath}`);
+                fs.mkdirSync(path.dirname(stagedFile), { recursive: true });
+                fs.writeFileSync(stagedFile, pngBuf);
+            }
+            if (layerManifest) {
+                atomicWriteFileSync(
+                    path.join(stagingDir, 'layers', 'layers_manifest.json'),
+                    JSON.stringify(layerManifest, null, 4),
+                );
+            }
             fs.writeFileSync(
                 path.join(stagingDir, 'slot_rig.json'),
                 JSON.stringify(normalizedManifest, null, 4),
@@ -486,13 +508,25 @@ export function createLocalMascotStorage(workspaceDir = DEFAULT_WORKSPACE_DIR) {
             );
 
             // ステージング検証完了後に本番 slot_rig/ へ各シートとマニフェストを反映する
-            const keepRelSet = new Set(sheetFiles.keys());
-            for (const [relPath, pngBuf] of sheetFiles.entries()) {
+            const keepRelSet = new Set([...sheetFiles.keys(), ...layerFiles.keys()]);
+            for (const [relPath, pngBuf] of [...sheetFiles.entries(), ...layerFiles.entries()]) {
                 const targetFile = resolveContainedPath(paths.rigDir, relPath);
                 if (!targetFile) {
                     throw new HttpError(400, `不正な保存先パスです: ${relPath}`);
                 }
                 atomicWriteFileSync(targetFile, pngBuf);
+            }
+            const layersDir = path.join(paths.rigDir, 'layers');
+            if (layerManifest) {
+                fs.mkdirSync(layersDir, { recursive: true });
+                atomicWriteFileSync(path.join(layersDir, 'layers_manifest.json'), JSON.stringify(layerManifest, null, 4));
+                for (const entry of fs.readdirSync(layersDir, { withFileTypes: true })) {
+                    if (entry.isFile() && entry.name.toLowerCase().endsWith('.png') && !keepRelSet.has(`layers/${entry.name}`)) {
+                        fs.rmSync(path.join(layersDir, entry.name), { force: true });
+                    }
+                }
+            } else {
+                fs.rmSync(layersDir, { recursive: true, force: true });
             }
             atomicWriteFileSync(paths.manifestPath, JSON.stringify(normalizedManifest, null, 4));
 

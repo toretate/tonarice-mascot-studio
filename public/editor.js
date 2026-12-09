@@ -579,6 +579,7 @@ const actions = {
             try {
                 const payload = await importSlotRigZip(state.selectedMascotId, zipFile, handleAuthRequired);
                 await applyServerRigPayload(payload);
+                await actions.refreshSlotLayers();
                 state.stageMode = 'rig';
                 announce(`ZIP パッケージ (${zipFile.name}) を取り込みました。`);
             } catch (err) {

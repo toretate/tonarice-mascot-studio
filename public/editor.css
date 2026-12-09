@@ -637,10 +637,10 @@ dialog::backdrop {
 
 .layer-row {
     display: grid;
-    grid-template-columns: 64px minmax(0, 1fr) auto;
+    grid-template-columns: 48px minmax(0, 1fr) auto;
     align-items: center;
-    gap: 0.45rem 0.65rem;
-    padding: 0.65rem 0;
+    gap: 0.45rem 0.55rem;
+    padding: 0.4rem 0.25rem;
     border-bottom: 1px solid var(--border);
 }
 
@@ -655,9 +655,8 @@ dialog::backdrop {
 }
 
 .layer-thumbnail {
-    grid-row: span 3;
-    width: 64px;
-    height: 64px;
+    width: 48px;
+    height: 48px;
     object-fit: contain;
     background-color: #f4f4f5;
     background-image: linear-gradient(45deg, #ddd 25%, transparent 25%), linear-gradient(-45deg, #ddd 25%, transparent 25%), linear-gradient(45deg, transparent 75%, #ddd 75%), linear-gradient(-45deg, transparent 75%, #ddd 75%);
@@ -667,8 +666,53 @@ dialog::backdrop {
     border-radius: 6px;
 }
 
-.layer-select {
-    justify-self: start;
+.layer-main {
+    display: flex;
+    min-width: 0;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 0.1rem;
+    padding: 0.25rem 0.35rem;
+    border: 0;
+    background: transparent;
+    color: inherit;
+    text-align: left;
+    cursor: pointer;
+}
+
+.layer-name {
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.layer-role {
+    color: var(--muted-text, #777);
+    font-size: 0.72rem;
+}
+
+.layer-actions,
+.layer-order-actions,
+.layer-group-actions {
+    display: inline-flex;
+    align-items: center;
+    flex-wrap: nowrap;
+    gap: 0.25rem;
+}
+
+.layer-actions .btn-quiet,
+.layer-order-actions .btn-quiet {
+    min-width: 2rem;
+    padding-inline: 0.4rem;
+}
+
+.layer-visibility {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 2rem;
+    min-height: 2rem;
 }
 
 .layer-control {
@@ -726,15 +770,19 @@ dialog::backdrop {
 }
 
 .layer-group-heading {
-    display: flex;
+    display: grid;
+    grid-template-columns: auto auto minmax(8rem, 1fr) auto;
     align-items: center;
-    flex-wrap: wrap;
     gap: 0.35rem;
 }
 
 .layer-group-name {
-    flex: 1 1 8rem;
+    width: 100%;
     min-inline-size: 5rem;
+}
+
+.layer-group-actions {
+    justify-self: end;
 }
 
 .layer-group-collapse {
@@ -748,6 +796,63 @@ dialog::backdrop {
 .layer-group-select {
     min-inline-size: 0;
     max-inline-size: 100%;
+}
+
+.layer-inspector {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(9rem, 1fr) minmax(8rem, 1fr);
+    align-items: center;
+    gap: 0.6rem;
+    margin-block: 0.8rem;
+    padding: 0.65rem;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: color-mix(in srgb, var(--accent, #9469ef) 5%, transparent);
+}
+
+.layer-inspector-control {
+    display: flex;
+    flex-direction: column;
+    gap: 0.3rem;
+    min-width: 0;
+    font-size: 0.78rem;
+}
+
+.layer-inspector-control input[type="range"] {
+    width: 100%;
+}
+
+@media (max-width: 720px) {
+    .layer-row {
+        grid-template-columns: 44px minmax(0, 1fr);
+    }
+
+    .layer-thumbnail {
+        width: 44px;
+        height: 44px;
+    }
+
+    .layer-actions {
+        grid-column: 2;
+        justify-self: end;
+        margin-top: -0.25rem;
+    }
+
+    .layer-group-heading {
+        grid-template-columns: auto auto minmax(0, 1fr);
+    }
+
+    .layer-group-actions {
+        grid-column: 1 / -1;
+    }
+
+    .layer-inspector {
+        grid-template-columns: 1fr 1fr;
+    }
+
+    .layer-inspector > strong {
+        grid-column: 1 / -1;
+    }
 }
 
 .layers-preview-controls {

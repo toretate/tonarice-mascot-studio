@@ -12,7 +12,7 @@ import numpy as np
 from mascot_studio.cli import main as cli_main
 from mascot_studio.constants import EXIT_OK
 from mascot_studio.image_io import load_validated_rgba, save_png_atomic
-from mascot_studio.layer_providers import _decode_png_bytes_to_bgra
+from mascot_studio.layer_providers import _decode_png_bytes_to_bgra, _resolve_nanobanana3_model
 from mascot_studio.slot_layers_pipeline import _fit_layer_to_canvas, _initial_group
 from mascot_studio.project_store import ProjectStore
 from mascot_studio.psd_reader import read_psd_layers
@@ -451,8 +451,11 @@ def test_separate_layers_gemini_nanobanana3_モック応答から複数レイヤ
                 {
                     "content": {
                         "parts": [
+                            {"text": "LAYER_ID: front_hair"},
                             {"inline_data": {"mime_type": "image/png", "data": _encode_solid_bgra((120, 180, 140, 240))}},
+                            {"text": "LAYER_ID: left_arm"},
                             {"inline_data": {"mime_type": "image/png", "data": _encode_solid_bgra((210, 225, 245, 255))}},
+                            {"text": "LAYER_ID: shoes"},
                             {"inline_data": {"mime_type": "image/png", "data": _encode_solid_bgra((90, 110, 150, 255))}},
                         ]
                     }
@@ -467,13 +470,20 @@ def test_separate_layers_gemini_nanobanana3_モック応答から複数レイヤ
     )
 
     assert res["success"] is True
-    assert "gemini-nano-banana-3:generateContent" in captured["url"]
+    assert "gemini-3.1-flash-image:generateContent" in captured["url"]
     step3 = res["step3"]
     assert step3["layerSeparation"]["provider"] == "gemini-nanobanana3"
     assert step3["layerSeparation"]["allLayersCount"] == 3
+    assert step3["layerSeparation"]["metadata"]["layerIds"] == ["front_hair", "left_arm", "shoes"]
     assert (store.project_dir / step3["frontHairImage"]).exists()
     assert (store.project_dir / step3["bodyImage"]).exists()
     assert captured["payload"]["generationConfig"]["imageConfig"]["aspectRatio"] == "4:5"
+    assert "left_arm" in captured["payload"]["contents"][0]["parts"][0]["text"]
+
+
+def test_resolve_nanobanana3_model_旧エイリアスを正式なAPIモデルIDへ変換する() -> None:
+    assert _resolve_nanobanana3_model(None) == "gemini-3.1-flash-image"
+    assert _resolve_nanobanana3_model("gemini-nano-banana-3") == "gemini-3.1-flash-image"
 
 
 def test_decode_png_bytes_to_bgra_正方形画像の縦横比を保って中央配置する() -> None:
