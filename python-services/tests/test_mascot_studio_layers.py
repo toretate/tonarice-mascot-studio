@@ -10,8 +10,11 @@ import cv2
 import numpy as np
 
 from mascot_studio.cli import main as cli_main
+from mascot_studio.comfyui_client import build_default_seethrough_workflow
 from mascot_studio.constants import EXIT_OK
 from mascot_studio.image_io import load_validated_rgba, save_png_atomic
+from mascot_studio.layer_providers import _decode_png_bytes_to_bgra, _resolve_nanobanana3_model
+from mascot_studio.slot_layers_pipeline import _fit_layer_to_canvas, _initial_group
 from mascot_studio.project_store import ProjectStore
 from mascot_studio.psd_reader import read_psd_layers
 from mascot_studio.step3_layers import run_separate_layers
@@ -419,3 +422,132 @@ def test_separate_layers_comfyui_seethrough_outputs空時のlayersJSON経由取�
     assert [entry["name"] for entry in manifest["layers"]] == ["headwear", "face", "irides-l", "front hair"]
     assert [entry["role"] for entry in manifest["layers"]] == ["other", "face_base", "facial_part", "front_hair"]
     assert all(store.resolve_rel(entry["path"]).is_file() for entry in manifest["layers"])
+
+
+def test_separate_layers_gemini_nanobanana3_モック応答から複数レイヤーを分解できる(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import base64
+    import cv2
+
+    monkeypatch.setenv("GEMINI_API_KEY", "test-gemini-key")
+    store = _init_structured_project(tmp_path, "proj_layers_nb3")
+
+    def _encode_solid_bgra(color: tuple[int, int, int, int]) -> str:
+        img = np.zeros((1280, 1024, 4), dtype=np.uint8)
+        img[200:360, 360:660] = color
+        ok, buf = cv2.imencode(".png", img)
+        assert ok
+        return base64.b64encode(buf.tobytes()).decode("ascii")
+
+    captured: dict = {}
+
+    def fake_transport(url: str, headers: dict, payload: dict, timeout: float):
+        captured["url"] = url
+        captured["headers"] = headers
+        captured["payload"] = payload
+        return 200, {
+            "candidates": [
+                {
+                    "content": {
+                        "parts": [
+                            {"text": "LAYER_ID: front_hair"},
+                            {"inline_data": {"mime_type": "image/png", "data": _encode_solid_bgra((120, 180, 140, 240))}},
+                            {"text": "LAYER_ID: left_arm"},
+                            {"inline_data": {"mime_type": "image/png", "data": _encode_solid_bgra((210, 225, 245, 255))}},
+                            {"text": "LAYER_ID: shoes"},
+                            {"inline_data": {"mime_type": "image/png", "data": _encode_solid_bgra((90, 110, 150, 255))}},
+                        ]
+                    }
+                }
+            ]
+        }
+
+    res = run_separate_layers(
+        store,
+        provider="nanobanana3",
+        transport=fake_transport,
+    )
+
+    assert res["success"] is True
+    assert "gemini-nano-banana-3:generateContent" in captured["url"]
+    step3 = res["step3"]
+    assert step3["layerSeparation"]["provider"] == "gemini-nanobanana3"
+    assert step3["layerSeparation"]["allLayersCount"] == 3
+    assert step3["layerSeparation"]["metadata"]["layerIds"] == ["front_hair", "left_arm", "shoes"]
+    assert (store.project_dir / step3["frontHairImage"]).exists()
+    assert (store.project_dir / step3["bodyImage"]).exists()
+    assert captured["payload"]["generationConfig"]["imageConfig"]["aspectRatio"] == "4:5"
+    assert "left_arm" in captured["payload"]["contents"][0]["parts"][0]["text"]
+
+
+def test_resolve_nanobanana3_model_旧エイリアスを正式なAPIモデルIDへ変換する() -> None:
+    assert _resolve_nanobanana3_model(None) == "gemini-nano-banana-3"
+    assert _resolve_nanobanana3_model("gemini-nano-banana-3") == "gemini-nano-banana-3"
+
+
+def test_decode_png_bytes_to_bgra_正方形画像の縦横比を保って中央配置する() -> None:
+    source = np.full((64, 64, 4), (20, 80, 140, 255), dtype=np.uint8)
+    ok, encoded = cv2.imencode(".png", source)
+    assert ok
+
+    fitted = _decode_png_bytes_to_bgra(encoded.tobytes(), (128, 256))
+
+    assert fitted.shape == (256, 128, 4)
+    ys, xs = np.where(fitted[:, :, 3] > 0)
+    assert (int(xs.min()), int(xs.max()) + 1) == (0, 128)
+    assert (int(ys.min()), int(ys.max()) + 1) == (64, 192)
+
+
+def test_initial_group_レイヤー役割と日本語名から初期グループを分類する() -> None:
+    assert _initial_group("front_hair", "bangs") == "hair_head"
+    assert _initial_group("facial_part", "左目") == "face_parts"
+    assert _initial_group("other", "衣装") == "body_outfit"
+    assert _initial_group("other", "小物") == "other"
+
+
+def test_initial_group_SeeThroughの部位名と左右サフィックスを分類する() -> None:
+    names = {
+        "body_outfit": ["topwear", "bottomwear", "handwear-r", "legwear", "footwear", "neck"],
+        "hair_head": ["ears-l", "earwear-1", "headwear", "face base"],
+        "face_parts": ["irides-r", "eyewhite-l", "eyelash-l", "eyewear"],
+        "other": ["wings", "tail", "objects"],
+    }
+
+    for group, labels in names.items():
+        for label in labels:
+            assert _initial_group("other", label) == group, label
+
+
+def test_fit_layer_to_canvas_アスペクト比を保ってリグ寸法へ中央配置する() -> None:
+    source = np.full((64, 64, 4), (20, 80, 140, 255), dtype=np.uint8)
+
+    fitted = _fit_layer_to_canvas(source, 128, 256)
+
+    assert fitted.shape == (256, 128, 4)
+    ys, xs = np.where(fitted[:, :, 3] > 0)
+    assert (int(xs.min()), int(xs.max()) + 1) == (0, 128)
+    assert (int(ys.min()), int(ys.max()) + 1) == (64, 192)
+
+
+def test_build_default_seethrough_workflow_NF4をLayerDiffだけに適用する() -> None:
+    graph = build_default_seethrough_workflow("image.png", 42, quant_mode="nf4")
+    layer = graph["20"]["inputs"]
+    depth = graph["21"]["inputs"]
+    generation = graph["30"]["inputs"]
+
+    assert (layer["quant_mode"], layer["cache_tag_embeds"], layer["group_offload"]) == ("nf4", True, False)
+    assert (depth["quant_mode"], depth["cache_tag_embeds"], depth["group_offload"]) == ("none", False, True)
+    assert (generation["resolution"], generation["num_inference_steps"]) == (768, 24)
+
+
+def test_build_default_seethrough_workflow_BF16の既定値と解像度の明示指定を維持する() -> None:
+    normal = build_default_seethrough_workflow("image.png", 42)
+    assert (normal["30"]["inputs"]["resolution"], normal["30"]["inputs"]["num_inference_steps"]) == (1024, 30)
+    assert normal["20"]["inputs"]["group_offload"] is True
+    assert normal["21"]["inputs"]["cache_tag_embeds"] is True
+
+    custom = build_default_seethrough_workflow("image.png", 42, quant_mode="nf4", resolution=1024, steps=20, group_offload=False)
+    assert (custom["30"]["inputs"]["resolution"], custom["30"]["inputs"]["num_inference_steps"]) == (1024, 20)
+    assert custom["21"]["inputs"]["group_offload"] is False

@@ -206,6 +206,47 @@ test('StageRenderer プレビューのドラッグは表示位置だけを移動
     assert.ok(Math.abs(manager.state.zoomPreset - 1) < 1e-9);
 });
 
+test('StageRenderer レイヤー描画は縦横比とグループ表示・不透明度を反映する', (t) => {
+    const canvas = {
+        width: 200, height: 200,
+        getContext: () => ctx,
+        getBoundingClientRect: () => ({ width: 200, height: 200 }),
+        addEventListener() {},
+    };
+    const draws = [];
+    const ctx = {
+        canvas, globalAlpha: 1,
+        clearRect() {}, save() {}, restore() {}, setTransform() {},
+        drawImage(image, x, y, width, height) { draws.push({ image, x, y, width, height, alpha: this.globalAlpha }); },
+    };
+    globalThis.document = { createElement: () => ({ getContext: () => ({}) }) };
+    globalThis.window = { devicePixelRatio: 1 };
+    t.after(() => { delete globalThis.document; delete globalThis.window; });
+    const manager = createEditorState();
+    const visibleImage = { naturalWidth: 128, naturalHeight: 128 };
+    const hiddenImage = { naturalWidth: 100, naturalHeight: 200 };
+    Object.assign(manager.state, {
+        stageMode: 'layers',
+        layersManifest: {
+            canvas: { width: 100, height: 200 },
+            groups: [{ id: 'g', visible: true, opacity: 0.5 }],
+            layers: [
+                { id: 'visible', index: 0, groupId: 'g', visible: true, opacity: 0.4 },
+                { id: 'hidden', index: 1, groupId: 'g', visible: false, opacity: 1 },
+            ],
+        },
+        layerImages: new Map([['visible', visibleImage], ['hidden', hiddenImage]]),
+    });
+    const renderer = new StageRenderer(canvas, manager, () => {});
+
+    renderer.render();
+
+    assert.equal(draws.length, 1);
+    assert.equal(draws[0].image, visibleImage);
+    assert.deepEqual([draws[0].x, draws[0].y, draws[0].width, draws[0].height], [54, 54, 92, 92]);
+    assert.equal(draws[0].alpha, 0.2);
+});
+
 test('ACTION_PRESET_GROUPS 会話用の12ポーズを口セット自動の独立した枠にする', () => {
     const presets = ACTION_PRESET_GROUPS.flatMap(({ presets: group }) => group);
     const ids = presets.map(({ id }) => id);
@@ -783,6 +824,88 @@ test('saveBrowserOutfit_立ち絵保存とマスコット一覧取得と楽観�
     assert.equal(badRes.status, 400);
 });
 
+test('layers_PUTは分割中の保存を拒否し終了後にグループと表示順を復元できる', async (t) => {
+    const calls = [];
+    const { baseUrl, workspaceDir } = await startTestServer(t, {
+        jobRunner: (_args, callbacks) => {
+            calls.push(callbacks);
+            return { cancel: () => {} };
+        },
+    });
+    const pngBytes = createTestCharacterPng(192, 224);
+    const saveForm = new FormData();
+    saveForm.append('operationId', crypto.randomUUID());
+    saveForm.append('name', 'レイヤーグループテスト');
+    saveForm.append('image', new Blob([pngBytes], { type: 'image/png' }), 'robot.png');
+    const saved = await (await fetch(`${baseUrl}/api/mascots/browser-outfit`, { method: 'POST', body: saveForm })).json();
+    const layersDir = path.join(workspaceDir, saved.mascotId, 'slot_rig', 'layers');
+    fs.mkdirSync(layersDir, { recursive: true });
+    fs.writeFileSync(path.join(layersDir, 'a.png'), pngBytes);
+    fs.writeFileSync(path.join(layersDir, 'b.png'), pngBytes);
+    const initial = {
+        version: 1,
+        canvas: { width: 192, height: 224 },
+        groups: [{ id: 'head', name: '頭', visible: true, opacity: 1, collapsed: false }],
+        layers: [
+            { id: 'hair', index: 0, name: '髪', role: 'front_hair', path: 'slot_rig/layers/a.png', groupId: 'head', visible: true, opacity: 1 },
+            { id: 'face', index: 1, name: '顔', role: 'face_base', path: 'slot_rig/layers/b.png', groupId: 'head', visible: true, opacity: 1 },
+        ],
+    };
+    fs.writeFileSync(path.join(layersDir, 'layers_manifest.json'), JSON.stringify(initial));
+    const rigDir = path.dirname(layersDir);
+    fs.writeFileSync(path.join(rigDir, 'slot_rig.json'), JSON.stringify({ canvas: initial.canvas }));
+    fs.writeFileSync(path.join(rigDir, 'orig_standing.png'), pngBytes);
+
+    const changed = {
+        ...initial,
+        groups: [
+            { id: 'face_group', name: '顔パーツ', visible: false, opacity: 0.4, collapsed: true },
+            { id: 'hair_group', name: '髪・頭部', visible: true, opacity: 0.8, collapsed: false },
+        ],
+        layers: [
+            { ...initial.layers[1], groupId: 'face_group', visible: false, opacity: 0.5 },
+            { ...initial.layers[0], groupId: 'hair_group', visible: true, opacity: 0.9 },
+        ],
+    };
+    const saveLayers = () => fetch(`${baseUrl}/api/mascot-studio/layers`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mascotId: saved.mascotId, manifest: changed }),
+    });
+    const started = await fetch(`${baseUrl}/api/mascot-studio/jobs`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mascotId: saved.mascotId, kind: 'separate-layers', provider: 'local' }),
+    });
+    assert.equal(started.status, 202);
+    const { job } = await started.json();
+    assert.equal((await saveLayers()).status, 409);
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(layersDir, 'layers_manifest.json'), 'utf8')), initial);
+    assert.equal((await fetch(`${baseUrl}/api/mascot-studio/jobs/${job.id}`, { method: 'DELETE' })).status, 200);
+    assert.equal((await saveLayers()).status, 409);
+    calls[0].onComplete(1, '', '');
+    const putRes = await saveLayers();
+    assert.equal(putRes.status, 200);
+    const putPayload = await putRes.json();
+    assert.deepEqual(putPayload.manifest.groups.map((group) => [group.id, group.visible, group.opacity, group.collapsed]), [
+        ['face_group', false, 0.4, true],
+        ['hair_group', true, 0.8, false],
+    ]);
+    assert.deepEqual(putPayload.manifest.layers.map((layer) => [layer.id, layer.index, layer.groupId, layer.opacity]), [
+        ['face', 0, 'face_group', 0.5],
+        ['hair', 1, 'hair_group', 0.9],
+    ]);
+
+    const getRes = await fetch(`${baseUrl}/api/mascot-studio/layers?mascotId=${encodeURIComponent(saved.mascotId)}`);
+    assert.equal(getRes.status, 200);
+    const getPayload = await getRes.json();
+    assert.deepEqual(getPayload.manifest.groups, putPayload.manifest.groups);
+    assert.deepEqual(getPayload.manifest.layers.map((layer) => [layer.id, layer.groupId, layer.visible]), [
+        ['face', 'face_group', false],
+        ['hair', 'hair_group', true],
+    ]);
+});
+
 test('slotRig_initRigとGETとPUTと実PythonのgenerateBaseをlocalプロバイダで非同期実行できる', async (t) => {
     const { baseUrl } = await startTestServer(t);
     const pngBytes = createTestCharacterPng(192, 224);
@@ -907,6 +1030,135 @@ test('jobs_キャンセル要求後も子プロセス終了までは409排他を
     assert.equal(nextRes.status, 202);
 });
 
+test('separateLayers_Geminiモデル名をPythonジョブへ渡しプロバイダ外のモデル指定を無視する', async (t) => {
+    const calls = [];
+    const { baseUrl, storage } = await startTestServer(t, {
+        jobRunner: (args, callbacks) => {
+            calls.push({ args, callbacks });
+            return { cancel: () => {} };
+        },
+    });
+    const png = createTestCharacterPng();
+    const form = new FormData();
+    form.append('operationId', crypto.randomUUID());
+    form.append('name', 'Geminiモデル引数');
+    form.append('image', new Blob([png], { type: 'image/png' }), 's.png');
+    const saved = await (await fetch(`${baseUrl}/api/mascots/browser-outfit`, { method: 'POST', body: form })).json();
+    const paths = storage.resolveMascotPaths(saved.mascotId);
+    fs.mkdirSync(paths.rigDir, { recursive: true });
+    fs.writeFileSync(paths.manifestPath, JSON.stringify({ canvas: { width: 192, height: 224 } }));
+    fs.writeFileSync(path.join(paths.rigDir, 'orig_standing.png'), png);
+
+    const start = (provider, model, retryLayerPhase) => fetch(`${baseUrl}/api/mascot-studio/jobs`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mascotId: saved.mascotId, kind: 'separate-layers', provider, model, retryLayerPhase }),
+    });
+    const response = await start('gemini-nanobanana3', 'custom-image-model', 'arms');
+    assert.equal(response.status, 202);
+    const { job } = await response.json();
+    assert.ok(calls.at(-1).args.includes('--model'));
+    assert.equal(calls.at(-1).args[calls.at(-1).args.indexOf('--model') + 1], 'custom-image-model');
+    assert.equal(calls.at(-1).args[calls.at(-1).args.indexOf('--retry-layer-phase') + 1], 'arms');
+    calls[0].callbacks.onComplete(0, '', '');
+    const completed = await (await fetch(`${baseUrl}/api/mascot-studio/jobs/${job.id}`)).json();
+    assert.equal(completed.job.status, 'succeeded');
+    assert.equal(completed.job.result.generatedProvider, 'gemini-nanobanana3');
+    assert.equal((await start('local', '', 'arms')).status, 400);
+
+    assert.equal((await start('local', 'ignored-model')).status, 202);
+    assert.equal(calls.at(-1).args.includes('--model'), false);
+});
+
+test('layerAttempts_検品失敗の画像を閲覧でき管理JSONは配信しない', async (t) => {
+    const { baseUrl, storage } = await startTestServer(t);
+    const png = createTestCharacterPng();
+    const form = new FormData();
+    form.append('operationId', crypto.randomUUID());
+    form.append('name', '中間画像');
+    form.append('image', new Blob([png], { type: 'image/png' }), 's.png');
+    const saved = await (await fetch(`${baseUrl}/api/mascots/browser-outfit`, { method: 'POST', body: form })).json();
+    const paths = storage.resolveMascotPaths(saved.mascotId);
+    const session = 'a'.repeat(32);
+    const attempt = 'b'.repeat(32);
+    const relative = `layer_attempts/${session}/arms/${attempt}`;
+    const folder = path.join(paths.rigDir, relative);
+    fs.mkdirSync(folder, { recursive: true });
+    fs.writeFileSync(path.join(folder, '00.png'), png);
+    const sessionDir = path.join(paths.rigDir, 'layer_attempts', session);
+    fs.writeFileSync(path.join(sessionDir, 'source.png'), png);
+    fs.writeFileSync(path.join(sessionDir, 'session.json'), JSON.stringify({
+        family: 'gemini', face: { x: 8, y: 10, width: 35, height: 40 },
+    }));
+    fs.writeFileSync(path.join(folder, 'attempt.json'), JSON.stringify({
+        status: 'failed', error: '透過なし', images: [{ label: '<腕>', file: '00.png' }],
+    }));
+    const page = await fetch(`${baseUrl}/api/mascot-studio/layer-attempts?mascotId=${saved.mascotId}`);
+    assert.equal(page.status, 200);
+    const html = await page.text();
+    assert.match(html, /透過なし/);
+    assert.ok(html.includes('&lt;腕&gt;'));
+    assert.ok(html.includes(`${relative}/00.png`));
+    assert.match(html, /保存画像で再検品/);
+    const assets = `${baseUrl}${paths.publicPrefix}/slot_rig/${relative}`;
+    assert.equal((await fetch(`${assets}/00.png`)).headers.get('content-type'), 'image/png');
+    assert.equal((await fetch(`${assets}/attempt.json`)).status, 403);
+    const source = await fetch(`${baseUrl}${paths.publicPrefix}/slot_rig/layer_attempts/${session}/source.png`);
+    assert.deepEqual(Buffer.from(await source.arrayBuffer()), png);
+    const rechecked = await fetch(`${baseUrl}/api/mascot-studio/layer-attempts?mascotId=${saved.mascotId}&attemptId=${session}`, {
+        method: 'POST', redirect: 'manual',
+    });
+    assert.equal(rechecked.status, 303);
+    assert.match(await (await fetch(new URL(rechecked.headers.get('location'), baseUrl))).text(), /再検品結果/);
+});
+
+test('layerResults_両プロバイダを保存し採用を往復しても編集状態が残る', async (t) => {
+    const { baseUrl, storage } = await startTestServer(t);
+    const png = createTestCharacterPng(192, 224);
+    const form = new FormData();
+    form.append('operationId', crypto.randomUUID());
+    form.append('name', '採用レイヤー切替');
+    form.append('image', new Blob([png], { type: 'image/png' }), 's.png');
+    const saved = await (await fetch(`${baseUrl}/api/mascots/browser-outfit`, { method: 'POST', body: form })).json();
+    const { rigDir, manifestPath } = storage.resolveMascotPaths(saved.mascotId);
+    const canvas = { width: 192, height: 224 };
+    const layers = path.join(rigDir, 'layers');
+    const candidates = path.join(rigDir, 'layer_results');
+    fs.mkdirSync(layers, { recursive: true });
+    fs.mkdirSync(candidates);
+    fs.writeFileSync(manifestPath, JSON.stringify({ canvas }));
+    fs.writeFileSync(path.join(layers, 'original.png'), png);
+    fs.writeFileSync(path.join(layers, 'alternative.png'), png);
+    const original = {
+        canvas, provider: 'gemini-nanobanana3', groups: [],
+        layers: [{ id: 'hair', path: 'slot_rig/layers/original.png', opacity: 0.4 }],
+    };
+    const alternative = {
+        canvas, provider: 'comfyui-seethrough', groups: [],
+        layers: [{ id: 'hair', path: 'slot_rig/layers/alternative.png', opacity: 1 }],
+    };
+    fs.writeFileSync(path.join(layers, 'layers_manifest.json'), JSON.stringify(original));
+    fs.writeFileSync(path.join(candidates, 'comfyui-seethrough.json'), JSON.stringify(alternative));
+    const endpoint = `${baseUrl}/api/mascot-studio/layers`;
+    const select = (provider) => fetch(`${endpoint}/selection`, {
+        method: 'PUT', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mascotId: saved.mascotId, provider }),
+    });
+    const before = await (await fetch(`${endpoint}?mascotId=${saved.mascotId}`)).json();
+    assert.equal(before.results.length, 2);
+    assert.equal(before.manifest.provider, 'gemini-nanobanana3');
+    const preview = await (await fetch(`${endpoint}?mascotId=${saved.mascotId}&provider=comfyui-seethrough`)).json();
+    assert.equal(preview.previewProvider, 'comfyui-seethrough');
+    assert.equal(preview.manifest.provider, 'comfyui-seethrough');
+    assert.match(preview.manifest.layers[0].url, /alternative\.png/);
+    assert.equal(preview.results.find((item) => item.active).provider, 'gemini-nanobanana3');
+    assert.equal(JSON.parse(fs.readFileSync(path.join(layers, 'layers_manifest.json'), 'utf8')).provider, 'gemini-nanobanana3');
+    assert.equal((await (await select('comfyui-seethrough')).json()).manifest.provider, 'comfyui-seethrough');
+    const restored = await (await select('gemini-nanobanana3')).json();
+    assert.equal(restored.manifest.layers[0].opacity, 0.4);
+    assert.equal(restored.results.filter((item) => item.active).length, 1);
+});
+
 
 test('jobs_保存済み画像の再抽出を受け付け不正な感情IDを拒否する', async (t) => {
     const calls = [];
@@ -968,7 +1220,7 @@ test('jobs_保存済み画像の再抽出を受け付け不正な感情IDを拒�
 });
 
 test('zipExportImport_複数シートと動的モーションをZIPでExportし別マスコットへ安全にImportでき不正ZIPを拒否する', async (t) => {
-    const { buildZipBuffer } = await import('../server/zip-package.mjs');
+    const { buildZipBuffer, parseZipEntries } = await import('../server/zip-package.mjs');
     const { baseUrl, storage } = await startTestServer(t);
     const png = createTestCharacterPng();
 
@@ -1029,6 +1281,20 @@ test('zipExportImport_複数シートと動的モーションをZIPでExportし�
     fs.writeFileSync(path.join(srcPaths.rigDir, 'actions', 'spin_sheet.png'), png);
     // ai_raw は ZIP へ含まれないことを確認するダミー
     fs.writeFileSync(path.join(srcPaths.rigDir, 'ai_raw', 'motion', 'spin_video.mp4'), Buffer.from('dummy-mp4'));
+    const layersDir = path.join(srcPaths.rigDir, 'layers');
+    fs.mkdirSync(layersDir, { recursive: true });
+    const layersManifest = {
+        version: 1,
+        canvas: { width: 1024, height: 1280 },
+        groups: [{ id: 'body_outfit', name: '体・衣装', visible: true, opacity: 1, collapsed: false }],
+        layers: [
+            { id: 'upper_body', index: 0, name: '上着', role: 'body_part', groupId: 'body_outfit', path: 'slot_rig/layers/upper_body.png', visible: true, opacity: 1 },
+            { id: 'shoes', index: 1, name: '靴', role: 'body_part', groupId: 'body_outfit', path: 'slot_rig/layers/shoes.png', visible: true, opacity: 0.8 },
+        ],
+    };
+    fs.writeFileSync(path.join(layersDir, 'layers_manifest.json'), JSON.stringify(layersManifest));
+    fs.writeFileSync(path.join(layersDir, 'upper_body.png'), png);
+    fs.writeFileSync(path.join(layersDir, 'shoes.png'), png);
 
     // Export ZIP
     const exportRes = await fetch(`${baseUrl}/api/mascot-studio/export-zip?mascotId=${srcId}`);
@@ -1036,6 +1302,10 @@ test('zipExportImport_複数シートと動的モーションをZIPでExportし�
     assert.equal(exportRes.headers.get('content-type'), 'application/zip');
     const zipBuf = Buffer.from(await exportRes.arrayBuffer());
     assert.ok(zipBuf.length > 100);
+    const exportedEntries = parseZipEntries(zipBuf);
+    assert.ok(exportedEntries.has('layers/layers_manifest.json'));
+    assert.ok(exportedEntries.has('layers/upper_body.png'));
+    assert.ok(exportedEntries.has('layers/shoes.png'));
 
     // 別マスコットへ Import ZIP
     const impForm = new FormData();
@@ -1048,10 +1318,16 @@ test('zipExportImport_複数シートと動的モーションをZIPでExportし�
     assert.ok(impPayload.sheetUrls.main);
     assert.ok(impPayload.sheetUrls.actions_0);
     assert.ok(impPayload.sheetUrls.spin);
+    const importedLayers = storage.readSlotLayersPayload(dstId).manifest;
+    assert.deepEqual(importedLayers.layers.map((layer) => [layer.id, layer.groupId, layer.opacity]), [
+        ['upper_body', 'body_outfit', 1], ['shoes', 'body_outfit', 0.8],
+    ]);
 
     const dstPaths = storage.resolveMascotPaths(dstId);
     assert.equal(fs.existsSync(path.join(dstPaths.rigDir, 'actions_sheet_0.png')), true);
     assert.equal(fs.existsSync(path.join(dstPaths.rigDir, 'actions', 'spin_sheet.png')), true);
+    assert.equal(fs.existsSync(path.join(dstPaths.rigDir, 'layers', 'upper_body.png')), true);
+    assert.equal(fs.existsSync(path.join(dstPaths.rigDir, 'layers', 'shoes.png')), true);
     assert.equal(fs.existsSync(path.join(dstPaths.rigDir, 'ai_raw', 'motion', 'spin_video.mp4')), false);
 
     // 不正 ZIP（参照 PNG 欠落・PNG 偽装）を 400 で拒否する
@@ -1338,4 +1614,54 @@ test('slotRemoval_保護対象を除いて感情とアクションを削除し�
     assert.equal(Object.hasOwn(state.manifest.regions, 'actions/wave/base'), false);
     assert.equal(Object.hasOwn(state.manifest.sheets, 'act_sheet'), false);
     assert.equal(state.dirty, true);
+});
+
+test('settings_設定の取得保存マスクおよび接続チェックが動作する', async (t) => {
+    const { baseUrl } = await startTestServer(t);
+    const getRes1 = await fetch(`${baseUrl}/api/settings`);
+    assert.equal(getRes1.status, 200);
+    const getJson1 = await getRes1.json();
+    assert.equal(getJson1.success, true);
+    assert.ok(getJson1.settings.plugins.some((p) => p.id === 'gemini'));
+    assert.ok(getJson1.settings.llmPresets.some((p) => p.id === 'ollama'));
+    assert.ok(getJson1.settings.llmPresets.some((p) => p.id === 'strata'));
+    assert.ok(getJson1.settings.comfyui.qwen21.unet);
+    assert.ok(getJson1.settings.comfyui.minimax.unet);
+
+    const putRes = await fetch(`${baseUrl}/api/settings`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+            cloudAi: {
+                gemini: { enabled: true, apiKey: 'AIzaTestSecretKey12345678' },
+            },
+            llm: {
+                preset: 'strata',
+                baseUrl: 'http://127.0.0.1:8080/v1',
+                apiKey: 'sk-local-secret-9999',
+                model: 'strata-model',
+            },
+            comfyui: {
+                baseUrl: 'http://127.0.0.1:8188',
+                qwen21: { unet: 'custom_qwen.safetensors' },
+            },
+        }),
+    });
+    assert.equal(putRes.status, 200);
+    const putJson = await putRes.json();
+    assert.equal(putJson.settings.cloudAi.gemini.apiKeySet, true);
+    assert.equal(putJson.settings.cloudAi.gemini.apiKey, undefined);
+    assert.ok(!JSON.stringify(putJson).includes('AIzaTestSecretKey12345678'));
+    assert.ok(!JSON.stringify(putJson).includes('sk-local-secret-9999'));
+    assert.equal(putJson.settings.llm.preset, 'strata');
+    assert.equal(putJson.settings.comfyui.qwen21.unet, 'custom_qwen.safetensors');
+
+    const testRes = await fetch(`${baseUrl}/api/settings/test-connection`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ category: 'cloudAi', pluginId: 'openai' }),
+    });
+    assert.equal(testRes.status, 200);
+    const testJson = await testRes.json();
+    assert.equal(testJson.ok, false);
 });

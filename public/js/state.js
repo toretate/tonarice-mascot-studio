@@ -211,6 +211,20 @@ export function createEditorState() {
         sheetBlob: null,
         cachedMotionSources: {},
 
+        // Step 2 透過レイヤー状態
+        layersManifest: null,
+        layerResults: [],
+        layerPreviewProvider: '',
+        layerAdopting: false,
+        layerImages: new Map(),
+        selectedLayerId: '',
+        soloLayerId: '',
+        layerProvider: 'gemini-nanobanana3',
+        layerModel: '',
+        soloLayerGroupId: '',
+        layerPreviewMode: 'flat',
+        layer3D: { rotateX: -18, rotateY: 25, zoom: 1, spacing: 16 },
+
         // 選択中スロット
         selectedEmotion: 'normal',
         checkedEmotionIds: new Set(),

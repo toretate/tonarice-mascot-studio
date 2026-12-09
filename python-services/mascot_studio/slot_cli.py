@@ -79,6 +79,23 @@ def _build_parser() -> argparse.ArgumentParser:
     p_repack = sub.add_parser("repack", help="現在の全リージョンを再パッキングする")
     p_repack.add_argument("--rig-dir", required=True, help="slot_rig ディレクトリ")
 
+    p_layers = sub.add_parser("separate-layers", help="立ち絵を透過 PNG レイヤーへ分解する")
+    p_layers.add_argument("--rig-dir", required=True, help="slot_rig ディレクトリ")
+    p_layers.add_argument("--base-image", required=True, help="分解する立ち絵 PNG")
+    p_layers.add_argument("--provider", default="local", choices=["local", "gemini-nanobanana3", "comfyui-seethrough"], help="レイヤー分離プロバイダ")
+    p_layers.add_argument("--model", default=None, help="Gemini モデル名")
+    p_layers.add_argument("--base-url", default=None, help="ComfyUI ベース URL")
+    p_layers.add_argument("--seed", type=int, default=None, help="乱数シード")
+    p_layers.add_argument("--seethrough-quant", default="none", choices=["none", "nf4"], help="SeeThrough 量子化設定")
+    p_layers.add_argument("--no-seethrough-offload", action="store_false", dest="seethrough_offload", default=True, help="SeeThrough の offload を無効化")
+    p_layers.add_argument("--timeout", type=float, default=None, help="プロバイダのタイムアウト秒数")
+    p_layers.add_argument("--env-file", default=None, help="API キー参照用 .env パス")
+    p_layers.add_argument("--retry-layer-phase", choices=["head_outfit", "arms", "legs", "torso"], help="未完了の Nano Banana 3 で再生成する工程")
+
+    p_review = sub.add_parser("recheck-layer-attempt", help="保存済みの立ち絵と生成画像を再検品する")
+    p_review.add_argument("--rig-dir", required=True, help="slot_rig ディレクトリ")
+    p_review.add_argument("--attempt-id", required=True, help="保存履歴 ID")
+
     p_gb = sub.add_parser("generate-base", help="立ち絵からのっぺらぼうベースと通常スロットを自動生成する")
     p_gb.add_argument("--rig-dir", required=True, help="slot_rig ディレクトリ")
     p_gb.add_argument("--base-image", default=None, help="未初期化時の立ち絵 PNG パス")
@@ -231,6 +248,26 @@ def main(argv: list[str] | None = None) -> int:
             raw_regions = _load_raw_regions(rig_dir, manifest)
             updated = repack_slot_rig(rig_dir, manifest, raw_regions)
             result = {"success": True, "command": "repack", "manifest": updated}
+        elif cmd == "separate-layers":
+            from .slot_layers_pipeline import separate_slot_layers
+
+            result = separate_slot_layers(
+                rig_dir,
+                base_image_path=Path(args.base_image),
+                provider=args.provider,
+                model=args.model,
+                base_url=args.base_url,
+                seed=args.seed,
+                seethrough_quant=args.seethrough_quant,
+                seethrough_offload=bool(args.seethrough_offload),
+                timeout_sec=args.timeout,
+                env_file=args.env_file,
+                retry_layer_phase=args.retry_layer_phase,
+            )
+        elif cmd == "recheck-layer-attempt":
+            from .slot_layer_review import recheck_layer_attempt
+
+            result = recheck_layer_attempt(rig_dir, args.attempt_id)
         elif cmd == "generate-base":
             res = generate_slot_noface_base(
                 rig_dir,

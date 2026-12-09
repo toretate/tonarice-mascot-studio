@@ -67,7 +67,7 @@ export function createJobManager({ storage, pythonBin, pythonDir = PYTHON_SERVIC
         let stdoutBuf = '';
         let stderrBuf = '';
         let stderrLineBuf = '';
-        const watchProgress = args[0] === 'generate-motion-action' || args[0] === 'import-motion-video';
+        const watchProgress = args[0] === 'generate-motion-action' || args[0] === 'import-motion-video' || args[0] === 'separate-layers';
         let lastProgress = '';
         let cancelled = false;
         let timedOut = false;
@@ -202,14 +202,17 @@ export function createJobManager({ storage, pythonBin, pythonDir = PYTHON_SERVIC
     }
 
     /** 非同期 AI 生成ジョブを起動する（同一マスコットで実プロセス終了まで 409 排他維持）。 */
-    function startJob({ mascotId, kind, cliArgs, initialProgress }) {
-        pruneFinishedJobs();
-
+    function assertMascotJobIdle(mascotId, kind = '') {
         for (const entry of jobStore.values()) {
-            if (entry.record.mascotId === mascotId && entry.processActive) {
+            if (entry.record.mascotId === mascotId && entry.processActive && (!kind || entry.record.kind === kind)) {
                 throw new HttpError(409, 'このマスコットでは別の AI 生成ジョブが実行中です。完了または終了後に再試行してください。');
             }
         }
+    }
+
+    function startJob({ mascotId, kind, cliArgs, initialProgress }) {
+        pruneFinishedJobs();
+        assertMascotJobIdle(mascotId);
 
         const nowIso = new Date().toISOString();
         const record = {
@@ -254,6 +257,10 @@ export function createJobManager({ storage, pythonBin, pythonDir = PYTHON_SERVIC
                             storage.syncMascotConfigSlotRig(mascotId, payload.manifest);
                         }
                         record.result = payload;
+                        if (kind === 'separate-layers') {
+                            const providerFlag = cliArgs.indexOf('--provider');
+                            if (providerFlag !== -1) record.result.generatedProvider = cliArgs[providerFlag + 1];
+                        }
                         record.status = 'succeeded';
                         record.progressText = '完了しました。';
                         record.updatedAt = new Date().toISOString();
@@ -337,6 +344,7 @@ export function createJobManager({ storage, pythonBin, pythonDir = PYTHON_SERVIC
 
     return {
         runSlotCli,
+        assertMascotJobIdle,
         startJob,
         getJob,
         cancelJob,

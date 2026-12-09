@@ -124,8 +124,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_sep.add_argument(
         "--provider",
         default="local",
-        choices=["local", "manual", "comfyui-seethrough"],
-        help="前髪分離プロバイダ",
+        choices=["local", "manual", "comfyui-seethrough", "gemini-nanobanana3", "nanobanana3", "gemini"],
+        help="前髪分離・パーツ分けプロバイダ",
     )
     p_sep.add_argument(
         "--eyebrow-mode",
@@ -156,7 +156,10 @@ def _build_parser() -> argparse.ArgumentParser:
         default=True,
         help="SeeThrough の group_offload を無効化する",
     )
-    p_sep.add_argument("--timeout", type=float, default=DEFAULT_COMFYUI_SEETHROUGH_TIMEOUT_SEC, help="SeeThrough タイムアウト秒数")
+    p_sep.add_argument("--timeout", type=float, default=DEFAULT_COMFYUI_SEETHROUGH_TIMEOUT_SEC, help="SeeThrough / クラウド API タイムアウト秒数")
+    p_sep.add_argument("--model", default=None, help="gemini-nanobanana3 用: 使用するモデル名")
+    p_sep.add_argument("--api-key-env", default=None, help="gemini-nanobanana3 用: API キー環境変数名")
+    p_sep.add_argument("--env-file", default=None, help="gemini-nanobanana3 用: .env ファイルパス")
     p_sep.add_argument("--expected-revision", type=int, default=None)
 
     p_lite = sub.add_parser("build-lite-diff", help="Step 4 Lite 原画固定＋局所 4 枚透過差分セット生成")
@@ -301,6 +304,9 @@ def main(argv: list[str] | None = None) -> int:
                 timeout_sec=float(args.timeout) if args.timeout is not None else None,
                 seethrough_quant=args.seethrough_quant,
                 seethrough_offload=bool(args.seethrough_offload),
+                model=args.model,
+                api_key_env=args.api_key_env,
+                env_file=args.env_file,
             )
         elif cmd == "build-lite-diff":
             result = run_build_lite_diff(

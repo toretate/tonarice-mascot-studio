@@ -28,6 +28,57 @@ export function fetchSlotRig(mascotId, onAuthRequired) {
     return requestJson(`/api/mascot-studio/slot-rig?${q.toString()}`, { method: 'GET' }, onAuthRequired);
 }
 
+/** 保存済み透過レイヤー一覧と各 PNG を取得する。 */
+export async function fetchSlotLayers(mascotId, onAuthRequired = null, provider = '') {
+    const q = new URLSearchParams({ mascotId });
+    if (provider) q.set('provider', provider);
+    const data = await requestJson(`/api/mascot-studio/layers?${q.toString()}`, { method: 'GET' }, onAuthRequired);
+    const manifest = data.manifest;
+    const results = Array.isArray(data.results) ? data.results : [];
+    if (!manifest?.layers) return { manifest: null, images: new Map(), results };
+    if (!Array.isArray(manifest.groups) || manifest.groups.length === 0) {
+        manifest.groups = [
+            { id: 'hair_head', name: '髪・頭部', visible: true, opacity: 1, collapsed: false },
+            { id: 'face_parts', name: '顔パーツ', visible: true, opacity: 1, collapsed: false },
+            { id: 'body_outfit', name: '体・衣装', visible: true, opacity: 1, collapsed: false },
+            { id: 'other', name: 'その他', visible: true, opacity: 1, collapsed: false },
+        ];
+    }
+    for (const layer of manifest.layers) {
+        if (!manifest.groups.some((group) => group.id === layer.groupId)) {
+            const text = `${layer.role || ''} ${layer.name || ''}`.toLowerCase().replaceAll('-', '_');
+            layer.groupId = /hair|head|face_base|髪|頭|顔ベース/.test(text) ? 'hair_head'
+                : /face|eye|mouth|brow|nose|lip|cheek|facial|顔|目|眉|口|鼻|頬/.test(text) ? 'face_parts'
+                    : /body|outfit|cloth|torso|arm|leg|体|衣装|服|腕|脚/.test(text) ? 'body_outfit' : 'other';
+        }
+    }
+    const entries = await Promise.all(manifest.layers.map(async (layer) => {
+        try {
+            return [layer.id, await decodeImageFromUrl(layer.url)];
+        } catch {
+            return [layer.id, null];
+        }
+    }));
+    return { manifest, images: new Map(entries.filter((entry) => entry[1])), results, previewProvider: data.previewProvider || '' };
+}
+
+export function adoptSlotLayerResult(mascotId, provider, onAuthRequired = null) {
+    return requestJson('/api/mascot-studio/layers/selection', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mascotId, provider }),
+    }, onAuthRequired);
+}
+
+/** レイヤーグループと表示設定をサーバーへ保存する。 */
+export function saveSlotLayers(mascotId, manifest, onAuthRequired = null) {
+    return requestJson('/api/mascot-studio/layers', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mascotId, manifest }),
+    }, onAuthRequired);
+}
+
 export function saveSlotRig(mascotId, manifest, onAuthRequired) {
     return requestJson(
         '/api/mascot-studio/slot-rig',
@@ -179,4 +230,53 @@ export async function readLocalBundleFiles(fileList) {
     } finally {
         URL.revokeObjectURL(objectUrl);
     }
+}
+
+/** スタジオ設定を取得する。 */
+export async function fetchSettings() {
+    const res = await fetch('/api/settings');
+    const data = await res.json();
+    if (!res.ok || !data?.success) {
+        throw new Error(data?.error || `設定の取得に失敗しました (HTTP ${res.status})`);
+    }
+    return data.settings;
+}
+
+/** スタジオ設定を保存する。 */
+export async function saveSettings(payload) {
+    const res = await fetch('/api/settings', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (!res.ok || !data?.success) {
+        throw new Error(data?.error || `設定の保存に失敗しました (HTTP ${res.status})`);
+    }
+    return data.settings;
+}
+
+/** 接続チェックを実行する。 */
+export async function testSettingsConnection(payload) {
+    const res = await fetch('/api/settings/test-connection', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (!res.ok || !data?.success) {
+        throw new Error(data?.error || `接続チェックに失敗しました (HTTP ${res.status})`);
+    }
+    return data;
+}
+
+/** ComfyUI から利用可能な unet/clip/vae/lora 一覧を取得する。 */
+export async function fetchComfyUiModels(baseUrl = '') {
+    const qs = baseUrl ? `?baseUrl=${encodeURIComponent(baseUrl)}` : '';
+    const res = await fetch(`/api/settings/comfyui/models${qs}`);
+    const data = await res.json();
+    if (!res.ok || !data?.success) {
+        throw new Error(data?.error || `ComfyUI モデル一覧の取得に失敗しました (HTTP ${res.status})`);
+    }
+    return data;
 }

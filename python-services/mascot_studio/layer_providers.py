@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Protocol, runtime_checkable
@@ -10,9 +12,22 @@ import cv2
 import numpy as np
 
 from .comfyui_client import ComfyUiClient, load_seethrough_layers_json
-from .constants import DEFAULT_COMFYUI_BASE_URL, DEFAULT_COMFYUI_SEETHROUGH_TIMEOUT_SEC, DEFAULT_SEETHROUGH_LAYERDIFF_MODEL
-from .errors import InvalidInputError
-from .http_client import GetBytesTransportFn, GetJsonTransportFn, JsonTransportFn, MultipartTransportFn
+from .constants import (
+    DEFAULT_CLOUD_IMAGE_TIMEOUT_SEC,
+    DEFAULT_COMFYUI_BASE_URL,
+    DEFAULT_COMFYUI_SEETHROUGH_TIMEOUT_SEC,
+    DEFAULT_GEMINI_NANOBANANA3_MODEL,
+    DEFAULT_SEETHROUGH_LAYERDIFF_MODEL,
+)
+from .errors import CloudApiError, InvalidInputError
+from .http_client import (
+    GetBytesTransportFn,
+    GetJsonTransportFn,
+    JsonTransportFn,
+    MultipartTransportFn,
+    post_json_with_logging,
+    resolve_api_key,
+)
 from .image_io import load_validated_rgba
 from .psd_reader import PsdLayer, load_psd_layers, read_psd_layers
 
@@ -608,9 +623,258 @@ class ComfyUiSeeThroughSeparator:
         )
 
 
+def _decode_png_bytes_to_bgra(raw_bytes: bytes, target_size: tuple[int, int]) -> np.ndarray:
+    """PNG を BGRA へデコードし、縦横比を保って透明キャンバス中央へ収める。"""
+    arr = np.frombuffer(raw_bytes, dtype=np.uint8)
+    decoded = cv2.imdecode(arr, cv2.IMREAD_UNCHANGED)
+    if decoded is None:
+        raise CloudApiError("gemini", "Gemini Nano Banana 3 の出力画像をデコードできませんでした。")
+    if decoded.ndim == 2:
+        decoded = cv2.cvtColor(decoded, cv2.COLOR_GRAY2BGRA)
+    elif decoded.shape[2] == 3:
+        decoded = cv2.cvtColor(decoded, cv2.COLOR_BGR2BGRA)
+    target_w, target_h = target_size
+    if decoded.shape[1] != target_w or decoded.shape[0] != target_h:
+        source_h, source_w = decoded.shape[:2]
+        scale = min(target_w / source_w, target_h / source_h)
+        fitted_w = max(1, min(target_w, int(round(source_w * scale))))
+        fitted_h = max(1, min(target_h, int(round(source_h * scale))))
+        interpolation = cv2.INTER_AREA if scale < 1 else cv2.INTER_CUBIC
+        fitted = cv2.resize(decoded, (fitted_w, fitted_h), interpolation=interpolation)
+        canvas = np.zeros((target_h, target_w, 4), dtype=np.uint8)
+        left = (target_w - fitted_w) // 2
+        top = (target_h - fitted_h) // 2
+        canvas[top : top + fitted_h, left : left + fitted_w] = fitted
+        decoded = canvas
+    return decoded
+
+
+GEMINI_LAYER_OUTPUTS = (
+    ("back_hair", "髪・頭部", "髪の後ろ側"),
+    ("side_hair", "髪・頭部", "左右の横髪"),
+    ("front_hair", "髪・頭部", "額や顔にかかる前髪"),
+    ("headwear", "髪・頭部", "帽子、ヘッドバンド、頭部アクセサリー"),
+    ("face_base", "顔パーツ", "目鼻口を除いた顔、耳、肌のベース"),
+    ("eyes", "顔パーツ", "左右の目"),
+    ("eyebrows", "顔パーツ", "左右の眉"),
+    ("nose", "顔パーツ", "鼻"),
+    ("mouth", "顔パーツ", "口"),
+    ("upper_body_clothing", "体・衣装", "上半身、胴体、上着"),
+    ("lower_body_clothing", "体・衣装", "下半身、ズボン、スカート"),
+    ("left_arm", "体・衣装", "左腕と袖"),
+    ("right_arm", "体・衣装", "右腕と袖"),
+    ("left_hand", "体・衣装", "左手"),
+    ("right_hand", "体・衣装", "右手"),
+    ("left_leg", "体・衣装", "左脚"),
+    ("right_leg", "体・衣装", "右脚"),
+    ("shoes", "体・衣装", "靴と足元の装飾"),
+    ("accessories", "その他", "手持ち品、装飾品など上記に当てはまらないパーツ"),
+)
+GEMINI_LAYER_IDS = {layer_id for layer_id, _, _ in GEMINI_LAYER_OUTPUTS}
+GEMINI_LAYER_ROLES = {
+    "back_hair": "back_hair",
+    "side_hair": "side_hair",
+    "front_hair": "front_hair",
+    "headwear": "headwear",
+    "face_base": "face_base",
+    "eyes": "facial_part",
+    "eyebrows": "facial_part",
+    "nose": "facial_part",
+    "mouth": "facial_part",
+    "upper_body_clothing": "body_part",
+    "lower_body_clothing": "body_part",
+    "left_arm": "body_part",
+    "right_arm": "body_part",
+    "left_hand": "body_part",
+    "right_hand": "body_part",
+    "left_leg": "body_part",
+    "right_leg": "body_part",
+    "shoes": "body_part",
+    "accessories": "accessory",
+}
+GEMINI_BODY_LAYER_IDS = frozenset({
+    "upper_body_clothing", "lower_body_clothing", "left_arm", "right_arm",
+    "left_hand", "right_hand", "left_leg", "right_leg", "shoes",
+})
+
+
+def _resolve_nanobanana3_model(model: str | None) -> str:
+    """旧 UI エイリアスを Gemini API が受け付けるモデル ID に変換する。"""
+    value = str(model or DEFAULT_GEMINI_NANOBANANA3_MODEL).strip()
+    if value == "gemini-nano-banana-3":
+        return DEFAULT_GEMINI_NANOBANANA3_MODEL
+    return value or DEFAULT_GEMINI_NANOBANANA3_MODEL
+
+
+def _layer_id_from_text(text: str) -> str | None:
+    """Gemini が出力画像の直前に返す LAYER_ID ラベルを読み取る。"""
+    normalized = text.lower()
+    for layer_id in GEMINI_LAYER_IDS:
+        if f"layer_id: {layer_id}" in normalized or f"layer_id={layer_id}" in normalized:
+            return layer_id
+    return None
+
+
+def _build_nanobanana3_layer_prompt() -> str:
+    """Nano Banana 向けに頭部・顔・衣装・四肢を個別出力する指示を組み立てる。"""
+    output_list = "\n".join(
+        f"- {layer_id}: {description}."
+        for layer_id, _, description in GEMINI_LAYER_OUTPUTS
+    )
+    return (
+        "Decompose this character into as many useful, independently movable transparent PNG layers as possible. "
+        "Separate visible clothing, limbs, footwear, headwear, hair sections, and facial parts instead of merging "
+        "them into one body or head layer. Preserve every pixel at the original character's canvas coordinates.\n"
+        "For each output image, emit a text part immediately before it containing exactly `LAYER_ID: <id>` "
+        "using one ID from this list. Keep this exact order; if a category is not visible, omit it and label all "
+        "remaining images so they can still be identified.\n"
+        f"{output_list}\n"
+        "Each image must be a full-canvas transparent RGBA PNG. Include only pixels belonging to that part; "
+        "do not add a white background, contact sheet, border, shadow, or label inside the image. Reconstruct "
+        "occluded content where needed so parts remain usable when separated. Preserve the exact original canvas "
+        "aspect ratio and framing. Do not zoom, crop, recompose, resize the character, or shift parts."
+    )
+
+
+class GeminiNanoBanana3LayerSeparator:
+    # 従来の mascot_studio.cli separate-layers 用。Studio の slot_cli は4工程版を使う。
+    """Gemini Nano Banana 3 (`gemini-nano-banana-3`) のレイヤー分解機能を用いたパーツ分けプロバイダ。"""
+
+    provider_id = "gemini-nanobanana3"
+
+    def __init__(
+        self,
+        api_key: str,
+        model: str = DEFAULT_GEMINI_NANOBANANA3_MODEL,
+        timeout_sec: float = DEFAULT_CLOUD_IMAGE_TIMEOUT_SEC,
+        transport: JsonTransportFn | None = None,
+    ) -> None:
+        self.api_key = api_key
+        self.model = _resolve_nanobanana3_model(model)
+        self.timeout_sec = timeout_sec
+        self.transport = transport
+
+    def separate(
+        self,
+        src_bgra: np.ndarray,
+        noface_bgra: np.ndarray,
+        face_rect: dict[str, int],
+        neck_split_y: int,
+    ) -> FrontHairSeparationResult:
+        """元立ち絵を Nano Banana 3 でパーツ分解し、前髪・頭部・体部および全レイヤーを返す。"""
+        h, w = src_bgra.shape[:2]
+        ok, enc = cv2.imencode(".png", src_bgra)
+        if not ok:
+            raise InvalidInputError("元画像の PNG エンコードに失敗しました。")
+        img_b64 = base64.b64encode(enc.tobytes()).decode("ascii")
+
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.model}:generateContent"
+        ratio_gcd = math.gcd(w, h)
+        aspect_ratio = f"{w // ratio_gcd}:{h // ratio_gcd}"
+        headers = {"Content-Type": "application/json", "x-goog-api-key": self.api_key}
+        payload = {
+            "contents": [
+                {
+                    "role": "user",
+                    "parts": [
+                        {"text": _build_nanobanana3_layer_prompt()},
+                        {"inline_data": {"mime_type": "image/png", "data": img_b64}},
+                    ],
+                }
+            ],
+            "generationConfig": {
+                "responseModalities": ["IMAGE", "TEXT"],
+                "imageConfig": {"aspectRatio": aspect_ratio},
+            },
+        }
+
+        data = post_json_with_logging(
+            provider="gemini",
+            label="Gemini Nano Banana 3",
+            model=self.model,
+            url=url,
+            headers=headers,
+            payload=payload,
+            api_key=self.api_key,
+            timeout_sec=self.timeout_sec,
+            transport=self.transport,
+        )
+
+        decoded_layers: list[tuple[str, np.ndarray]] = []
+        pending_layer_id: str | None = None
+        try:
+            parts = data["candidates"][0]["content"]["parts"]
+            for part in parts:
+                text_part = part.get("text")
+                if isinstance(text_part, str):
+                    pending_layer_id = _layer_id_from_text(text_part) or pending_layer_id
+                inline = part.get("inlineData") or part.get("inline_data")
+                if isinstance(inline, dict) and inline.get("data"):
+                    raw_bytes = base64.b64decode(inline["data"])
+                    output_index = len(decoded_layers)
+                    fallback_id = GEMINI_LAYER_OUTPUTS[output_index][0] if output_index < len(GEMINI_LAYER_OUTPUTS) else f"part_{output_index}"
+                    decoded_layers.append((pending_layer_id or fallback_id, _decode_png_bytes_to_bgra(raw_bytes, (w, h))))
+                    pending_layer_id = None
+        except (KeyError, IndexError, TypeError) as exc:
+            raise CloudApiError("gemini", "Gemini Nano Banana 3 の応答形式が不正です。") from exc
+
+        if not decoded_layers:
+            raise CloudApiError("gemini", "Gemini Nano Banana 3 の応答にレイヤー画像が含まれていません。")
+
+        unique_layers: list[tuple[str, np.ndarray]] = []
+        used_names: set[str] = set()
+        for idx, (raw_name, layer_img) in enumerate(decoded_layers):
+            name = raw_name if raw_name in GEMINI_LAYER_IDS else f"part_{idx}"
+            if name in used_names:
+                name = f"part_{idx}"
+            used_names.add(name)
+            unique_layers.append((name, layer_img))
+
+        transparent = np.zeros_like(src_bgra)
+        extracted_parts = {name: image for name, image in unique_layers}
+        front_hair_bgra = extracted_parts.get("front_hair", transparent.copy())
+        head_noface_bgra = extracted_parts.get("face_base")
+        if head_noface_bgra is None:
+            head_noface_bgra = _inpaint_under_front_hair(
+                noface_bgra, front_hair_bgra[:, :, 3] > 32, face_rect, neck_split_y,
+            )
+
+        body_bgra = transparent.copy()
+        body_layer_count = 0
+        for name, layer_img in unique_layers:
+            if name in GEMINI_BODY_LAYER_IDS:
+                body_bgra = alpha_composite_bgra(body_bgra, layer_img)
+                body_layer_count += 1
+        if body_layer_count == 0:
+            _, body_bgra = clip_head_and_body(noface_bgra, neck_split_y)
+
+        all_layers: list[tuple[int, str, str, np.ndarray]] = [
+            (idx, name, GEMINI_LAYER_ROLES.get(name, "other"), layer_img)
+            for idx, (name, layer_img) in enumerate(unique_layers)
+        ]
+
+        return FrontHairSeparationResult(
+            head_noface_bgra=head_noface_bgra,
+            front_hair_bgra=front_hair_bgra,
+            body_bgra=body_bgra,
+            provider_id=self.provider_id,
+            model=self.model,
+            extracted_parts=extracted_parts,
+            all_layers=all_layers,
+            metadata={
+                "layerCount": len(unique_layers),
+                "layerIds": [name for name, _ in unique_layers],
+                "neckSplitY": int(neck_split_y),
+            },
+        )
+
+
 def create_front_hair_separator(
     provider: str = "local",
     *,
+    model: str | None = None,
+    api_key_env: str | None = None,
+    env_file: str | Path | None = None,
     front_hair_image: str | Path | None = None,
     hair_mask: str | Path | None = None,
     head_noface_image: str | Path | None = None,
@@ -656,6 +920,16 @@ def create_front_hair_separator(
             get_json_transport=get_json_transport,
             get_bytes_transport=get_bytes_transport,
             sleep_fn=sleep_fn,
+        )
+
+    if provider in ("gemini-nanobanana3", "nanobanana3", "gemini"):
+        env_keys = (api_key_env,) if api_key_env else ("GEMINI_API_KEY", "GOOGLE_GENERATIVE_AI_API_KEY", "GOOGLE_API_KEY")
+        key = resolve_api_key(env_keys, env_file=env_file, required=True, provider_label="Gemini")
+        return GeminiNanoBanana3LayerSeparator(
+            api_key=key,
+            model=model or DEFAULT_GEMINI_NANOBANANA3_MODEL,
+            timeout_sec=float(timeout_sec) if timeout_sec is not None else DEFAULT_CLOUD_IMAGE_TIMEOUT_SEC,
+            transport=transport,
         )
 
     raise InvalidInputError(f"未対応のレイヤー分離プロバイダです: {provider}")
